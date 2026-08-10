@@ -1,0 +1,178 @@
+"""In-memory Firestore test double.
+
+Modeled on policy.opteryx's `tests/fakes.py`, adapted for the calling
+conventions this repo's Firestore access code actually uses:
+
+- `app/billing_accounts.py` and `app/routes/v1/accounts.py` call `.where()`
+  with the classic positional signature (`field_path, op_string, value`),
+  not the `filter=FieldFilter(...)` keyword form policy.opteryx uses - so
+  `where()` here matches that.
+- `find_existing_membership()` and `list_accounts()` both walk
+  `doc.reference.parent.parent.id` to recover the account id from a
+  collection-group hit, and the DELETE cascade calls
+  `member_snap.reference.delete()` - so, unlike policy.opteryx's lightweight
+  `_Ref` (a bare path holder), references here are full `FakeDocumentRef`/
+  `FakeCollectionRef` objects supporting `.id`, `.parent`, and `.delete()`.
+
+Covers exactly the surface this repo's Firestore code exercises: `.collection()`
+/ `.document()` chains (including auto-id `.document()` with no argument),
+`.collection_group()`, `.where(field, op, value)`, `.limit()`, `.stream()`,
+`.get()`, `.set()`, `.update()`, `.delete()`, and `.parent`/`.id` traversal.
+Not a general Firestore emulator - just enough to drive the real route code
+against controllable fixtures instead of a live database.
+"""
+
+
+class FakeDocSnapshot:
+    def __init__(self, doc_id, data, reference):
+        self.id = doc_id
+        self._data = data
+        self.exists = data is not None
+        self.reference = reference
+
+    def to_dict(self):
+        return dict(self._data) if self._data is not None else None
+
+    def get(self, field):
+        return (self._data or {}).get(field)
+
+
+def _matches(data, field_path, op_string, value):
+    v = data.get(field_path)
+    if op_string == "==":
+        return v == value
+    if op_string == "in":
+        return v in value
+    raise NotImplementedError(f"fake Firestore does not support op {op_string!r}")
+
+
+class FakeQuery:
+    def __init__(self, docs):
+        self._docs = list(docs)
+
+    def where(self, field_path, op_string, value):
+        return FakeQuery(
+            [d for d in self._docs if _matches(d._data or {}, field_path, op_string, value)]
+        )
+
+    def limit(self, n):
+        return FakeQuery(self._docs[:n])
+
+    def order_by(self, field_path, direction="ASCENDING"):
+        """Sort by a field, missing values last.
+
+        Firestore actually *excludes* documents missing the ordered field from
+        an `order_by` result. That is deliberately not emulated: the route
+        using this (the denials feed) orders by a field its writer always
+        sets, and a fake that silently dropped rows would let a test pass for
+        the wrong reason if that ever stopped being true.
+        """
+        present = [d for d in self._docs if (d._data or {}).get(field_path) is not None]
+        missing = [d for d in self._docs if (d._data or {}).get(field_path) is None]
+        present.sort(
+            key=lambda d: (d._data or {}).get(field_path),
+            reverse=str(direction).upper().startswith("DESC"),
+        )
+        return FakeQuery(present + missing)
+
+    def stream(self):
+        return iter(self._docs)
+
+
+class FakeDocumentRef:
+    def __init__(self, store, path):
+        self._store = store
+        self.path = path
+
+    @property
+    def id(self):
+        return self.path.rsplit("/", 1)[-1]
+
+    @property
+    def parent(self):
+        parent_path = self.path.rsplit("/", 1)[0]
+        return FakeCollectionRef(self._store, parent_path)
+
+    def get(self):
+        data = self._store.get(self.path)
+        return FakeDocSnapshot(self.id, data, self)
+
+    def set(self, data):
+        self._store[self.path] = dict(data)
+
+    def update(self, data):
+        current = self._store.get(self.path)
+        if current is None:
+            raise KeyError(f"no document at {self.path!r} to update")
+        current.update(data)
+        self._store[self.path] = current
+
+    def delete(self):
+        self._store.pop(self.path, None)
+
+    def collection(self, name):
+        return FakeCollectionRef(self._store, f"{self.path}/{name}")
+
+
+class FakeCollectionRef:
+    def __init__(self, store, path):
+        self._store = store
+        self.path = path
+        self._auto_id = 0
+
+    @property
+    def parent(self):
+        parts = self.path.rsplit("/", 1)
+        if len(parts) == 1:
+            return None
+        return FakeDocumentRef(self._store, parts[0])
+
+    def document(self, doc_id=None):
+        if doc_id is None:
+            self._auto_id += 1
+            doc_id = f"auto{self._auto_id}"
+        return FakeDocumentRef(self._store, f"{self.path}/{doc_id}")
+
+    def _direct_children(self):
+        prefix = self.path + "/"
+        docs = []
+        for full_path, data in self._store.items():
+            if full_path.startswith(prefix) and "/" not in full_path[len(prefix) :]:
+                doc_id = full_path[len(prefix) :]
+                docs.append(FakeDocSnapshot(doc_id, data, FakeDocumentRef(self._store, full_path)))
+        return docs
+
+    def where(self, field_path, op_string, value):
+        return FakeQuery(self._direct_children()).where(field_path, op_string, value)
+
+    def order_by(self, field_path, direction="ASCENDING"):
+        return FakeQuery(self._direct_children()).order_by(field_path, direction)
+
+    def limit(self, n):
+        return FakeQuery(self._direct_children()).limit(n)
+
+    def stream(self):
+        return iter(self._direct_children())
+
+
+class FakeFirestore:
+    """A single in-memory Firestore "database" - a flat {path: data} store."""
+
+    def __init__(self):
+        self._store = {}
+
+    def seed(self, path, data):
+        """Test helper: place a document directly at a slash-separated path."""
+        self._store[path] = dict(data)
+        return self
+
+    def collection(self, name):
+        return FakeCollectionRef(self._store, name)
+
+    def collection_group(self, name):
+        docs = []
+        for full_path, data in self._store.items():
+            parts = full_path.split("/")
+            if len(parts) >= 2 and parts[-2] == name:
+                docs.append(FakeDocSnapshot(parts[-1], data, FakeDocumentRef(self._store, full_path)))
+        return FakeQuery(docs)

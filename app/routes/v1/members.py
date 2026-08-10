@@ -1,0 +1,401 @@
+"""`/v1/accounts/{account_id}/members` endpoints (BILL-4).
+
+Document shapes and collection-group membership-exclusivity helpers live in
+`app/billing_accounts.py` (BILL-1, already implemented) - this module is
+just the HTTP surface described in docs/design/api-v2.md's Members section
+and docs/design/implementation-tickets.md's BILL-4 entry.
+
+Invite emails are sent by calling register.opteryx's `POST
+/invitations/email` (REG-2, already implemented in the sibling
+register.opteryx repo) - per api-v2.md, that call forwards the *original
+caller's* JWT (the inviting billing_admin's own bearer token) rather than
+minting or holding a service-to-service credential, so register.opteryx's
+audit trail attributes the send to the actual human, not to billing.opteryx
+itself.
+"""
+
+import time
+from typing import Any
+from typing import Dict
+from typing import List
+from typing import Optional
+
+import requests
+from fastapi import APIRouter
+from fastapi import Depends
+from fastapi import Header
+from fastapi import HTTPException
+from fastapi import status
+from pydantic import BaseModel
+
+from app.auth.deps import extract_identity_and_scopes_from_claims
+from app.auth.deps import require_bearer_token
+from app.billing_accounts import DEFAULT_MEMBER_MIN_AGE_MS
+from app.billing_accounts import _account_ref
+from app.billing_accounts import _member_ref
+from app.billing_accounts import _members_collection
+from app.billing_accounts import find_existing_membership
+from app.billing_accounts import new_member_doc
+from app.config_client import get_config
+from app.core import _get_firestore_client
+from app.idp_policy import account_has_policy
+from app.idp_policy import set_idp_bound
+from app.logging_utils import get_logger
+
+logger = get_logger()
+
+router = APIRouter()
+
+VALID_ROLES = {"billing_admin", "member"}
+
+# Default matches the fleet convention for inter-service base URLs, e.g.
+# AUTH_URL in app/auth/deps.py and register.opteryx's own AUTH_URL/
+# FRONTEND_URL env vars: "{SERVICE}_URL", defaulting to
+# "https://{service}.opteryx.app".
+_REGISTER_URL_ENV = "REGISTER_URL"
+_REGISTER_URL_DEFAULT = "https://register.opteryx.app"
+
+
+class InviteMemberRequest(BaseModel):
+    # Deliberately two separate fields, not one `identity_or_email` - this
+    # fleet's identities (JWT `sub`) are short usernames (`bastian`, `xb500`,
+    # `ginny`), not email addresses. `identity` has to be the exact string
+    # the invitee's JWT `sub` will carry, because that's what `accept_invite`
+    # matches the path parameter against - resolving/guessing it from an
+    # email would silently create an invite nobody can ever accept. `email`
+    # is what actually gets dispatched to register.opteryx; passing the
+    # identity there instead (the previous behavior) meant invites failed
+    # to send outright for any identity that wasn't itself a valid email.
+    identity: str
+    email: str
+    role: str
+
+
+class UpdateMemberRoleRequest(BaseModel):
+    role: str
+
+
+# --------------------------------------------------------------------------
+# Firestore helpers local to the HTTP layer (404/403 mapping). Doc-shape
+# helpers themselves live in app/billing_accounts.py.
+# --------------------------------------------------------------------------
+
+
+def _get_account(db, account_id: str) -> dict:
+    snap = _account_ref(db, account_id).get()
+    if not snap.exists:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="billing account not found")
+    data = snap.to_dict() or {}
+    data["id"] = account_id
+    return data
+
+
+def _get_membership(db, account_id: str, identity: str) -> Optional[dict]:
+    snap = _member_ref(db, account_id, identity).get()
+    if not snap.exists:
+        return None
+    return snap.to_dict() or {}
+
+
+def _require_active_member(db, account_id: str, identity: str) -> dict:
+    """404, not 403, for the same reason as accounts.py's version of this
+    check: an account another caller belongs to shouldn't be distinguishable
+    from one that doesn't exist, and a caller who isn't a member shouldn't
+    be able to tell membership-only resources like this one apart from
+    the account itself being gone."""
+    member = _get_membership(db, account_id, identity)
+    if not member or member.get("status") != "active":
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="account not found")
+    return member
+
+
+def _require_billing_admin(db, account_id: str, identity: str) -> dict:
+    member = _require_active_member(db, account_id, identity)
+    if member.get("role") != "billing_admin":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN, detail="billing_admin role required"
+        )
+    return member
+
+
+def _send_invite_email(*, invitee_email: str, account_id: str, account_name: str, authorization: str) -> None:
+    """Call register.opteryx's REG-2 endpoint, forwarding the caller's JWT.
+
+    register.opteryx treats the email send itself as best-effort (it logs a
+    MailerSend failure but still returns 202) - so success here is only
+    proof the request was accepted, not proof of delivery. A failure to
+    reach register.opteryx at all, or any non-202 response, means the
+    invite genuinely didn't get dispatched and must surface as a real error
+    from this endpoint rather than being swallowed.
+    """
+    register_url = get_config(_REGISTER_URL_ENV, _REGISTER_URL_DEFAULT)
+    try:
+        resp = requests.post(
+            f"{register_url.rstrip('/')}/invitations/email",
+            json={
+                "invitee_email": invitee_email,
+                "account_id": account_id,
+                "account_name": account_name,
+            },
+            headers={"Authorization": authorization},
+            timeout=5.0,
+        )
+    except requests.RequestException as exc:
+        logger.exception("invite_member: failed to reach register.opteryx")
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="failed to send invite email: could not reach register.opteryx",
+        ) from exc
+
+    if resp.status_code != 202:
+        logger.error(
+            f"invite_member: register.opteryx returned {resp.status_code}: {resp.text}"
+        )
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"register.opteryx returned unexpected status {resp.status_code}",
+        )
+
+
+# --------------------------------------------------------------------------
+# Routes
+# --------------------------------------------------------------------------
+
+
+@router.post("/v1/accounts/{account_id}/members", status_code=status.HTTP_201_CREATED)
+def invite_member(
+    account_id: str,
+    body: InviteMemberRequest,
+    claims: Dict[str, Any] = Depends(require_bearer_token),
+    authorization: Optional[str] = Header(None),
+) -> dict:
+    """Invite a new member. Only existing billing_admins of this account may invite.
+
+    409 if the invitee already has an active/pending membership on another
+    account (checked via the collection-group `find_existing_membership`
+    query). Re-inviting an identity that's still `pending` *on this same
+    account* resets the 7-day clock instead of erroring - a fresh
+    `new_member_doc` is written over the existing pending doc.
+    """
+    caller_identity, _ = extract_identity_and_scopes_from_claims(claims)
+
+    role = body.role
+    if role not in VALID_ROLES:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"role must be one of {sorted(VALID_ROLES)}",
+        )
+    invitee = (body.identity or "").strip()
+    invitee_email = (body.email or "").strip()
+    if not invitee:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="identity required")
+    if not invitee_email:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="email required")
+
+    db = _get_firestore_client()
+    account = _get_account(db, account_id)
+    _require_billing_admin(db, account_id, caller_identity)
+
+    existing = find_existing_membership(db, invitee)
+    if existing:
+        if existing.get("_account_id") != account_id:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="invitee already has an active or pending membership on another billing account",
+            )
+        if existing.get("status") == "active":
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="invitee is already an active member of this account",
+            )
+        # status == "pending" on this same account: fall through and
+        # overwrite with a fresh invite doc, resetting the 7-day clock.
+
+    if not authorization:
+        # require_bearer_token already enforced a bearer header is present;
+        # this should be unreachable in practice, but fail loudly rather
+        # than silently calling register.opteryx with no auth.
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED, detail="missing bearer token to forward"
+        )
+
+    member_ref = _member_ref(db, account_id, invitee)
+    doc = new_member_doc(identity=invitee, role=role, invited_by=caller_identity)
+    member_ref.set(doc)
+
+    # Send *after* writing, not before: register.opteryx's own send is
+    # best-effort, so if we sent first and then failed to write, the invitee
+    # could receive a real email pointing at an invite that doesn't exist.
+    # Writing first and rolling back on send failure avoids both bad states:
+    # a delivered email with nothing to accept, and (this bug, now fixed) an
+    # orphaned pending doc that silently occupies the invitee's exclusive
+    # membership slot for the rest of the 7-day TTL when the send fails.
+    try:
+        _send_invite_email(
+            invitee_email=invitee_email,
+            account_id=account_id,
+            account_name=account.get("name"),
+            authorization=authorization,
+        )
+    except HTTPException:
+        member_ref.delete()
+        raise
+
+    return doc
+
+
+@router.get("/v1/accounts/{account_id}/members", status_code=status.HTTP_200_OK)
+def list_members(
+    account_id: str, claims: Dict[str, Any] = Depends(require_bearer_token)
+) -> List[dict]:
+    """List members. Any active member of the account may list.
+
+    Expired pending rows (`now > invite_expires_at`) are filtered out of the
+    response and lazily deleted from Firestore when encountered - no
+    separate sweep job, per api-v2.md.
+    """
+    caller_identity, _ = extract_identity_and_scopes_from_claims(claims)
+
+    db = _get_firestore_client()
+    _get_account(db, account_id)
+    _require_active_member(db, account_id, caller_identity)
+
+    now_ms = int(time.time() * 1000)
+    members: List[dict] = []
+    for snap in _members_collection(db, account_id).stream():
+        data = snap.to_dict() or {}
+        if data.get("status") == "pending":
+            expires_at = data.get("invite_expires_at")
+            if expires_at is not None and now_ms > expires_at:
+                snap.reference.delete()
+                continue
+        members.append(data)
+    return members
+
+
+@router.post("/v1/accounts/{account_id}/members/{identity}/accept", status_code=status.HTTP_200_OK)
+def accept_invite(
+    account_id: str, identity: str, claims: Dict[str, Any] = Depends(require_bearer_token)
+) -> dict:
+    """Invitee (authenticated as `{identity}`) flips `pending` -> `active`.
+
+    Stamps `added_at`/`min_age_ms`/`eligible_at` at acceptance time -
+    `min_age_ms` is read fresh from the account doc *now*, not from
+    whatever was on the invite, per api-v2.md's "snapshot at accept time"
+    behavior. 410 if the invite has expired; 404 if there's no pending
+    invite for this identity on this account.
+    """
+    caller_identity, _ = extract_identity_and_scopes_from_claims(claims)
+    if caller_identity != identity:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN, detail="can only accept your own invitation"
+        )
+
+    db = _get_firestore_client()
+    account = _get_account(db, account_id)
+
+    member = _get_membership(db, account_id, identity)
+    if not member or member.get("status") != "pending":
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="no pending invitation found")
+
+    now_ms = int(time.time() * 1000)
+    if now_ms > (member.get("invite_expires_at") or 0):
+        raise HTTPException(status_code=status.HTTP_410_GONE, detail="invitation has expired")
+
+    # Race guard per api-v2.md: "accept fails (409) if they somehow
+    # acquired [a membership elsewhere] between invite and accept."
+    existing = find_existing_membership(db, identity)
+    if existing and existing.get("_account_id") != account_id:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="already has an active or pending membership on another billing account",
+        )
+
+    min_age_ms = account.get("member_min_age_ms")
+    if min_age_ms is None:
+        min_age_ms = DEFAULT_MEMBER_MIN_AGE_MS
+    added_at = now_ms
+    eligible_at = added_at + min_age_ms
+
+    updates = {
+        "status": "active",
+        "added_at": added_at,
+        "min_age_ms": min_age_ms,
+        "eligible_at": eligible_at,
+    }
+    _member_ref(db, account_id, identity).update(updates)
+    member.update(updates)
+
+    # A member joining a policy-bound account has to pick up `idp_bound`, or
+    # the account's sign-in requirements silently do not apply to them - the
+    # policy write that set the flag on everyone else happened before this
+    # identity was a member. Best-effort by design; see `set_idp_bound`.
+    if account_has_policy(db, account_id):
+        set_idp_bound(db, identity, account_id=account_id, bound=True)
+
+    return member
+
+
+@router.delete("/v1/accounts/{account_id}/members/{identity}", status_code=status.HTTP_200_OK)
+def remove_member(
+    account_id: str, identity: str, claims: Dict[str, Any] = Depends(require_bearer_token)
+) -> dict:
+    """Remove a member (also how an unaccepted invite gets withdrawn).
+
+    Only billing_admins may remove *other* members. Self-removal (an
+    identity removing itself, i.e. leaving the account) is allowed without
+    the billing_admin check - api-v2.md is silent on this specifically, but
+    it's a low-risk, clearly-reasonable capability (a member/admin should
+    always be able to leave their own account).
+    """
+    caller_identity, _ = extract_identity_and_scopes_from_claims(claims)
+
+    db = _get_firestore_client()
+    _get_account(db, account_id)
+
+    target = _get_membership(db, account_id, identity)
+    if not target:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="member not found")
+
+    if caller_identity != identity:
+        _require_billing_admin(db, account_id, caller_identity)
+
+    _member_ref(db, account_id, identity).delete()
+
+    # Clear the flag on the way out. Leaving it set on someone who is no
+    # longer a member points them at a policy they are not subject to, and
+    # since `resolve()` denies when the flag is set but the policy cannot be
+    # resolved, a stale flag is a denial waiting to happen.
+    if target.get("status") == "active":
+        set_idp_bound(db, identity, account_id=None, bound=False)
+
+    return {"identity": identity, "account_id": account_id, "removed": True}
+
+
+@router.patch("/v1/accounts/{account_id}/members/{identity}", status_code=status.HTTP_200_OK)
+def update_member_role(
+    account_id: str,
+    identity: str,
+    body: UpdateMemberRoleRequest,
+    claims: Dict[str, Any] = Depends(require_bearer_token),
+) -> dict:
+    """`{role: "billing_admin"|"member"}`. Only billing_admins may change roles."""
+    caller_identity, _ = extract_identity_and_scopes_from_claims(claims)
+
+    if body.role not in VALID_ROLES:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"role must be one of {sorted(VALID_ROLES)}",
+        )
+
+    db = _get_firestore_client()
+    _get_account(db, account_id)
+    _require_billing_admin(db, account_id, caller_identity)
+
+    target = _get_membership(db, account_id, identity)
+    if not target:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="member not found")
+
+    _member_ref(db, account_id, identity).update({"role": body.role})
+    target["role"] = body.role
+    return target

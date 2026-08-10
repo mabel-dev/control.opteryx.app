@@ -1,0 +1,36 @@
+FROM python:3.14-slim
+
+# Create a non-root user 'norris'
+RUN useradd --create-home norris
+WORKDIR /home/norris
+
+# Install build deps
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends build-essential gcc \
+    && rm -rf /var/lib/apt/lists/*
+
+# Copy project pyproject from the build context (repository root) and install with uv.
+# NOTE: Run this from the repository root so `pyproject.toml` is available in the
+# build context. Example:
+#   docker build -f Dockerfile -t opteryx-control .
+COPY pyproject.toml ./pyproject.toml
+# install uv tool and run `uv sync` to install project dependencies from pyproject.toml
+RUN pip install --no-cache-dir uv && \
+    uv sync || (echo "uv sync failed; ensure pyproject.toml is present and valid in the build context" && exit 1)
+
+# Copy service code
+COPY app ./app
+RUN chown -R norris:norris /home/norris
+USER norris
+
+ENV PATH=/home/norris/.venv/bin:$PATH
+ENV PORT=8080
+# On SIGSEGV (or SIGABRT/SIGBUS/SIGFPE/SIGILL), dump every thread's Python-level
+# stack to stderr before the process dies. Cloud Run already captures stderr as
+# container logs, so this turns a bare "Segmentation fault" into a traceback
+# pointing at the Python frame running in every thread at the moment of the
+# crash. Native (C++) frames still won't show. Diagnostic only.
+ENV PYTHONFAULTHANDLER=1
+EXPOSE 8080
+
+CMD uvicorn app.main:service --host 0.0.0.0 --port $PORT --limit-max-requests 2048

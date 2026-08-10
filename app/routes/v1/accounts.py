@@ -1,0 +1,228 @@
+"""Accounts endpoints - BILL-2.
+
+`POST/GET/PATCH/DELETE /v1/accounts[/{id}]`, per docs/design/api-v2.md's
+Accounts table and Data model section, and docs/design/
+implementation-tickets.md's BILL-2 entry.
+
+Follows `app/routes/v1/invoices.py`'s conventions: `Depends(require_bearer_token)`
+for auth, FastAPI's own `HTTPException`/`status` for errors, plain dict
+returns (this repo doesn't use Pydantic response models for routes). Request
+bodies use Pydantic models since they need validation.
+
+Firestore access mirrors the pattern used by `policy.opteryx`'s
+`app/routes/v1/access.py`: call `_get_firestore_client()` directly inside
+each handler (not via a FastAPI `Depends`), so tests can monkeypatch
+`app.routes.v1.accounts._get_firestore_client` to inject a fake.
+"""
+
+import time
+from typing import Any
+from typing import Dict
+from typing import List
+from typing import Optional
+
+from fastapi import APIRouter
+from fastapi import Depends
+from fastapi import HTTPException
+from fastapi import status
+from pydantic import BaseModel
+
+from app.auth.deps import extract_identity_and_scopes_from_claims
+from app.auth.deps import require_bearer_token
+from app.billing_accounts import MEMBERS_SUBCOLLECTION
+from app.billing_accounts import _account_ref
+from app.billing_accounts import _accounts_collection
+from app.billing_accounts import _member_ref
+from app.billing_accounts import _members_collection
+from app.billing_accounts import find_existing_membership
+from app.billing_accounts import new_account_doc
+from app.billing_accounts import new_genesis_member_doc
+from app.core import _get_firestore_client
+from app.workspaces import WORKSPACES_COLLECTION
+
+router = APIRouter()
+
+
+class AccountCreateRequest(BaseModel):
+    name: str
+    tax_id: Optional[str] = None
+    address: Optional[dict] = None
+
+
+class AccountUpdateRequest(BaseModel):
+    name: Optional[str] = None
+    tax_id: Optional[str] = None
+    address: Optional[dict] = None
+    member_min_age_ms: Optional[int] = None
+
+
+def _account_out(account_id: str, data: dict) -> dict:
+    out = dict(data)
+    out["account_id"] = account_id
+    return out
+
+
+def _require_billing_admin(db, account_id: str, identity: str) -> None:
+    """Raise 403 unless `identity` has an active `billing_admin` membership
+    row on `account_id`."""
+    snap = _member_ref(db, account_id, identity).get()
+    if not snap.exists:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Caller is not a billing_admin of this account",
+        )
+    data = snap.to_dict() or {}
+    if data.get("status") != "active" or data.get("role") != "billing_admin":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Caller is not a billing_admin of this account",
+        )
+
+
+def _require_active_member(db, account_id: str, identity: str) -> None:
+    """Raise 404 unless `identity` has an active membership row (any role) on
+    `account_id`. 404, not 403 - existence of an account another caller
+    belongs to shouldn't be distinguishable from it not existing at all.
+    """
+    snap = _member_ref(db, account_id, identity).get()
+    data = snap.to_dict() if snap.exists else None
+    if not data or data.get("status") != "active":
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Account not found")
+
+
+@router.post("/v1/accounts", status_code=status.HTTP_201_CREATED)
+def create_account(
+    body: AccountCreateRequest, claims: Dict[str, Any] = Depends(require_bearer_token)
+) -> dict:
+    """Create a billing account. The caller becomes its first `billing_admin`
+    immediately as an active member (not a pending invite) - see
+    `new_genesis_member_doc`'s docstring for why.
+    """
+    identity, _ = extract_identity_and_scopes_from_claims(claims)
+    db = _get_firestore_client()
+
+    # Membership is exclusive (api-v2.md: "a user belongs to at most one
+    # billing account"). Since the creator becomes an active member of the
+    # account they're about to create, that invariant has to be checked here
+    # too, not just on the invite/accept path.
+    if find_existing_membership(db, identity) is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Caller already belongs to a billing account",
+        )
+
+    account_doc = new_account_doc(name=body.name, tax_id=body.tax_id, address=body.address)
+    account_ref = _accounts_collection(db).document()
+    account_ref.set(account_doc)
+
+    member_doc = new_genesis_member_doc(identity, account_doc["member_min_age_ms"])
+    _member_ref(db, account_ref.id, identity).set(member_doc)
+
+    return _account_out(account_ref.id, account_doc)
+
+
+@router.get("/v1/accounts", status_code=status.HTTP_200_OK)
+def list_accounts(claims: Dict[str, Any] = Depends(require_bearer_token)) -> List[dict]:
+    """List accounts the caller is an active member of.
+
+    Membership is exclusive (`find_existing_membership`), so this returns at
+    most one row in practice - still a list per the design doc's shape, not
+    collapsed to a single object.
+    """
+    identity, _ = extract_identity_and_scopes_from_claims(claims)
+    db = _get_firestore_client()
+
+    query = (
+        db.collection_group(MEMBERS_SUBCOLLECTION)
+        .where("identity", "==", identity)
+        .where("status", "==", "active")
+    )
+
+    accounts = []
+    for member_snap in query.stream():
+        account_id = member_snap.reference.parent.parent.id
+        account_snap = _account_ref(db, account_id).get()
+        if account_snap.exists:
+            accounts.append(_account_out(account_id, account_snap.to_dict() or {}))
+    return accounts
+
+
+@router.get("/v1/accounts/{account_id}", status_code=status.HTTP_200_OK)
+def get_account(account_id: str, claims: Dict[str, Any] = Depends(require_bearer_token)) -> dict:
+    """Read. Only visible to active members of the account - an account's
+    name/tax_id/address are not public to any authenticated caller who
+    happens to know or guess an account id.
+    """
+    identity, _ = extract_identity_and_scopes_from_claims(claims)
+    db = _get_firestore_client()
+    snap = _account_ref(db, account_id).get()
+    if not snap.exists:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Account not found")
+    _require_active_member(db, account_id, identity)
+    return _account_out(account_id, snap.to_dict() or {})
+
+
+@router.patch("/v1/accounts/{account_id}", status_code=status.HTTP_200_OK)
+def update_account(
+    account_id: str,
+    body: AccountUpdateRequest,
+    claims: Dict[str, Any] = Depends(require_bearer_token),
+) -> dict:
+    """Partial update: name, tax_id, address, member_min_age_ms. Only
+    billing_admins of the account may update it.
+    """
+    identity, _ = extract_identity_and_scopes_from_claims(claims)
+    db = _get_firestore_client()
+
+    account_ref = _account_ref(db, account_id)
+    snap = account_ref.get()
+    if not snap.exists:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Account not found")
+
+    _require_billing_admin(db, account_id, identity)
+
+    updates = body.model_dump(exclude_unset=True)
+    if updates:
+        account_ref.update(updates)
+        snap = account_ref.get()
+
+    return _account_out(account_id, snap.to_dict() or {})
+
+
+@router.delete("/v1/accounts/{account_id}", status_code=status.HTTP_200_OK)
+def delete_account(account_id: str, claims: Dict[str, Any] = Depends(require_bearer_token)) -> dict:
+    """Soft-delete: `status: deactivated`. Only billing_admins may call this.
+
+    409 if any workspace still references this account. On success, cascades
+    to delete every member subdocument - no "deactivated but still has
+    members" state should exist afterward.
+    """
+    identity, _ = extract_identity_and_scopes_from_claims(claims)
+    db = _get_firestore_client()
+
+    account_ref = _account_ref(db, account_id)
+    snap = account_ref.get()
+    if not snap.exists:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Account not found")
+
+    _require_billing_admin(db, account_id, identity)
+
+    referencing = (
+        db.collection(WORKSPACES_COLLECTION)
+        .where("billing_account", "==", account_id)
+        .limit(1)
+    )
+    if list(referencing.stream()):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Account still has workspaces attached",
+        )
+
+    now_ms = int(time.time() * 1000)
+    account_ref.update({"status": "deactivated", "deactivated_at": now_ms})
+
+    for member_snap in _members_collection(db, account_id).stream():
+        member_snap.reference.delete()
+
+    updated = account_ref.get()
+    return _account_out(account_id, updated.to_dict() or {})

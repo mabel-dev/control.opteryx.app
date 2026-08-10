@@ -1,0 +1,35 @@
+from fastapi import APIRouter
+
+from .access import router as access_router
+from .accounts import router as accounts_router
+from .domains import router as domains_router
+from .health import router as health_router
+from .idp_policy import router as idp_policy_router
+from .invoices import router as invoices_router
+from .members import router as members_router
+from .payment_methods import router as payment_methods_router
+from .workspaces import router as workspaces_router
+
+router = APIRouter()
+
+# Account administration and commerce (from billing.opteryx). These modules
+# declare their full paths inline - `/v1/accounts`, `/v1/invoices`,
+# `/v1/workspaces` - rather than using a router prefix.
+router.include_router(accounts_router)
+router.include_router(members_router)
+router.include_router(payment_methods_router)
+router.include_router(invoices_router)
+router.include_router(workspaces_router)
+
+# Sign-in requirements and the domain claims that back them. Mounted after
+# `accounts_router` so the static `/v1/accounts/{id}/idp-policy` segments are
+# registered alongside, not shadowed by, `/v1/accounts/{account_id}`.
+router.include_router(idp_policy_router)
+router.include_router(domains_router)
+
+# Access control (from policy.opteryx). `access.py` mounts itself under a
+# router prefix of `/v1/access`, so its paths do not collide with the
+# `/v1/accounts` routes above despite the shared "acc" stem.
+router.include_router(access_router)
+
+router.include_router(health_router)

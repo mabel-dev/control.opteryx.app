@@ -1,0 +1,158 @@
+"""Authentication dependencies for the billing service."""
+
+from typing import Any
+from typing import Dict
+from typing import Optional
+
+import requests
+from fastapi import Header
+from fastapi import HTTPException
+from fastapi import status
+from jose import JWTError
+from jose import jwt as jose_jwt
+
+from app.config_client import get_config
+from app.logging_utils import get_logger
+from app.secret_store import load_public_key
+
+logger = get_logger()
+
+
+def _fetch_jwks(auth_url: str, timeout: float = 2.0):
+    """Fetch JWKS from the auth server using optional discovery.
+    Falls back to `/.well-known/jwks.json`. Returns dict or None.
+    """
+    try:
+        discovery = requests.get(
+            f"{auth_url.rstrip('/')}/.well-known/openid-configuration", timeout=timeout
+        )
+        if discovery.status_code == 200:
+            jwks_uri = discovery.json().get("jwks_uri")
+            if jwks_uri:
+                r = requests.get(jwks_uri, timeout=timeout)
+                if r.status_code == 200:
+                    return r.json()
+    except requests.RequestException:
+        pass
+    try:
+        r = requests.get(f"{auth_url.rstrip('/')}/.well-known/jwks.json", timeout=timeout)
+        if r.status_code == 200:
+            return r.json()
+    except requests.RequestException:
+        pass
+    return None
+
+
+async def require_bearer_token(authorization: Optional[str] = Header(None)) -> Dict[str, Any]:
+    """Require and verify a bearer JWT.
+
+    This function verifies the JWT's signature, ensures the token is within its
+    validity window and checks the `iss` claim against a configured authority.
+
+    Returns the decoded claims on success, with 'token_type' field set to "user".
+    """
+    if not (authorization and authorization.lower().startswith("bearer ")):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Missing bearer token")
+    token = authorization.split(" ", 1)[1]
+
+    # Resolve expected values from environment
+    auth_url = get_config("AUTH_URL", "https://authenticate.opteryx.app")
+    issuer = get_config("JWT_ISSUER", auth_url)
+    audience = get_config("DATA_AUDIENCE", "opteryx")
+
+    try:
+        headers = jose_jwt.get_unverified_header(token)
+    except JWTError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token header"
+        ) from exc
+    alg = headers.get("alg")
+    kid = headers.get("kid")
+
+    # Check issuer/audience in the token claims (unverified) first
+    try:
+        claims_unverified = jose_jwt.get_unverified_claims(token)
+    except JWTError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token claims"
+        ) from exc
+
+    iss = claims_unverified.get("iss")
+    aud = claims_unverified.get("aud")
+    if iss != issuer:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token issuer")
+    if aud != audience:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token audience"
+        )
+
+    # fetching the public key via the secret store
+    try:
+        pub_key = load_public_key(kid)
+    except RuntimeError as exc:
+        logger.debug(f"load_public_key raised: {exc}")
+        pub_key = None
+
+    options = {"require_exp": True, "require_iss": True, "verify_nbf": True, "verify_iat": True}
+
+    # If we got a public key from the secret store, use it directly
+    if pub_key:
+        try:
+            claims = jose_jwt.decode(
+                token,
+                pub_key,
+                algorithms=[alg] if alg else None,
+                options=options,
+                issuer=issuer,
+                audience=audience,
+            )
+            # Add token_type to indicate this is a user token
+            claims["token_type"] = "user"
+            return claims
+        except JWTError as exc:
+            logger.info(f"Token verification failed with secret store key: {exc}")
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token"
+            ) from exc
+
+    raise HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED, detail="Token verification failed: no public key"
+    )
+
+
+def extract_identity_and_scopes_from_claims(claims: Dict[str, Any]) -> tuple[str, list[str]]:
+    """Extract a user identity and a list of scopes from JWT claims.
+
+    Identity preference order:
+    1. sub
+    2. email
+    3. preferred_username
+
+    Scopes can be provided in several forms depending on the issuer:
+    - 'scope' claim as a space-separated string
+    - 'scope' claim as a list
+    - 'scp' claim as a list (OIDC style)
+    - 'scopes' claim as a list
+
+    Returns a tuple ``(identity, scopes_list)``.
+    Raises ``HTTPException(401)`` when a usable identity cannot be found.
+    """
+    # Extract identity
+    identity = claims.get("sub") or claims.get("email") or claims.get("preferred_username")
+    if not identity:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED, detail="Missing token subject"
+        )
+
+    # Extract scopes
+    scopes_val = claims.get("scope") or claims.get("scp") or claims.get("scopes")
+    scopes: list[str] = []
+    if isinstance(scopes_val, str):
+        # 'scope' may be a space-delimited string
+        scopes = [s for s in scopes_val.split() if s]
+    elif isinstance(scopes_val, (list, tuple)):
+        scopes = [str(s) for s in scopes_val]
+    else:
+        scopes = []
+
+    return identity, scopes

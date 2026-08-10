@@ -1,0 +1,54 @@
+[build-system]
+requires = ["setuptools>=61.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "opteryx-control"
+version = "0.0.1"
+description = "Opteryx Control Plane service (accounts, members, workspaces, access, commerce)"
+requires-python = '>=3.14'
+dependencies = [
+    # Union of billing.opteryx and policy.opteryx, taking the higher pin where
+    # the two disagreed: fastapi 0.140.0 -> 0.141.1, cryptography 49 -> 50.
+    "brotli-asgi==1.6.0",
+    "cryptography==50.0.0",
+    "dnspython==2.8.0",
+    "fastapi==0.141.1",
+    "google-cloud-firestore==2.28.0",
+    "google-cloud-secret-manager==2.30.0",
+    "orjson==3.11.9",
+    "opteryx-catalog==0.4.*",
+    "opteryx-core>=0.9.49,<0.10",
+    "python-jose[cryptography]==3.5.0",
+    "python-multipart==0.0.32",
+    "requests==2.34.2",
+    "stripe==15.4.0",
+    "uvicorn[standard]==0.38.0",
+]
+
+[tool.setuptools.packages.find]
+# Without this, setuptools' flat-layout autodiscovery sees both `app` and
+# `cloudbuild` as top-level packages and refuses to build. billing.opteryx and
+# policy.opteryx never hit this because their Dockerfiles copy only
+# pyproject.toml before `uv sync`, so no sibling directories exist at install
+# time - but it breaks `pip install -e .` locally.
+include = ["app*"]
+
+[tool.isort]
+profile = "black"
+extend_skip_glob = ["tests/**"]
+skip_gitignore = true
+line_length = 100
+multi_line_output = 9
+force_single_line = true
+float_to_top = true
+ensure_newline_before_comments = true
+
+[tool.ruff]
+line-length = 100
+indent-width = 4
+target-version = 'py314'
+
+[tool.ruff.format]
+docstring-code-format = true
+docstring-code-line-length = 100
