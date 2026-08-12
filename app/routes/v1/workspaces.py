@@ -52,12 +52,15 @@ from app.logging_utils import get_logger
 from app.models.policy import GenesisGrant
 from app.models.policy import GenesisGrantRequest
 from app.routes.v1.access import create_genesis_policies
+from app.workspaces import DELETION_PROTECTION_PROPERTY
+from app.workspaces import EGRESS_PROTECTION_PROPERTY
 from app.workspaces import WorkspaceDeleted
 from app.workspaces import _workspace_ref
 from app.workspaces import _workspaces_collection
 from app.workspaces import build_catalog
 from app.workspaces import call_lifecycle_method
 from app.workspaces import get_workspace_properties
+from app.workspaces import guard_is_on
 from app.workspaces import new_workspace_doc
 
 logger = get_logger()
@@ -344,6 +347,16 @@ def list_account_workspaces(
         out["deleted_by"] = props.get("deleted-by")
         out["locked_by"] = props.get("locked-by")
         out["locked_at_ms"] = props.get("locked-at-ms")
+        # The two guard flags, which `locked_by` above is NOT. `locked-by` is
+        # the two-person asset lock; these are the workspace properties set by
+        # ALTER WORKSPACE and enforced in opteryx-catalog, and until now this
+        # listing reported neither. That left every consumer reading the lock
+        # in their place - which is null on almost every workspace - and so
+        # showing "unprotected" for workspaces that are protected, the unsafe
+        # direction to be wrong in. Resolved to plain booleans by guard_is_on:
+        # unset means ON, and that rule belongs on this side of the wire.
+        out["deletion_protection"] = guard_is_on(props, DELETION_PROTECTION_PROPERTY)
+        out["egress_protection"] = guard_is_on(props, EGRESS_PROTECTION_PROPERTY)
         results.append(out)
 
     return results

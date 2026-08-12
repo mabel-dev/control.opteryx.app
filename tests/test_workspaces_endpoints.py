@@ -424,6 +424,70 @@ def test_list_shows_soft_deleted_workspace_to_its_owner(db, as_identity, catalog
     assert body[0]["deleted_at_ms"] == 1_000
 
 
+def test_list_reports_guards_default_on_when_unset(db, as_identity, catalog_registry):
+    """A workspace nobody has configured is protected on both counts.
+
+    The catalog's guards are tri-state and resolve unset -> ON, so the
+    listing must not pass the raw absence through as "off".
+    """
+    _seed_account(db)
+    _seed_member(db, "acct1", "plain-member", role="member")
+    _seed_workspace(db, "ws1", billing_account="acct1", members=[{"identity": "owner1", "role": "owner"}])
+    catalog_registry["ws1"] = {}
+    as_identity("plain-member")
+
+    r = client.get("/v1/accounts/acct1/workspaces", headers={"Authorization": "Bearer t"})
+    assert r.status_code == 200
+    body = r.json()[0]
+    assert body["deletion_protection"] is True
+    assert body["egress_protection"] is True
+
+
+def test_list_reports_guards_turned_off(db, as_identity, catalog_registry):
+    """Only an explicit falsey value turns a guard off - what the engine
+    writes for `ALTER WORKSPACE ... SET <guard> TO OFF`."""
+    _seed_account(db)
+    _seed_member(db, "acct1", "plain-member", role="member")
+    _seed_workspace(db, "ws1", billing_account="acct1", members=[{"identity": "owner1", "role": "owner"}])
+    catalog_registry["ws1"] = {"deletion_protection": False, "egress_protection": False}
+    as_identity("plain-member")
+
+    r = client.get("/v1/accounts/acct1/workspaces", headers={"Authorization": "Bearer t"})
+    assert r.status_code == 200
+    body = r.json()[0]
+    assert body["deletion_protection"] is False
+    assert body["egress_protection"] is False
+
+
+def test_list_reports_guards_independently_of_the_lock(db, as_identity, catalog_registry):
+    """`locked-by` is NOT deletion protection, and this pins that apart.
+
+    They are separate mechanisms on the same `$properties` doc: `locked-by`
+    is the two-person asset lock, `deletion_protection` is the guard SQL
+    sets. Consumers used to read the first in place of the second, which
+    reported almost every workspace unprotected because almost none of them
+    hold a lock. A workspace with a lock and guards left off must report the
+    lock set and the guards off - neither leaking into the other.
+    """
+    _seed_account(db)
+    _seed_member(db, "acct1", "plain-member", role="member")
+    _seed_workspace(db, "ws1", billing_account="acct1", members=[{"identity": "owner1", "role": "owner"}])
+    catalog_registry["ws1"] = {
+        "locked-by": "owner1",
+        "locked-at-ms": 1_000,
+        "deletion_protection": False,
+        "egress_protection": False,
+    }
+    as_identity("plain-member")
+
+    r = client.get("/v1/accounts/acct1/workspaces", headers={"Authorization": "Bearer t"})
+    assert r.status_code == 200
+    body = r.json()[0]
+    assert body["locked_by"] == "owner1"
+    assert body["deletion_protection"] is False
+    assert body["egress_protection"] is False
+
+
 # ---------------------------------------------------------------------------
 # DELETE /v1/workspaces/{name} - soft delete
 # ---------------------------------------------------------------------------
@@ -485,10 +549,16 @@ def test_delete_already_deleted_is_404(db, as_identity, catalog_registry):
 
 
 # ---------------------------------------------------------------------------
-# There are no lock/unlock endpoints - the lock is set and cleared from SQL
-# (`ALTER WORKSPACE <name> SET delete_protection TO OFF`). This service only
+# There are no lock/unlock endpoints. `locked-by` is opteryx-catalog's
+# two-person asset lock, taken via `lock_workspace(author)`; this service only
 # reads it, covered by `test_delete_blocked_while_locked` above and the
 # `locked_by`/`locked_at_ms` assertions in the listing tests.
+#
+# It is NOT what `ALTER WORKSPACE <name> SET deletion_protection TO ON|OFF`
+# writes - that is a separate `$properties` flag, enforced inside the catalog
+# and reported by the listing since the guard fields were added. This note
+# used to conflate the two, which is how consumers ended up reading the lock
+# as if it were deletion protection.
 # ---------------------------------------------------------------------------
 
 

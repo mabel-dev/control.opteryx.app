@@ -159,7 +159,9 @@ def build_catalog(workspace: str, include_deleted: bool = False):
 
 def get_workspace_properties(catalog) -> Dict[str, Any]:
     """Read the workspace's `$properties` doc off a constructed catalog
-    handle - `locked-by`/`locked-at-ms`/`deleted-at-ms`/`deleted-by`.
+    handle - `locked-by`/`locked-at-ms`/`deleted-at-ms`/`deleted-by`, plus
+    the `deletion_protection`/`egress_protection` guards (see
+    `guard_is_on`).
 
     `opteryx_catalog` doesn't expose a public accessor for this - only the
     private `_catalog_ref` attribute - so this reaches into it directly,
@@ -171,6 +173,39 @@ def get_workspace_properties(catalog) -> Dict[str, Any]:
     if not snap.exists:
         return {}
     return snap.to_dict() or {}
+
+
+# The two workspace guard flags, written by
+# `ALTER WORKSPACE <name> SET <property> TO ON|OFF` and enforced inside
+# opteryx-catalog. Named here so the listing can report them: they are NOT
+# `locked-by`, which is the separate two-person asset lock this module
+# already forwards, and reading one for the other is exactly the mix-up this
+# exists to stop.
+DELETION_PROTECTION_PROPERTY = "deletion_protection"
+EGRESS_PROTECTION_PROPERTY = "egress_protection"
+
+
+def guard_is_on(properties: Dict[str, Any], name: str) -> bool:
+    """Whether a workspace guard flag is on, tri-state resolved.
+
+    Mirrors `opteryx_catalog.opteryx_catalog._guard_is_on`, which is the
+    enforcing copy and therefore the definition; it's private, so rather than
+    import it this restates the one rule it has and stays a line-for-line
+    match. Both guards default to protecting: unset (or no `$properties` doc
+    at all) means ON, and only an explicit falsey value turns one off. Any
+    other stored value keeps the guard on, so a hand-written "OFF" string
+    fails closed rather than silently clearing it.
+
+    Resolving here rather than forwarding the raw tri-state is deliberate.
+    Callers want to know whether the workspace is protected, and every one
+    that got the raw value would have to re-derive "unset means on" for
+    itself - a rule that is not guessable from the value and is unsafe to get
+    backwards.
+    """
+    value = properties.get(name)
+    if value is None:
+        return True
+    return bool(value)
 
 
 def call_lifecycle_method(catalog, method_name: str, **kwargs):
