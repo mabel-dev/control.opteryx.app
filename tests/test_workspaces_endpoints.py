@@ -46,7 +46,14 @@ client = TestClient(app)
 @pytest.fixture
 def db(monkeypatch):
     fake = FakeFirestore()
-    monkeypatch.setattr("app.routes.v1.workspaces._get_firestore_client", lambda: fake)
+    # Accepts the `database=` kwarg the real client takes: most routes here
+    # want this service's own `(default)` database and call it bare, but the
+    # guard-properties route reaches the `catalogs` database by name. One fake
+    # backs both - nothing in these tests depends on them being distinct.
+    monkeypatch.setattr(
+        "app.routes.v1.workspaces._get_firestore_client",
+        lambda database="(default)": fake,
+    )
     return fake
 
 
@@ -486,6 +493,57 @@ def test_list_reports_guards_independently_of_the_lock(db, as_identity, catalog_
     assert body["locked_by"] == "owner1"
     assert body["deletion_protection"] is False
     assert body["egress_protection"] is False
+
+
+# ---------------------------------------------------------------------------
+# GET /v1/workspaces/{name}/properties - guard flags, keyed by workspace
+# ---------------------------------------------------------------------------
+# `_check_workspace_access` is patched rather than exercised: it queries the
+# access policies with `filter=FieldFilter(...)`, which `FakeFirestore` does
+# not model, and its own behaviour is covered by the access-route tests. What
+# matters here is that this route consults it, honours its answer, and reads
+# the guards off the catalog handle.
+
+
+def test_guard_properties_requires_workspace_access(db, as_identity, catalog_registry):
+    catalog_registry["ws1"] = {}
+    as_identity("outsider")
+
+    with patch("app.routes.v1.workspaces._check_workspace_access", return_value=False):
+        r = client.get("/v1/workspaces/ws1/properties", headers={"Authorization": "Bearer t"})
+
+    # 404 not 403 - an outsider does not learn the workspace exists.
+    assert r.status_code == 404
+
+
+def test_guard_properties_needs_no_billing_row(db, as_identity, catalog_registry):
+    """The whole point of this route: `ws1` is seeded into the catalog only,
+    with no `workspaces/{name}` doc and no billing account anywhere, and it
+    still reports its guards."""
+    catalog_registry["ws1"] = {"deletion_protection": False}
+    as_identity("owner1")
+
+    with patch("app.routes.v1.workspaces._check_workspace_access", return_value=True):
+        r = client.get("/v1/workspaces/ws1/properties", headers={"Authorization": "Bearer t"})
+
+    assert r.status_code == 200
+    body = r.json()
+    assert body["name"] == "ws1"
+    assert body["deletion_protection"] is False
+    # Unset resolves to ON, same rule the listing applies.
+    assert body["egress_protection"] is True
+
+
+def test_guard_properties_defaults_both_on_when_unset(db, as_identity, catalog_registry):
+    catalog_registry["ws1"] = {}
+    as_identity("owner1")
+
+    with patch("app.routes.v1.workspaces._check_workspace_access", return_value=True):
+        r = client.get("/v1/workspaces/ws1/properties", headers={"Authorization": "Bearer t"})
+
+    assert r.status_code == 200
+    assert r.json()["deletion_protection"] is True
+    assert r.json()["egress_protection"] is True
 
 
 # ---------------------------------------------------------------------------

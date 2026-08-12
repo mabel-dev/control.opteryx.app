@@ -51,6 +51,7 @@ from app.core import _get_firestore_client
 from app.logging_utils import get_logger
 from app.models.policy import GenesisGrant
 from app.models.policy import GenesisGrantRequest
+from app.routes.v1.access import _check_workspace_access
 from app.routes.v1.access import create_genesis_policies
 from app.workspaces import DELETION_PROTECTION_PROPERTY
 from app.workspaces import EGRESS_PROTECTION_PROPERTY
@@ -360,6 +361,53 @@ def list_account_workspaces(
         results.append(out)
 
     return results
+
+
+@router.get("/v1/workspaces/{name}/properties", status_code=status.HTTP_200_OK)
+def get_workspace_guard_properties(
+    name: str, claims: Dict[str, Any] = Depends(require_bearer_token)
+) -> dict:
+    """The workspace's guard flags, for ANY workspace the caller owns.
+
+    The account listing above answers the same question, but only for
+    workspaces registered with a billing account - it is driven by
+    `where("billing_account", "==", ...)`, so a workspace that predates
+    billing.opteryx or was created any other way is simply absent from it.
+    That left the UI unable to read its own setting back for those, which is
+    not a state a protection control can be in: a switch that cannot report
+    what it is set to is a switch nobody can trust.
+
+    So this is keyed by workspace and nothing else. Authorization comes from
+    the access policies (`_check_workspace_access`, owner/admin on the
+    workspace itself), NOT from billing-account membership - the same reason
+    the route exists at all, since an unregistered workspace has no billing
+    account to be a member of. The catalog handle is built by name, which
+    needs no billing row either.
+
+    Returns the same resolved booleans as the listing, so a caller can use
+    either source without knowing which one answered.
+    """
+    identity, _ = extract_identity_and_scopes_from_claims(claims)
+
+    catalog_db = _get_firestore_client(database="catalogs")
+    if catalog_db is None:
+        raise HTTPException(
+            status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+            detail="dependent service unavailable: firestore",
+        )
+    if not _check_workspace_access(catalog_db, name, identity):
+        # 404, not 403: a caller with no grant on this workspace should not
+        # learn it exists, which is how every other workspace-scoped route
+        # here answers an outsider.
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="workspace not found")
+
+    catalog = _get_catalog_or_404(name, include_deleted=False)
+    props = get_workspace_properties(catalog)
+    return {
+        "name": name,
+        "deletion_protection": guard_is_on(props, DELETION_PROTECTION_PROPERTY),
+        "egress_protection": guard_is_on(props, EGRESS_PROTECTION_PROPERTY),
+    }
 
 
 # --------------------------------------------------------------------------
