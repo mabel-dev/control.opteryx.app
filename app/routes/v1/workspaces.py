@@ -386,6 +386,13 @@ def delete_workspace(name: str, claims: Dict[str, Any] = Depends(require_bearer_
     workspace is safe to remove - see api-v2.md's lock design ("this is
     mostly about accidental [deletion]... defeating this control is about
     intent").
+
+    NOTE the 423 below tests `locked-by` only. `deletion_protection` - the
+    separate guard SQL sets, which defaults to ON - is enforced deeper, by
+    `soft_delete_workspace` raising `WorkspaceDeletionProtected`, and that
+    is not caught here so it surfaces as a 500 rather than a 423. Worth
+    turning into a real 423 alongside this one; not done here because it
+    changes the status a live caller sees.
     """
     identity, _ = extract_identity_and_scopes_from_claims(claims)
 
