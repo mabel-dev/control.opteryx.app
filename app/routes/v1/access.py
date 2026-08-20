@@ -377,6 +377,31 @@ def _resource_exists(db, pattern: str) -> bool:
     return False
 
 
+def _workspace_is_bound(db, workspace: str) -> bool:
+    """Whether `workspace` is bound to an external catalog.
+
+    A bound workspace carries a `catalog` block on its `$properties` doc (see
+    opteryx-catalog's WORKSPACE_CATALOG_RESOLUTION.md) and has NO dataset docs
+    in this database for `_resource_exists` to find -- its datasets live in
+    the external catalog. Enforcement never needs an existence check (a grant
+    is a pattern, matched against relation names at query time), so the
+    create-policy pre-check skips itself for bound workspaces rather than
+    round-tripping to an external catalog just to validate a grant target.
+
+    A read failure returns False -- "can't tell" falls through to the normal
+    existence check rather than silently waiving it.
+    """
+    if not _is_literal_segment(workspace):
+        return False
+    try:
+        snap = db.collection(workspace).document("$properties").get()
+    except Exception:
+        return False
+    if not snap.exists:
+        return False
+    return bool((snap.to_dict() or {}).get("catalog"))
+
+
 def _list_workspace_datasets(db, workspace: str) -> list[tuple[str, str]]:
     """List every (collection, dataset) pair that actually exists in `workspace`.
 
@@ -710,7 +735,17 @@ def create_policy(
                     detail="user is currently blocked from receiving new access",
                 )
 
-        if not _resource_exists(db, request.pattern):
+        if _workspace_is_bound(db, _pattern_segments(request.pattern)[0]):
+            # Bound workspace: the courtesy existence check has nothing local
+            # to check against and is deliberately skipped (see
+            # _workspace_is_bound). The grant is still pattern-validated and
+            # authority-checked above; only the does-the-target-exist
+            # nicety is waived.
+            logger.info(
+                f"grant existence pre-check skipped: workspace "
+                f"{_pattern_segments(request.pattern)[0]!r} is bound to an external catalog"
+            )
+        elif not _resource_exists(db, request.pattern):
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=f"pattern {request.pattern!r} does not reference an existing workspace, collection, or dataset",

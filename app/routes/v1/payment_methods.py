@@ -68,6 +68,7 @@ from app.auth.deps import extract_identity_and_scopes_from_claims
 from app.auth.deps import require_bearer_token
 from app.billing_accounts import _account_ref
 from app.billing_accounts import _member_ref
+from app.billing_accounts import member_is_person
 from app.billing_accounts import new_payment_method
 from app.core import _get_firestore_client
 from app.logging_utils import get_logger
@@ -136,7 +137,7 @@ def _require_active_member(db, account_id: str, identity: str) -> None:
     """
     member_snap = _member_ref(db, account_id, identity).get()
     data = member_snap.to_dict() if member_snap.exists else None
-    if not data or data.get("status") != "active":
+    if not data or data.get("status") != "active" or not member_is_person(data):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Account not found")
 
 

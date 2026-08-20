@@ -31,10 +31,12 @@ from pydantic import BaseModel
 from app.auth.deps import extract_identity_and_scopes_from_claims
 from app.auth.deps import require_bearer_token
 from app.billing_accounts import DEFAULT_MEMBER_MIN_AGE_MS
+from app.billing_accounts import ROLE_SERVICE_ACCOUNT
 from app.billing_accounts import _account_ref
 from app.billing_accounts import _member_ref
 from app.billing_accounts import _members_collection
 from app.billing_accounts import find_existing_membership
+from app.billing_accounts import member_is_person
 from app.billing_accounts import new_member_doc
 from app.config_client import get_config
 from app.core import _get_firestore_client
@@ -104,7 +106,7 @@ def _require_active_member(db, account_id: str, identity: str) -> dict:
     be able to tell membership-only resources like this one apart from
     the account itself being gone."""
     member = _get_membership(db, account_id, identity)
-    if not member or member.get("status") != "active":
+    if not member or member.get("status") != "active" or not member_is_person(member):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="account not found")
     return member
 
@@ -264,6 +266,12 @@ def list_members(
     members: List[dict] = []
     for snap in _members_collection(db, account_id).stream():
         data = snap.to_dict() or {}
+        # Service accounts share this collection but are not people, and the
+        # only two actions this list offers - change role, remove - both
+        # refuse them. They are listed by
+        # GET /v1/accounts/{id}/service-accounts, which also reports the quota.
+        if not member_is_person(data):
+            continue
         if data.get("status") == "pending":
             expires_at = data.get("invite_expires_at")
             if expires_at is not None and now_ms > expires_at:
@@ -357,6 +365,18 @@ def remove_member(
     if not target:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="member not found")
 
+    if target.get("role") == ROLE_SERVICE_ACCOUNT:
+        # Not a person, so "leaving your own account" does not apply - and the
+        # self-removal branch below deliberately skips the admin check, which
+        # would otherwise be a service account's way to detach itself from the
+        # bill it is running up. Detaching one goes through
+        # /v1/accounts/{id}/service-accounts/{identity}, which is authorized
+        # as a human action.
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="use /v1/accounts/{account_id}/service-accounts/{identity} to remove a service account",
+        )
+
     if caller_identity != identity:
         _require_billing_admin(db, account_id, caller_identity)
 
@@ -395,6 +415,15 @@ def update_member_role(
     target = _get_membership(db, account_id, identity)
     if not target:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="member not found")
+
+    if target.get("role") == ROLE_SERVICE_ACCOUNT:
+        # `role` is what every check in this service reads to decide a machine
+        # identity is not a person. Letting this route rewrite it would turn a
+        # service account into a member - or a billing_admin - with one call.
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="a service account's role cannot be changed",
+        )
 
     _member_ref(db, account_id, identity).update({"role": body.role})
     target["role"] = body.role

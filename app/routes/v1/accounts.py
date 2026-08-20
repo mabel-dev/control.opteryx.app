@@ -35,6 +35,7 @@ from app.billing_accounts import _accounts_collection
 from app.billing_accounts import _member_ref
 from app.billing_accounts import _members_collection
 from app.billing_accounts import find_existing_membership
+from app.billing_accounts import member_is_person
 from app.billing_accounts import new_account_doc
 from app.billing_accounts import new_genesis_member_doc
 from app.core import _get_firestore_client
@@ -86,7 +87,7 @@ def _require_active_member(db, account_id: str, identity: str) -> None:
     """
     snap = _member_ref(db, account_id, identity).get()
     data = snap.to_dict() if snap.exists else None
-    if not data or data.get("status") != "active":
+    if not data or data.get("status") != "active" or not member_is_person(data):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Account not found")
 
 
@@ -140,6 +141,13 @@ def list_accounts(claims: Dict[str, Any] = Depends(require_bearer_token)) -> Lis
 
     accounts = []
     for member_snap in query.stream():
+        # This route reads member rows directly rather than going through
+        # `_require_active_member`, so the "not a person" test has to be
+        # repeated here - a service account holds an active row, and without
+        # this it could enumerate and read the billing account it is attached
+        # to (name, tax id, address, plan).
+        if not member_is_person(member_snap.to_dict() or {}):
+            continue
         account_id = member_snap.reference.parent.parent.id
         account_snap = _account_ref(db, account_id).get()
         if account_snap.exists:

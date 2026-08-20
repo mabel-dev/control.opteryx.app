@@ -48,6 +48,7 @@ from app.auth.deps import extract_identity_and_scopes_from_claims
 from app.auth.deps import require_bearer_token
 from app.billing_accounts import _account_ref
 from app.billing_accounts import _member_ref
+from app.billing_accounts import member_is_person
 from app.core import _get_firestore_client
 from app.logging_utils import get_logger
 from app.models.policy import GenesisGrant
@@ -120,7 +121,7 @@ def _require_billing_admin(db, account_id: str, identity: str) -> None:
 def _require_active_account_member(db, account_id: str, identity: str) -> None:
     snap = _member_ref(db, account_id, identity).get()
     data = snap.to_dict() if snap.exists else None
-    if not data or data.get("status") != "active":
+    if not data or data.get("status") != "active" or not member_is_person(data):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Account not found")
 
 

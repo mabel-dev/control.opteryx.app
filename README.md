@@ -16,6 +16,7 @@ moved, and the cutover plan.
 | `/v1/accounts/{id}/payment-methods` | Payment methods (Stripe) | billing.opteryx |
 | `/v1/accounts/{id}/payments` | One-off payments | billing.opteryx |
 | `/v1/accounts/{id}/workspaces` | Workspaces on an account | billing.opteryx |
+| `/v1/accounts/{id}/service-accounts` | Machine identities on an account, and the plan's quota | new |
 | `/v1/accounts/{id}/idp-policy` | Sign-in requirements | new |
 | `/v1/accounts/{id}/idp-policy/preview` | Who a candidate policy would admit | new |
 | `/v1/accounts/{id}/idp-policy/denials` | Recent refused sign-ins | new |

@@ -8,6 +8,8 @@ from .idp_policy import router as idp_policy_router
 from .invoices import router as invoices_router
 from .members import router as members_router
 from .payment_methods import router as payment_methods_router
+from .service_accounts import router as service_accounts_router
+from .workspace_catalog import router as workspace_catalog_router
 from .workspaces import router as workspaces_router
 
 router = APIRouter()
@@ -18,8 +20,13 @@ router = APIRouter()
 router.include_router(accounts_router)
 router.include_router(members_router)
 router.include_router(payment_methods_router)
+router.include_router(service_accounts_router)
 router.include_router(invoices_router)
 router.include_router(workspaces_router)
+# Which catalog service backs a workspace (`/v1/workspaces/{name}/catalog`) -
+# a static trailing segment, so it composes with the `/v1/workspaces/{name}`
+# routes above without shadowing them.
+router.include_router(workspace_catalog_router)
 
 # Sign-in requirements and the domain claims that back them. Mounted after
 # `accounts_router` so the static `/v1/accounts/{id}/idp-policy` segments are

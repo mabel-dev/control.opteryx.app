@@ -46,6 +46,42 @@ LIMITED_PLANS = frozenset({PLAN_FREE, PLAN_PREPAID})
 HOUSE_ACCOUNT_ID = "opteryx"
 
 
+# Roles on a member row. The first two are people; the third is not, and is
+# deliberately outside the set the invite and role-change routes accept - a
+# service account must never be promotable to billing_admin, and a human must
+# never be demotable into a row that bypasses the age gate.
+ROLE_BILLING_ADMIN = "billing_admin"
+ROLE_MEMBER = "member"
+ROLE_SERVICE_ACCOUNT = "service_account"
+
+#: How many service accounts each **effective** plan may hold; `None` is
+#: unlimited. `free` is zero on purpose - this is the feature unlock. A machine
+#: identity that can be granted access to data is exactly the thing a free
+#: account should not be able to mint an unbounded supply of, and pinning the
+#: limit to `effective_plan` rather than the stored `plan` means detaching the
+#: card closes the door the same way it drops usage back to free-tier limits.
+#:
+#: Existing service accounts are NOT deleted when an account falls back to
+#: free - nothing here revokes, it only refuses to add. Silently breaking a
+#: customer's CI because a card expired is not a downgrade, it is an outage.
+SERVICE_ACCOUNT_LIMITS = {
+    PLAN_FREE: 0,
+    PLAN_PREPAID: 5,
+    PLAN_PAYG: 25,
+    PLAN_HOUSE: None,
+}
+
+
+def service_account_limit(plan: str) -> Optional[int]:
+    """How many service accounts `plan` may hold, or None for unlimited.
+
+    An unknown or missing plan gets the free-plan limit, for the same reason
+    `plan_is_limited` treats it as limited: a typo'd field should not be a way
+    to mint identities.
+    """
+    return SERVICE_ACCOUNT_LIMITS.get(plan, SERVICE_ACCOUNT_LIMITS[PLAN_FREE])
+
+
 def plan_is_limited(plan: str) -> bool:
     """Whether `plan` has usage limits enforced against it.
 
@@ -184,6 +220,70 @@ def new_genesis_member_doc(identity: str, min_age_ms: int) -> dict[str, Any]:
     }
 
 
+def new_service_account_member_doc(identity: str, created_by: str) -> dict[str, Any]:
+    """Shape for a service account's `members/{identity}` document.
+
+    A service account is a member of a billing account the same way a person
+    is - that is what makes its usage land on someone's bill, through the same
+    `find_existing_membership` lookup authenticate.opteryx already does when
+    it mints a token. It is not a person, though, and three fields say so:
+
+    - **`role` is `service_account`,** outside the set the invite and
+      role-change routes accept. It can never be made a billing_admin, and
+      `_require_active_member` refuses it outright - an active member row must
+      not hand a machine identity read access to invoices, members and payment
+      methods.
+    - **No invite.** `new_member_doc` writes a `pending` row with a 7-day
+      clock for a human to accept; there is nobody here to accept it, so this
+      is `active` immediately, the same as `new_genesis_member_doc`.
+    - **No age gate.** `eligible_at` is now. The gate exists to stop a
+      create/abuse/get-banned/recreate loop by a *person*, and the person who
+      created this one has already served it on an account that has already
+      served it - gating again would only mean a new service account
+      mysteriously cannot work for its first day. It adds no protection: an
+      operator who has cleared their own gate can already consume directly.
+    """
+    now_ms = int(time.time() * 1000)
+    return {
+        "identity": identity,
+        "role": ROLE_SERVICE_ACCOUNT,
+        "status": "active",
+        "invited_by": created_by,
+        "invited_at": now_ms,
+        # Nothing to accept, so nothing to expire.
+        "invite_expires_at": None,
+        "min_age_ms": 0,
+        "added_at": now_ms,
+        "eligible_at": now_ms,
+    }
+
+
+def member_is_person(member: Optional[dict]) -> bool:
+    """Whether a member row belongs to a human.
+
+    Every "is the caller an active member" check in this service has to ask
+    this, and there are four of them (accounts, members, payment methods,
+    workspaces), so the test lives here rather than four times over.
+
+    A service account holds a real, active member row - that is what puts its
+    usage on a bill - but it is a machine identity, and an active row must not
+    be mistaken for permission to read invoices, list the people on the
+    account, or touch the card. The `billing_admin` checks are already safe by
+    construction (a service account's role is never `billing_admin`); the
+    any-active-member checks are not, and this is what they call.
+    """
+    return bool(member) and member.get("role") != ROLE_SERVICE_ACCOUNT
+
+
+def count_service_accounts(db, account_id: str) -> int:
+    """How many service accounts this billing account currently holds."""
+    return sum(
+        1
+        for snap in _members_collection(db, account_id).stream()
+        if (snap.to_dict() or {}).get("role") == ROLE_SERVICE_ACCOUNT
+    )
+
+
 def find_existing_membership(db, identity: str) -> Optional[dict]:
     """Return the caller's existing active/pending membership row, if any.
 
@@ -212,9 +312,7 @@ def find_existing_membership(db, identity: str) -> Optional[dict]:
     return data
 
 
-def new_payment_method(
-    stripe_payment_method_id: str, brand: str, last4: str
-) -> dict[str, Any]:
+def new_payment_method(stripe_payment_method_id: str, brand: str, last4: str) -> dict[str, Any]:
     """Shape for the embedded `payment_method` field on an account doc.
 
     Single slot, not a subcollection - api-v2.md: "one payment method at a

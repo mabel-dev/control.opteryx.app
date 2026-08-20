@@ -77,6 +77,33 @@ for that identity — invite fails if the invitee is already on another
 account; accept fails (409) if they somehow acquired one between invite and
 accept (race, not expected to be common).
 
+### `billing_accounts/{account_id}/members/{identity}` — service accounts
+
+A service account holds a member row like a person, because that row is what
+puts its usage on a bill. Three fields say it is not a person:
+
+- **`role: "service_account"`** — outside the `{billing_admin, member}` set
+  the invite and role-change routes accept. It can never be promoted, and
+  `PATCH /members/{identity}` refuses it (409) precisely because `role` is
+  what every check reads to decide this is not a person.
+- **`status: "active"` with no invite.** `invite_expires_at` is null — there
+  is nobody to accept anything. Same as the genesis member row.
+- **No age gate.** `eligible_at == added_at`, `min_age_ms: 0`. The gate is a
+  fraud control on people, and the person who created this one has already
+  served it on an account that has already served it. Gating again would only
+  mean a new service account mysteriously cannot work for its first day.
+
+**An active member row is not permission to read the account.** Every
+"any active member" check (`accounts`, `members`, `payment-methods`,
+`workspaces`, and the direct member-row walk in `GET /v1/accounts`) calls
+`member_is_person()` and refuses these rows — otherwise attaching a machine to
+a bill would hand it the account's invoices, members and card. `DELETE
+/v1/accounts/{id}/members/{identity}` also refuses them (409): its
+self-removal branch deliberately skips the billing_admin check, which would
+otherwise be a service account's way to detach itself from the bill it is
+running up. They are also filtered out of `GET /members`, which offers two
+actions that both refuse them.
+
 ### `billing_accounts/{account_id}.payment_method`
 
 One payment method at a time, so this is a single embedded field on the
@@ -130,6 +157,24 @@ are enforced against that usage, and who gets charged for it.
 | `prepaid` | yes | yes | Credit purchased up front, card attached |
 | `payg` | yes | **no** | Card attached, charged in arrears |
 | `house` | yes | **no** | The `opteryx` account only — never charged |
+
+**Service accounts are the plan-gated feature.** A service account is a
+machine identity created in `authenticate.opteryx` — a CI job, a script — and
+it is attached to a billing account as a member of its own, so its usage lands
+on that bill. How many a plan may hold is what makes it a paid feature:
+
+| Effective plan | Service accounts |
+|---|---|
+| `free` | 0 |
+| `prepaid` | 5 |
+| `payg` | 25 |
+| `house` | unlimited |
+
+Keyed on the **effective** plan, so detaching the card closes the door the
+same way it drops usage back to free-tier limits. Existing service accounts
+are never deleted by a downgrade — nothing revokes, the limit only refuses to
+add. Silently breaking a customer's CI because a card expired is not a
+downgrade, it is an outage.
 
 **"Metered" is not the same as "billed".** The house account is metered
 precisely because its usage still has to be visible: internal queries and
@@ -246,6 +291,24 @@ billing.opteryx's Firestore project/database.
 | POST | `/v1/accounts/{id}/members/{identity}/accept` | Invitee (authenticated as `{identity}`) flips `pending` → `active`, stamps `added_at`/`eligible_at`/`min_age_ms` at **acceptance** time — this is when the age-gate clock starts. 410 if `now > invite_expires_at`. |
 | DELETE | `/v1/accounts/{id}/members/{identity}` | Remove (also the path for withdrawing an unaccepted invite). |
 | PATCH | `/v1/accounts/{id}/members/{identity}` | `{role: "billing_admin"\|"member"}`. |
+
+### Service accounts — `/v1/accounts/{id}/service-accounts`
+
+| Method | Path | Notes |
+|---|---|---|
+| GET | `/v1/accounts/{id}/service-accounts` | List, plus `quota: {plan, used, limit}` so a caller can render "3 of 5 used" without knowing the plan table. Any active member. |
+| POST | `/v1/accounts/{id}/service-accounts` | `{identity}` — claims a seat, writing an active `service_account` member row. **402** when the plan has no room: the caller is permitted, the plan is what refuses. 409 if the identity already belongs to any billing account (membership is exclusive for machines exactly as for people). Any active member, not only a `billing_admin` — it is the ordinary way a developer gives a CI job an identity, and routing every one through a billing admin would make the feature unusable on the accounts that pay for it. The row records who did it. |
+| DELETE | `/v1/accounts/{id}/service-accounts/{identity}` | Release the seat. Any active member; not reachable by the service account itself. |
+
+Called by `authenticate.opteryx`, forwarding the original caller's JWT rather
+than a service-to-service credential — the same choice the invite path makes
+when calling `register.opteryx`, so the audit trail names the human who acted.
+
+**The seat is claimed before the identity exists.** `authenticate.opteryx`
+POSTs here first, then writes its own client record, and releases the seat if
+that fails. The other order risks the worse failure: a service account that
+authenticates and is billed to nobody. A seat with nothing behind it is
+visible, removable, and rolled back anyway.
 
 ### Workspaces — `/v1/workspaces/{name}`
 
