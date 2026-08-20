@@ -42,7 +42,10 @@ import sys
 
 import requests
 
-DEFAULT_BASE_URL = "https://policy.opteryx.app"
+# This script came over from policy.opteryx, which is now served by
+# control.opteryx. policy.opteryx.app remains a permanent alias, so `--base-url`
+# still accepts it.
+DEFAULT_BASE_URL = "https://control.opteryx.app"
 
 
 def _client(base_url: str, token: str) -> requests.Session:

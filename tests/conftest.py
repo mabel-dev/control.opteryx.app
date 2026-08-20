@@ -1,4 +1,4 @@
-"""Pytest configuration for billing.opteryx.app tests."""
+"""Pytest configuration for control.opteryx.app tests."""
 
 import os
 import sys
