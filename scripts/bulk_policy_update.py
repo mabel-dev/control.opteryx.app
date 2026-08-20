@@ -43,8 +43,7 @@ import sys
 import requests
 
 # This script came over from policy.opteryx, which is now served by
-# control.opteryx. policy.opteryx.app remains a permanent alias, so `--base-url`
-# still accepts it.
+# control.opteryx. The old policy.opteryx.app hostname is retired.
 DEFAULT_BASE_URL = "https://control.opteryx.app"
 
 

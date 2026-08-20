@@ -268,7 +268,13 @@ reconciled twice.
 
 ## Cutover
 
-Not started. Order matters:
+Done, 2026-08-20. `control.opteryx.app` serves commit `e2686da`; verified
+against production with authenticated read-only calls returning identical
+results from control and both old hosts before the switch. Clients (web.opteryx,
+terraform-provider-opteryx, the two test suites, docs.opteryx's API-doc
+generator) now address `control.opteryx.app`. Steps 4 and 5 were collapsed
+into a hard cutover rather than an alias period — see below. The order that was
+planned:
 
 1. Deploy control.opteryx to Cloud Run. Both old services stay live and
    authoritative.
@@ -276,10 +282,19 @@ Not started. Order matters:
    only.
 3. Move writes: web.opteryx and the terraform provider switch base URL. Both
    old services still answer.
-4. Keep `billing.opteryx.app` and `policy.opteryx.app` as permanent aliases to
+4. ~~Keep `billing.opteryx.app` and `policy.opteryx.app` as permanent aliases to
    the same Cloud Run service, so existing clients and any customer scripts
-   keep working indefinitely.
-5. Retire the old deployments once traffic on the old hostnames is zero.
+   keep working indefinitely.~~ **Superseded.** The old hostnames were killed
+   on 2026-08-20 rather than aliased — a deliberate call, taken once every
+   in-fleet client had been switched and verified. A permanent alias is
+   permanent maintenance: two extra names to keep mapped, to remember when
+   reasoning about traffic, and to explain to whoever reads this next. The
+   price is that the failure mode is hard — they resolve but 404 on every
+   path, so anything still addressing them is broken outright, with no grace
+   period and no fallback. That is the intended behaviour, not an oversight:
+   a caller that has not been migrated should find out immediately.
+5. ~~Retire the old deployments once traffic on the old hostnames is zero.~~
+   Done at the same time, for the same reason.
 
 Both services read and write the same Firestore documents, so steps 1–3 are
 genuinely safe to run concurrently — there is no data migration, only a change
