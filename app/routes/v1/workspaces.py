@@ -1,30 +1,31 @@
-"""Workspace endpoints - BILL-5 (create + manage-listing) and BILL-6
-(lifecycle: delete, restore).
+"""Workspace endpoints - create and the manage-listing.
 
 `PUT /v1/workspaces/{name}`, `GET /v1/accounts/{id}/workspaces`,
-`DELETE /v1/workspaces/{name}`, `POST /v1/workspaces/{name}/restore` - per
-docs/design/api-v2.md's Workspaces table and Data model section, and
-docs/design/implementation-tickets.md's BILL-5/BILL-6 entries.
+`GET /v1/workspaces/{name}/properties`.
 
-The lock (delete-protection) has no endpoint here: it is set and cleared
-through SQL against the workspace itself -
-`ALTER WORKSPACE <name> SET delete_protection TO OFF` - not over this API.
-This service only *reads* that state, to refuse a delete while it's held.
+Deletion has no endpoint here at all: it is DROP WORKSPACE, a SQL statement
+against opteryx-core, authorized by workspace ownership and enforced by the
+engine - see `opteryx_catalog.opteryx_catalog.OpteryxCatalog.drop_workspace`.
+It is immediate and total (every dataset/view, then the workspace's own
+`$properties` doc, gone in one statement) - there is no restore, and
+`billing_admin` carries no authority over it. The lock (deletion-protection)
+likewise has no endpoint here: it is set and cleared through SQL against the
+workspace itself - `ALTER WORKSPACE <name> SET deletion_protection TO OFF` -
+not over this API. This service only *reads* that state, for the listing.
 
-Two Firestore-adjacent stores are involved, on purpose (see api-v2.md's
-"Soft-delete visibility" section):
+Two Firestore-adjacent stores are involved, on purpose:
   - This service's own `(default)` database, `workspaces/{name}` doc:
     `billing_account`, `members` - see `app/workspaces.py`.
   - The `catalogs` Firestore database, read via an `opteryx_catalog.
-    OpteryxCatalog` handle's `$properties` doc: `locked-by`/`locked-at-ms`/
-    `deleted-at-ms`/`deleted-by`. This service authors the *delete/restore*
-    half of that lifecycle state by calling the catalog library's methods,
-    but does not keep its own copy of it, and never writes the lock.
+    OpteryxCatalog` handle's `$properties` doc: `locked-by`/`locked-at-ms`
+    and the two protection guards. This service never writes any of it.
 
-Authorization for every route here is decided in this module, not pushed
-into `opteryx_catalog` - per api-v2.md, billing.opteryx is "the unit doing
-the work" for workspace operations, and the library's lifecycle methods
-deliberately don't enforce identity rules themselves.
+The create route additionally *creates* that `$properties` document, which is
+what brings the workspace into existence as far as `opteryx_catalog` is
+concerned. Only creation writes it; every other route here still just reads.
+Together with policy.opteryx's grants that makes three stores a workspace has
+to land in, and the order they are written in is load-bearing - see
+`create_workspace`.
 
 Follows the same conventions as `app/routes/v1/accounts.py`/`members.py`:
 `Depends(require_bearer_token)` for auth, plain dict returns, Pydantic
@@ -53,22 +54,41 @@ from app.models.policy import GenesisGrant
 from app.models.policy import GenesisGrantRequest
 from app.routes.v1.access import _check_workspace_access
 from app.routes.v1.access import create_genesis_policies
+from app.workspaces import BILLING_ACCOUNT_PROPERTY
+from app.workspaces import CATALOG_RESERVED_MARKER
 from app.workspaces import DELETION_PROTECTION_PROPERTY
 from app.workspaces import EGRESS_PROTECTION_PROPERTY
-from app.workspaces import WorkspaceDeleted
+from app.workspaces import CatalogProvisioningFailed
 from app.workspaces import _workspace_ref
 from app.workspaces import _workspaces_collection
 from app.workspaces import build_catalog
-from app.workspaces import call_lifecycle_method
 from app.workspaces import get_workspace_properties
 from app.workspaces import guard_is_on
 from app.workspaces import new_workspace_doc
+from app.workspaces import provision_catalog_namespace
+from app.workspaces import read_catalog_properties
+from app.workspaces import release_catalog_namespace
 
 logger = get_logger()
 
 router = APIRouter()
 
-VALID_WORKSPACE_ROLES = {"owner", "admin", "writer", "reader"}
+VALID_WORKSPACE_ROLES = {"owner", "writer", "reader"}
+
+
+# Marker field on a `workspaces/{name}` document that holds the name without
+# it being a real workspace. Names are globally unique and claimed first-come
+# through `PUT /v1/workspaces/{name}`, and a taken name is not cleanly
+# recoverable (a half-succeeded genesis can strand one indefinitely; see
+# `_bootstrap_genesis_policies`), so anything the platform intends to use
+# itself has to be held before a customer takes it.
+#
+# The reservations are data, not a constant here: seeding a document is the
+# same mechanism that makes any other name unavailable, and holding a new name
+# is then a write rather than a deploy. See `scripts/reserve_workspace_names.py`
+# for the seed set and the rationale for each entry.
+RESERVED_MARKER = "reserved"
+
 
 class WorkspaceMemberGrant(BaseModel):
     identity: str
@@ -104,16 +124,6 @@ def _require_active_account_member(db, account_id: str, identity: str) -> None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Account not found")
 
 
-def _require_workspace_owner(ws: dict, identity: str) -> None:
-    members = ws.get("members") or []
-    is_owner = any(m.get("identity") == identity and m.get("role") == "owner" for m in members)
-    if not is_owner:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Caller is not an owner of this workspace",
-        )
-
-
 def _workspace_out(name: str, data: dict) -> dict:
     out = dict(data)
     out["name"] = name
@@ -121,23 +131,33 @@ def _workspace_out(name: str, data: dict) -> dict:
 
 
 def _get_workspace_or_404(db, name: str) -> dict:
+    """A reserved name reads as absent everywhere except the create route, which
+    needs to tell a claimant why it was refused. A reservation is a held name,
+    not a workspace: it has no billing account or members, so every route
+    reached through here would otherwise be resolving authority against nothing
+    (`_require_billing_admin(db, None, ...)` in particular).
+    """
     snap = _workspace_ref(db, name).get()
     if not snap.exists:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="workspace not found")
-    return snap.to_dict() or {}
+    data = snap.to_dict() or {}
+    if data.get(RESERVED_MARKER):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="workspace not found")
+    return data
 
 
 def _get_catalog_or_404(name: str, include_deleted: bool = False):
-    """Construct an `OpteryxCatalog` handle, translating `WorkspaceDeleted`
-    into the same 404 every other surface uses for a soft-deleted workspace
-    (api-v2.md: invisible everywhere except the owner-only manage-listing),
-    and any other construction failure (e.g. Firestore unreachable) into a
-    504, matching policy.opteryx's convention for a dependent-service outage.
+    """Construct an `OpteryxCatalog` handle, translating any construction
+    failure - `WorkspaceNotFound` included - into a 504, matching
+    policy.opteryx's convention for a dependent-service outage. The name is
+    now a slight misnomer: it used to also translate `WorkspaceDeleted` into
+    a 404 for a soft-deleted workspace, a case that no longer exists (DROP
+    WORKSPACE deletes the `$properties` doc outright rather than flagging
+    it, so a dropped workspace surfaces as `WorkspaceNotFound` like any
+    other absent one - through the same generic branch below, not a 404).
     """
     try:
         return build_catalog(name, include_deleted=include_deleted)
-    except WorkspaceDeleted:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="workspace not found") from None
     except Exception as exc:
         logger.error(f"failed to construct catalog handle for workspace {name!r}: {exc}")
         raise HTTPException(
@@ -146,11 +166,41 @@ def _get_catalog_or_404(name: str, include_deleted: bool = False):
         ) from exc
 
 
-def _call_lifecycle_or_501(catalog, method_name: str, **kwargs):
-    try:
-        return call_lifecycle_method(catalog, method_name, **kwargs)
-    except NotImplementedError as exc:
-        raise HTTPException(status_code=status.HTTP_501_NOT_IMPLEMENTED, detail=str(exc)) from exc
+def _rollback_partial_create(db, name: str, drop_billing_doc: bool, drop_namespace: bool) -> None:
+    """Undo this request's own writes after policy.opteryx has definitively
+    refused the genesis call, restoring the name to how this request found it.
+
+    Only ever asked to drop what this request created - the caller passes
+    `drop_billing_doc`/`drop_namespace` from the state it observed *before*
+    writing - so this cannot remove a document that predates the request.
+
+    This is the compensation the ordering was chosen to make possible: both
+    writes it undoes are local documents in stores this service owns, which is
+    why they run before the irreversible genesis call rather than after.
+
+    Deliberately NOT called when genesis fails in a way that leaves the outcome
+    unknown (a 5xx, a timeout, an unreachable service). A lost response to a
+    *successful* genesis is the exact failure that stranded `billtestws`, and
+    rolling back there would delete the only record able to recognize the retry
+    - reinstating the bug. Uncertainty keeps the record; a definitive refusal
+    releases the name.
+
+    Best-effort: a failure here is logged, not raised. The caller is already
+    returning an error, and the state left behind is visible in the account
+    listing and deletable, unlike what it replaced.
+    """
+    if drop_billing_doc:
+        try:
+            _workspace_ref(db, name).delete()
+        except Exception:
+            logger.exception(f"create_workspace: could not roll back workspaces/{name}")
+    if drop_namespace:
+        try:
+            release_catalog_namespace(name)
+        except Exception:
+            logger.exception(
+                f"create_workspace: could not roll back catalog namespace for {name!r}"
+            )
 
 
 def _bootstrap_genesis_policies(
@@ -199,21 +249,65 @@ def create_workspace(
     """Idempotent create. Caller must be an active `billing_admin` on
     `body.billing_account`.
 
-    Bootstraps the workspace's access policies for the explicit member list,
-    then writes `workspaces/{name}` (billing_account + members). The grants go
-    first deliberately: a failure between the two leaves grants for a workspace
-    that does not exist, which confers nothing, rather than a workspace with no
-    owner.
+    A workspace exists in THREE places, and all three are written here, in a
+    deliberate order:
+
+      1. `catalogs/{name}/$properties` - the catalog namespace, stamped with
+         `billing-account-id`. This is what `opteryx_catalog` means by a
+         workspace; without it every `CREATE TABLE` in the workspace fails
+         with `WorkspaceNotFound` no matter what the other two say.
+      2. `workspaces/{name}` in this service's own database - billing_account
+         and members.
+      3. The genesis access grants, bootstrapped in-process via
+         `_bootstrap_genesis_policies` (this was an HTTP call to
+         policy.opteryx before that service merged into this one).
+
+    ORDERING. (3) is a one-way door: this service cannot revoke a grant it
+    caused, genesis refuses a self-revoke, and it answers 409 for the rest of
+    time once any policy exists on the name. (1) and (2) are local documents
+    this service can re-read and overwrite. So both reversible writes run
+    first and the irreversible one runs last, and a failure anywhere leaves a
+    state a retry can recognize and finish.
+
+    (1) comes first because it is also the claim record. It is the one document
+    that says *which billing account holds this name*, it is where
+    `scripts/reserve_workspace_names.py` records a hold, and it is durable
+    before either of the other writes - so a retry after a crash at any point
+    can tell "my own half-finished attempt" from "someone else's name", which
+    is exactly what the code could not do before (see billing-test-suite/
+    STATUS.md: a genesis timeout stranded a workspace name permanently, because
+    nothing durable recorded the claim until after genesis had already
+    committed).
+
+    Failure modes, all recoverable by re-issuing the same PUT:
+      - (1) fails: 504, nothing else written, name still free.
+      - (2) fails: the namespace is claimed by this billing account and no
+        grants exist. A retry adopts it; another account's PUT is refused.
+      - (3) fails: the workspace is visible in the account listing and can be
+        deleted, and a retry re-attempts genesis - a 409 then means the
+        earlier attempt's grants already landed, which is success. This is the
+        trade named in STATUS.md: a workspace briefly without grants, rather
+        than a name permanently without recourse. It carries no charge
+        (billing is metered off usage events, and an empty workspace produces
+        none).
 
     Idempotency: if `workspaces/{name}` already exists with the *same*
-    `billing_account`/`members` as requested, this is treated as a retry -
-    the genesis bootstrap is re-attempted, and its 409 in that case just means
-    the earlier attempt already succeeded, so that's treated as success too -
-    and the existing doc is returned rather than erroring. If the doc exists
-    with *different* `billing_account`/`members`, that's a real name conflict:
-    409, no bootstrap attempted.
+    `billing_account`/`members` as requested, this is treated as a retry and
+    the existing doc is returned rather than erroring. If the doc exists with
+    *different* `billing_account`/`members`, that's a real name conflict: 409,
+    no genesis bootstrap attempted.
     """
     identity, _ = extract_identity_and_scopes_from_claims(claims)
+
+    # Firestore document IDs are case-sensitive, so `Platform` and `platform`
+    # are different names and a reservation on one does not hold the other.
+    # Rejecting the un-normalized form is what lets the reservations be plain
+    # documents rather than a set of case variants per name.
+    if name != name.lower():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="workspace name must be lowercase",
+        )
 
     if not body.members:
         raise HTTPException(
@@ -236,38 +330,147 @@ def create_workspace(
     db = _get_firestore_client()
     account_snap = _account_ref(db, body.billing_account).get()
     if not account_snap.exists:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="billing account not found")
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="billing account not found"
+        )
     _require_billing_admin(db, body.billing_account, identity)
 
     ws_ref = _workspace_ref(db, name)
     existing_snap = ws_ref.get()
     existing = existing_snap.to_dict() if existing_snap.exists else None
 
+    # Checked before the idempotency comparison below, not folded into it: a
+    # reserved document must never be adoptable by a caller who happens to
+    # request the same billing_account/members it was seeded with. Also before
+    # the genesis call, so a refused claim leaves no grants in policy.opteryx.
+    if existing is not None and existing.get(RESERVED_MARKER):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="workspace name is reserved by the platform",
+        )
+
+    # The same three questions again, against the store that actually answers
+    # them. `scripts/reserve_workspace_names.py` writes its holds to
+    # `catalogs/{name}/$properties`, NOT to a `workspaces/{name}` document, so
+    # the check above sees none of them - every reserved name was claimable.
+    # Keeping both is not redundancy for its own sake: `RESERVED_MARKER` on a
+    # billing document is a shape this service defines and the tests seed, and
+    # dropping it would silently widen what a future seeder has to know.
+    props_before = read_catalog_properties(name)
+    if props_before is not None:
+        if props_before.get(CATALOG_RESERVED_MARKER):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="workspace name is reserved by the platform",
+            )
+        if props_before.get("deleted-at-ms") is not None:
+            # A legacy marker from the soft-delete model DROP WORKSPACE
+            # replaced - nothing sets this anymore, but a name that still
+            # carries one from before that change is not free: provisioning
+            # over it would silently resurrect whatever residual state the
+            # old doc is still holding, under a brand-new workspace that
+            # never asked for it.
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="workspace name still carries state from a previous deletion; contact support",
+            )
+        claimed_by = props_before.get(BILLING_ACCOUNT_PROPERTY)
+        if claimed_by is not None and claimed_by != body.billing_account:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="workspace name is already claimed by another billing account",
+            )
+
     requested_norm = sorted((m.identity, m.role) for m in body.members)
     if existing is not None:
-        existing_norm = sorted((m.get("identity"), m.get("role")) for m in existing.get("members", []))
-        same = existing.get("billing_account") == body.billing_account and existing_norm == requested_norm
+        existing_norm = sorted(
+            (m.get("identity"), m.get("role")) for m in existing.get("members", [])
+        )
+        same = (
+            existing.get("billing_account") == body.billing_account
+            and existing_norm == requested_norm
+        )
         if not same:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="workspace already exists with a different billing_account/members",
             )
 
+    # Did this billing account already hold the name before this request did
+    # anything? Only an earlier PUT from this same account can have stamped
+    # `billing-account-id`, so this is a durable "my own half-finished attempt"
+    # signal - available even when the billing document below never got
+    # written, which is precisely the case the old code could not recover.
+    held_claim = props_before is not None and (
+        props_before.get(BILLING_ACCOUNT_PROPERTY) == body.billing_account
+    )
+
+    # ----- Write 1 of 3: the catalog namespace, and the claim on the name ----
+    # Nothing else has been written yet, so every failure here leaves the name
+    # exactly as it was found.
+    try:
+        provision_catalog_namespace(name, body.billing_account, identity)
+    except CatalogProvisioningFailed as exc:
+        logger.error(f"create_workspace: could not provision catalog namespace for {name!r}: {exc}")
+        raise HTTPException(
+            status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+            detail="dependent service unavailable: catalog store",
+        ) from exc
+    except Exception as exc:
+        logger.exception(f"create_workspace: failed to provision catalog namespace for {name!r}")
+        raise HTTPException(
+            status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+            detail="dependent service unavailable: catalog store",
+        ) from exc
+
+    # ----- Write 2 of 3: this service's own record --------------------------
+    # Before genesis, not after (billing-test-suite/STATUS.md's fix 1): a
+    # genesis failure then leaves a billing document with no grants, which the
+    # idempotent path above recovers, instead of grants with no billing
+    # document, which nothing could.
+    if existing is None:
+        doc = new_workspace_doc(
+            billing_account=body.billing_account,
+            members=[{"identity": m.identity, "role": m.role} for m in body.members],
+        )
+        ws_ref.set(doc)
+    else:
+        doc = existing
+
+    # What this request wrote, and may therefore take back. Derived from state
+    # read before the writes above, so it describes this request's own
+    # footprint and nothing that predates it.
+    wrote_billing_doc = existing is None
+    wrote_namespace = props_before is None
+
+    # ----- Write 3 of 3: the grants (irreversible) --------------------------
     try:
         _bootstrap_genesis_policies(name, body.members, claims)
     except HTTPException as exc:
         if exc.status_code == status.HTTP_409_CONFLICT:
-            if existing is None:
-                # The workspace already has access policies, but there is no
-                # `workspaces/{name}` record of us ever creating it - a genuine
-                # name conflict, not a retry we can recognize as our own, so
-                # this is not swallowed as idempotent-success.
+            if existing is None and not held_claim:
+                # The workspace already has access policies, but nothing
+                # records this account ever claiming it - neither a billing
+                # document nor a `billing-account-id` on the namespace. A
+                # genuine conflict, not a retry we can recognize as our own,
+                # so this is not swallowed as idempotent-success.
+                #
+                # The claim this request stamped is therefore on a name that is
+                # not ours, and has to come back off: leaving it would have the
+                # billing record and the access grants each naming a different
+                # owner, and would make `reserve_workspace_names.py` report the
+                # name as belonging to this account.
+                _rollback_partial_create(db, name, wrote_billing_doc, wrote_namespace)
                 raise HTTPException(
                     status_code=status.HTTP_409_CONFLICT,
                     detail="workspace name already has access policies",
                 ) from exc
-            response.status_code = status.HTTP_200_OK
-            return _workspace_out(name, existing)
+            # The grants were already there from the earlier attempt; the other
+            # two writes have just been (re-)made. The workspace is complete.
+            response.status_code = (
+                status.HTTP_200_OK if existing is not None else status.HTTP_201_CREATED
+            )
+            return _workspace_out(name, doc)
 
         # Every other failure propagates with its own status and detail. When
         # this was an HTTP call the 4xx/5xx split had to be reconstructed from
@@ -277,19 +480,26 @@ def create_workspace(
         # distinction is carried by the exception itself, so there is nothing
         # left to reconstruct and no 502 case: an unreachable dependency is no
         # longer a thing that can happen here.
-        logger.error(f"create_workspace: genesis policy bootstrap failed: {exc.detail}")
+        logger.error(
+            f"create_workspace: genesis policy bootstrap failed: {exc.detail}; "
+            f"workspace {name!r} is provisioned and recorded but has no grants - "
+            "re-issuing the same PUT will complete it"
+        )
+        if 400 <= exc.status_code < 500:
+            # Rolled back, unlike the 5xx below. Genesis validates every grant
+            # before writing any of them, so a 4xx is a refusal that wrote
+            # nothing, and the caller who is told "not yet" should not be left
+            # holding a grantless workspace attached to their account until
+            # they think to retry.
+            _rollback_partial_create(db, name, wrote_billing_doc, wrote_namespace)
+        # A 5xx is NOT rolled back: `create_genesis_policies` raises 504 on a
+        # Firestore failure, which leaves it unknown whether the grants landed,
+        # and the record is what lets a retry find out. See
+        # `_rollback_partial_create`.
         raise
 
-    if existing is not None:
-        response.status_code = status.HTTP_200_OK
-        return _workspace_out(name, existing)
-
-    doc = new_workspace_doc(
-        billing_account=body.billing_account,
-        members=[{"identity": m.identity, "role": m.role} for m in body.members],
-    )
-    ws_ref.set(doc)
-    response.status_code = status.HTTP_201_CREATED
+    # All three writes landed. `doc` was written above, before genesis.
+    response.status_code = status.HTTP_200_OK if existing is not None else status.HTTP_201_CREATED
     return _workspace_out(name, doc)
 
 
@@ -300,20 +510,25 @@ def list_account_workspaces(
     """Manage-workspaces listing. Caller must be an active member of the
     account (any role).
 
-    A genuine two-database read per workspace (api-v2.md): this service's
-    own `workspaces/{name}` doc for `billing_account`/`members`, plus the
+    A genuine two-database read per workspace: this service's own
+    `workspaces/{name}` doc for `billing_account`/`members`, plus the
     `catalogs` database's `$properties` doc (via an `OpteryxCatalog` handle)
-    for lock/delete state. Active (non-deleted) workspaces are visible to
-    any account member; a soft-deleted-but-still-in-grace-period workspace
-    is included only for callers who are an `owner` in that specific
-    workspace's own `members` list.
+    for lock state and the two protection guards.
+
+    DROP WORKSPACE removes the catalog's `$properties` doc outright - it has
+    no reason to touch this service's own `workspaces/{name}` registration
+    doc (`billing_account`/`members` are this service's own concern, not the
+    catalog's) - so a row whose properties read comes back empty names a
+    workspace that no longer exists; it is skipped rather than listed.
     """
     identity, _ = extract_identity_and_scopes_from_claims(claims)
 
     db = _get_firestore_client()
     account_snap = _account_ref(db, account_id).get()
     if not account_snap.exists:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="billing account not found")
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="billing account not found"
+        )
     _require_active_account_member(db, account_id, identity)
 
     results: List[dict] = []
@@ -321,8 +536,6 @@ def list_account_workspaces(
     for snap in query.stream():
         name = snap.id
         data = snap.to_dict() or {}
-        members = data.get("members") or []
-        is_owner = any(m.get("identity") == identity and m.get("role") == "owner" for m in members)
 
         try:
             catalog = build_catalog(name, include_deleted=True)
@@ -339,13 +552,10 @@ def list_account_workspaces(
             )
             continue
 
-        deleted_at = props.get("deleted-at-ms")
-        if deleted_at is not None and not is_owner:
-            continue  # soft-deleted: only visible to this workspace's owners
+        if not props:
+            continue  # dropped: the catalog side of this workspace is gone
 
         out = _workspace_out(name, data)
-        out["deleted_at_ms"] = deleted_at
-        out["deleted_by"] = props.get("deleted-by")
         out["locked_by"] = props.get("locked-by")
         out["locked_at_ms"] = props.get("locked-at-ms")
         # The two guard flags, which `locked_by` above is NOT. `locked-by` is
@@ -411,77 +621,15 @@ def get_workspace_guard_properties(
 
 
 # --------------------------------------------------------------------------
-# BILL-6: lifecycle - delete, restore
+# Deletion is NOT a billing operation. It used to live here (BILL-6:
+# DELETE/POST .../restore, a soft-delete with a 24h grace window) - removed.
+# The surface is DROP WORKSPACE, a SQL statement authorized by workspace
+# ownership (opteryx-access's ACTION_ROLES, same tier as DROP TABLE/VIEW),
+# executed through the query engine exactly like ALTER WORKSPACE already is.
+# It is immediate and total: opteryx_catalog.OpteryxCatalog.drop_workspace
+# drops every dataset/view then the workspace's own $properties doc, no
+# tombstone, no restore. deletion_protection (still set via ALTER WORKSPACE,
+# still read below) is the only gate, and turning it off is the deliberate
+# signal of intent that used to be spread across this route, a lock check,
+# and a grace period.
 # --------------------------------------------------------------------------
-
-
-@router.delete("/v1/workspaces/{name}", status_code=status.HTTP_200_OK)
-def delete_workspace(name: str, claims: Dict[str, Any] = Depends(require_bearer_token)) -> dict:
-    """Starts the 24h soft-delete. Caller must be an active `billing_admin`
-    on the workspace's billing account. 423 if the workspace is currently
-    locked.
-
-    Delete authority (billing_admin, here) and lock authority are
-    deliberately independent - a workspace owner with no billing-account
-    role at all can still block a billing_admin's delete by holding the
-    lock, which is cleared only from SQL against the workspace
-    (`ALTER WORKSPACE <name> SET delete_protection TO OFF`), never over
-    this API. This is intentional, not an oversight worth "fixing" into a
-    single permission set: billing_admin controls lifecycle/cost, workspace
-    owners control operational safety, and the lock is specifically meant to
-    let an owner interpose a deliberate speed bump against a delete
-    initiated by someone who may not have day-to-day context on whether the
-    workspace is safe to remove - see api-v2.md's lock design ("this is
-    mostly about accidental [deletion]... defeating this control is about
-    intent").
-
-    NOTE the 423 below tests `locked-by` only. `deletion_protection` - the
-    separate guard SQL sets, which defaults to ON - is enforced deeper, by
-    `soft_delete_workspace` raising `WorkspaceDeletionProtected`, and that
-    is not caught here so it surfaces as a 500 rather than a 423. Worth
-    turning into a real 423 alongside this one; not done here because it
-    changes the status a live caller sees.
-    """
-    identity, _ = extract_identity_and_scopes_from_claims(claims)
-
-    db = _get_firestore_client()
-    ws = _get_workspace_or_404(db, name)
-    _require_billing_admin(db, ws.get("billing_account"), identity)
-
-    catalog = _get_catalog_or_404(name, include_deleted=False)
-    props = get_workspace_properties(catalog)
-    if props.get("locked-by") is not None:
-        raise HTTPException(status_code=status.HTTP_423_LOCKED, detail="workspace is locked")
-
-    _call_lifecycle_or_501(catalog, "soft_delete_workspace", author=identity)
-    return {"name": name, "deleted": True}
-
-
-@router.post("/v1/workspaces/{name}/restore", status_code=status.HTTP_200_OK)
-def restore_workspace(name: str, claims: Dict[str, Any] = Depends(require_bearer_token)) -> dict:
-    """Within the 24h grace window, un-deletes. Owner only.
-
-    Constructs the catalog handle with `include_deleted=True` - restoring a
-    deleted workspace requires reaching it in the first place.
-    """
-    identity, _ = extract_identity_and_scopes_from_claims(claims)
-
-    db = _get_firestore_client()
-    ws = _get_workspace_or_404(db, name)
-    _require_workspace_owner(ws, identity)
-
-    try:
-        catalog = build_catalog(name, include_deleted=True)
-    except Exception as exc:
-        logger.error(f"failed to construct catalog handle for workspace {name!r}: {exc}")
-        raise HTTPException(
-            status_code=status.HTTP_504_GATEWAY_TIMEOUT,
-            detail="dependent service unavailable: catalog store",
-        ) from exc
-
-    props = get_workspace_properties(catalog)
-    if props.get("deleted-at-ms") is None:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="workspace is not deleted")
-
-    _call_lifecycle_or_501(catalog, "restore_workspace", author=identity)
-    return {"name": name, "restored": True}

@@ -4,23 +4,31 @@ Covers exactly the surface app/routes/v1/access.py exercises: `.collection()` /
 `.document()` chains, `.collection_group()`, `.where(filter=FieldFilter(...))`,
 `.limit()`, `.stream()`, `.get()`, `.set()`, `.update()`, `.delete()`, and the
 document-snapshot attributes (`.exists`, `.to_dict()`, `.get(field)`, `.id`,
-`.reference.path`). Not a general Firestore emulator -- just enough to drive
-the real validation/query code against controllable fixtures instead of a live
-database.
+`.reference.path`, `.reference.parent.parent` for walking a subcollection doc
+back to its owning document). Not a general Firestore emulator -- just enough
+to drive the real validation/query code against controllable fixtures instead
+of a live database.
 """
 
 
 class _Ref:
-    def __init__(self, path):
+    def __init__(self, store, path):
+        self._store = store
         self.path = path
+
+    @property
+    def parent(self):
+        # "clients/xb500/identities/doc1" -> collection "clients/xb500/identities"
+        parent_path, _, _ = self.path.rpartition("/")
+        return FakeCollectionRef(self._store, parent_path)
 
 
 class FakeDocSnapshot:
-    def __init__(self, doc_id, data, path):
+    def __init__(self, doc_id, data, path, store):
         self.id = doc_id
         self._data = data
         self.exists = data is not None
-        self.reference = _Ref(path)
+        self.reference = _Ref(store, path)
 
     def to_dict(self):
         return dict(self._data) if self._data is not None else None
@@ -60,7 +68,7 @@ class FakeDocumentRef:
     def get(self):
         data = self._store.get(self.path)
         doc_id = self.path.rsplit("/", 1)[-1]
-        return FakeDocSnapshot(doc_id, data, self.path)
+        return FakeDocSnapshot(doc_id, data, self.path, self._store)
 
     def set(self, data):
         self._store[self.path] = dict(data)
@@ -84,6 +92,12 @@ class FakeCollectionRef:
         self.path = path
         self._auto_id = 0
 
+    @property
+    def parent(self):
+        # Top-level collections (no "/" in path) have no parent document.
+        parent_path, sep, _ = self.path.rpartition("/")
+        return FakeDocumentRef(self._store, parent_path) if sep else None
+
     def document(self, doc_id=None):
         if doc_id is None:
             self._auto_id += 1
@@ -96,7 +110,7 @@ class FakeCollectionRef:
         for full_path, data in self._store.items():
             if full_path.startswith(prefix) and "/" not in full_path[len(prefix) :]:
                 doc_id = full_path[len(prefix) :]
-                docs.append(FakeDocSnapshot(doc_id, data, full_path))
+                docs.append(FakeDocSnapshot(doc_id, data, full_path, self._store))
         return docs
 
     def where(self, filter):
@@ -125,5 +139,5 @@ class FakeFirestore:
         for full_path, data in self._store.items():
             parts = full_path.split("/")
             if len(parts) >= 2 and parts[-2] == name:
-                docs.append(FakeDocSnapshot(parts[-1], data, full_path))
+                docs.append(FakeDocSnapshot(parts[-1], data, full_path, self._store))
         return FakeQuery(docs)

@@ -105,7 +105,18 @@ def test_create_policy_request_allows_ordinary_pattern():
 # --- _lookup_user_record ------------------------------------------------------
 
 
-def test_lookup_user_record_finds_auth_client(monkeypatch):
+def test_lookup_user_record_finds_current_client(monkeypatch):
+    db = FakeFirestore()
+    db.seed("clients/xb500", {"status": "active"})
+    monkeypatch.setattr("app.routes.v1.access._get_firestore_client", lambda database=None: db)
+
+    record = _lookup_user_record("xb500")
+    assert record == {"status": "active"}
+
+
+def test_lookup_user_record_falls_back_to_legacy_auth_client(monkeypatch):
+    # Pre-migration accounts that haven't been touched since authenticate.opteryx's
+    # 2026-08 `clients` consolidation may only exist under the legacy collection.
     db = FakeFirestore()
     db.seed("auth_clients/bastian", {"status": "active"})
     monkeypatch.setattr("app.routes.v1.access._get_firestore_client", lambda database=None: db)
@@ -114,26 +125,31 @@ def test_lookup_user_record_finds_auth_client(monkeypatch):
     assert record == {"status": "active"}
 
 
-def test_lookup_user_record_finds_user_by_document_id(monkeypatch):
+def test_lookup_user_record_prefers_current_client_over_legacy(monkeypatch):
     db = FakeFirestore()
-    db.seed("users/uuid-123", {"status": "active", "email": "alice@example.com"})
+    db.seed("clients/xb500", {"status": "active"})
+    db.seed("auth_clients/xb500", {"status": "stale"})
     monkeypatch.setattr("app.routes.v1.access._get_firestore_client", lambda database=None: db)
 
-    record = _lookup_user_record("uuid-123")
-    assert record["email"] == "alice@example.com"
+    record = _lookup_user_record("xb500")
+    assert record == {"status": "active"}
 
 
-def test_lookup_user_record_finds_user_by_email(monkeypatch):
+def test_lookup_user_record_finds_client_by_linked_identity_email(monkeypatch):
     db = FakeFirestore()
-    db.seed("users/uuid-123", {"status": "active", "email": "alice@example.com"})
+    db.seed("clients/xb500", {"status": "active"})
+    db.seed(
+        "clients/xb500/identities/idp-1",
+        {"email": "alice@example.com", "provider": "google"},
+    )
     monkeypatch.setattr("app.routes.v1.access._get_firestore_client", lambda database=None: db)
 
     record = _lookup_user_record("alice@example.com")
-    assert record["email"] == "alice@example.com"
+    assert record == {"status": "active"}
 
     # lookup is case-insensitive against the stored (lowercased) email
     record = _lookup_user_record("ALICE@EXAMPLE.COM")
-    assert record["email"] == "alice@example.com"
+    assert record == {"status": "active"}
 
 
 def test_lookup_user_record_returns_none_when_not_found(monkeypatch):

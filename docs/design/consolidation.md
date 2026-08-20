@@ -1,6 +1,8 @@
 # Consolidating billing.opteryx and policy.opteryx into control.opteryx
 
-Status: in progress — code merged and green, not yet deployed or cut over
+Status: in progress — code merged and green, re-synced with both source repos
+through `billing@58e76ec` / `policy@ba29711` (2026-08-18); not yet deployed or
+cut over
 Related: authenticate.opteryx `docs/design/idp-policy.md`
 
 ## Why
@@ -39,8 +41,10 @@ both were unreferenced there.
 
 No route collisions: billing's modules declare full paths inline
 (`/v1/accounts`, `/v1/invoices`, `/v1/workspaces`) and `access.py` mounts under
-`APIRouter(prefix="/v1/access")`. The merged surface is 17 paths / 27
-operations, plus `/health` (excluded from the schema).
+`APIRouter(prefix="/v1/access")`. The merged surface was 17 paths / 27
+operations at the time of the merge; it is 23 paths / 35 operations now, after
+the re-sync below and the sign-in-requirements routes. `/health` is excluded
+from the schema and counted in neither figure.
 
 ## Shared modules
 
@@ -95,7 +99,7 @@ Gone:
 
 ## Tests
 
-Both suites run in one process: 166 passing.
+Both suites run in one process: 166 passing at the merge, 285 after the re-sync below.
 
 Two collisions had to be resolved:
 
@@ -186,6 +190,75 @@ this service owns the policy document and who may change it. Phase 0 of the
 design (verify the Microsoft `id_token`, add a nonce, capture
 `tid`/`oid`/`amr`/`auth_time`) remains the prerequisite for anything here
 having an effect.
+
+## Re-sync with the source repos (2026-08-20)
+
+Both source repos kept taking commits after the merge, and only the 2026-08-12
+ones were carried across at the time. Everything from `billing@a40cb6e`
+(2026-08-13) through `billing@58e76ec` (2026-08-18), and `policy@ba29711`
+(2026-08-17), is now ported. What moved:
+
+**Plan resolution** (`billing@a40cb6e`). `app/billing_accounts.py` gains
+`PLAN_*`/`LIMITED_PLANS`/`HOUSE_ACCOUNT_ID`, `plan_is_limited()` and
+`effective_plan()`. Taken verbatim — the file was byte-identical to its merge
+baseline, so there was nothing to reconcile.
+
+**Catalog provisioning** (`billing@828e4dc`, `billing@58e76ec`).
+`app/workspaces.py` gains `provision_catalog_namespace`,
+`read_catalog_properties`, `release_catalog_namespace` and
+`CatalogProvisioningFailed`, and loses the whole soft-delete apparatus
+(`WorkspaceDeleted`, `call_lifecycle_method`, the `include_deleted` fallback)
+— `DROP WORKSPACE` replaced that model. Also taken verbatim, same reason.
+
+**Workspace creation, reordered** (`billing@828e4dc`, `billing@0cdfa31`,
+`billing@58e76ec`). This is the only file that needed a real three-way merge,
+because it is the file this consolidation had already changed. Upstream
+rewrote `create_workspace` around a three-write order — catalog namespace,
+billing document, then grants — with `_rollback_partial_create` compensating
+the two reversible writes, so a half-finished create can be recognized and
+finished by a retry rather than stranding the name (billing-test-suite's
+`billtestws`). That structure is adopted whole; what stays this service's own
+is the genesis call: it is still `_bootstrap_genesis_policies` in-process, not
+an HTTP POST. The translation is one-for-one — the branches that read
+`genesis_resp.status_code` now read `exc.status_code` off the `HTTPException`
+`create_genesis_policies` raises:
+
+| Upstream | Here |
+|---|---|
+| `409` → rollback-or-idempotent-success | unchanged, off `exc.status_code` |
+| `4xx` → rollback, propagate status/detail | unchanged, off the exception |
+| `5xx` → keep both records, `502` | keep both records, propagate the raised status (`504` from a Firestore failure); there is no gateway to report as bad |
+| unreachable → `502` | not reachable in-process |
+
+The DELETE/restore lifecycle routes upstream removed are removed here too.
+
+**User lookup** (`policy@ba29711`). `_lookup_user_record` in
+`app/routes/v1/access.py` now reads `clients/{id}` first, falls back to
+`auth_clients`, and resolves an email through a `collection_group` query over
+`identities` subcollections — `users` is gone. Taken verbatim along with its
+`tests/fakes.py` changes, which land here in `tests/fakes_access.py`.
+
+**Tests.** `tests/test_workspaces_endpoints.py` needed the same genesis
+translation as the route: upstream's `patch("...requests.post", ...)` becomes
+`patch(GENESIS, _genesis_raising(...))`. Two upstream tests changed name and
+meaning rather than being dropped —
+`test_create_leaves_both_local_records_after_a_genesis_5xx` asserts the
+inverse of what the old 502 test asserted, and
+`test_retry_after_an_uncertain_genesis_failure_completes_the_workspace` covers
+the strand end to end.
+
+**Also carried over**, having been left behind by the original merge:
+`scripts/reserve_workspace_names.py`, `scripts/backfill_house_workspace_billing.py`,
+`scripts/check_deps.sh`, policy's `scripts/bulk_policy_update.py`, and
+billing's `docs/design/` (`api-v2.md`, `rate-cards.md`,
+`rate-card-implementation-notes.md`, `implementation-tickets.md`,
+`web-ui-ticket.md`) — the ported code references several of these by path.
+
+`opteryx-catalog` is pinned to `>=0.4.96` to match, for `create_if_missing`.
+
+**The source repos should now be frozen.** Every commit either of them takes
+is another one of these merges, and the workspace-create path has already been
+reconciled twice.
 
 ## Known loose ends
 

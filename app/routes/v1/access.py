@@ -256,36 +256,45 @@ def _find_policy_conflict(
 
 
 def _lookup_user_record(identity: str) -> Optional[dict]:
-    """Find the authenticate.opteryx record for a principal identity, if any.
+    """Find the authenticate.opteryx account record for a principal identity, if any.
 
-    Mirrors authenticate.opteryx's own lookup patterns rather than reinventing one:
-    identities issued via the client-credentials/username flow are keyed by
-    document ID in `auth_clients` (see authenticate.opteryx's `_get_client_record`),
-    while identities issued via OAuth are keyed by a UUID document ID in `users`,
-    with `email` as a secondary lookup field (see authenticate.opteryx's
-    `FirestoreUserDatabase`). Both collections live in the shared "(default)"
-    Firestore database that authenticate.opteryx itself reads and writes.
+    Account records live at `clients/{client_id}` since authenticate.opteryx's
+    2026-08 collection consolidation (see its `app/firestore_paths.py`). The
+    pre-migration `auth_clients` collection is kept as a fallback only -- it's
+    copied-not-moved, so it may still hold accounts that predate the migration
+    and haven't been touched since -- but `users` is gone outright (confirmed
+    deleted; see authenticate.opteryx's `FirestoreUserDatabase` docstring) and
+    is no longer queried here.
+
+    Email-based lookup has no single collection to query directly since email
+    isn't stored on the client doc itself; it uses a collection-group query
+    over every client's `identities` subcollection, mirroring register.opteryx's
+    own "is this email already registered" check.
 
     Returns the record's fields as a dict, or None if no match exists.
     """
     db = _get_firestore_client(database="(default)")
 
+    doc = db.collection("clients").document(identity).get()
+    if doc.exists:
+        return doc.to_dict() or {}
+
     doc = db.collection("auth_clients").document(identity).get()
     if doc.exists:
         return doc.to_dict() or {}
 
-    doc = db.collection("users").document(identity).get()
-    if doc.exists:
-        return doc.to_dict() or {}
-
-    email_matches = (
-        db.collection("users")
+    identity_matches = (
+        db.collection_group("identities")
         .where(filter=FieldFilter("email", "==", identity.lower()))
         .limit(1)
         .stream()
     )
-    match = next(email_matches, None)
-    return (match.to_dict() or {}) if match is not None else None
+    identity_doc = next(identity_matches, None)
+    if identity_doc is None:
+        return None
+
+    client_doc = identity_doc.reference.parent.parent.get()
+    return (client_doc.to_dict() or {}) if client_doc.exists else None
 
 
 def _pattern_segments(pattern: str) -> tuple[str, Optional[str], Optional[str]]:
@@ -796,10 +805,13 @@ def create_genesis_policies(
 ) -> GenesisGrantResponse:
     """Bootstrap a brand-new workspace with an explicit set of owner/role grants."""
     identity, _ = extract_identity_and_scopes_from_claims(claims)
-    # billing.opteryx forwards the *original caller's* JWT here (not a service
-    # credential -- see the route docstring above and BILL-5/billing.opteryx's
-    # `_call_policy_genesis`), so `claims` carries that caller's own
-    # `billing_eligible_at`, exactly like create/update/delete below. Workspace
+    # `claims` is the *original caller's*, never a service credential. The
+    # workspace-create route calls this function in-process and hands its own
+    # `claims` straight through (see `_bootstrap_genesis_policies`); before
+    # billing.opteryx and policy.opteryx merged, it forwarded that caller's raw
+    # JWT over HTTP for the same reason. Either way `claims` carries the
+    # caller's own `billing_eligible_at`, exactly like create/update/delete
+    # below. Workspace
     # creation is itself a mutation gated by billing-account membership, so a
     # caller who hasn't cleared the age gate must not be able to bootstrap a
     # workspace's initial owner grants either.

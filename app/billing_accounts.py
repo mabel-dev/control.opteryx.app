@@ -16,6 +16,77 @@ MEMBERS_SUBCOLLECTION = "members"
 DEFAULT_MEMBER_MIN_AGE_MS = 24 * 60 * 60 * 1000  # 24h, see api-v2.md's age gate
 INVITE_TTL_MS = 7 * 24 * 60 * 60 * 1000  # 7 days, see api-v2.md's Members section
 
+# Plans. See api-v2.md's Plans section for the full table.
+#
+# **Every plan is metered** - usage events are written for all of them,
+# including `house` (opteryx-core's `write_billing_event` has no exemption
+# path, and shouldn't gain one: house usage still needs to be visible). What
+# the plan decides is whether *limits* are enforced, and who gets charged.
+PLAN_FREE = "free"
+PLAN_PREPAID = "prepaid"
+PLAN_PAYG = "payg"
+PLAN_HOUSE = "house"
+
+PLANS = (PLAN_FREE, PLAN_PREPAID, PLAN_PAYG, PLAN_HOUSE)
+
+#: Plans whose usage is capped. The complement (`payg`, `house`) is uncapped.
+LIMITED_PLANS = frozenset({PLAN_FREE, PLAN_PREPAID})
+
+#: The house account: internal queries, system tasks, and any usage that
+#: arrives without an identified billing account. Must match opteryx-core's
+#: `opteryx.managers.billing.DEFAULT_BILLING_ACCOUNT` - that constant is the
+#: fallback `billing_account` stamped onto unattributed billing events, so the
+#: house account document uses it as its Firestore document ID rather than an
+#: auto-generated one.
+#:
+#: The document already exists, on `plan: "house"`. It was not created through
+#: `POST /v1/accounts` (that allocates an auto-ID and starts on `free`), so it
+#: may predate fields `new_account_doc` writes - `effective_plan` resolves the
+#: house branch before touching `payment_method` for exactly that reason.
+HOUSE_ACCOUNT_ID = "opteryx"
+
+
+def plan_is_limited(plan: str) -> bool:
+    """Whether `plan` has usage limits enforced against it.
+
+    Unknown/missing plans are treated as limited - failing closed, since the
+    alternative is handing out uncapped usage on a typo'd or absent field.
+    """
+    return plan not in (PLAN_PAYG, PLAN_HOUSE)
+
+
+def effective_plan(account_id: Optional[str], account: Optional[dict]) -> str:
+    """Resolve the plan actually in force for a caller.
+
+    The `plan` field on the account document is *intent*; this is what's
+    enforced. They differ because two of the transitions are driven by state
+    outside that field:
+
+    - **No billing account at all** (`account_id is None`, the common day-0
+      state per api-v2.md's free-plan default) resolves to `free`.
+    - **No payment method attached** resolves to `free`, whatever `plan`
+      says. This applies to `prepaid` too, not just `payg`: detaching the
+      card drops the account back to free-tier limits regardless of any
+      remaining credit balance.
+    - **`house` is reserved to the house account.** `plan: "house"` on any
+      other document is ignored and resolved normally, so an errant write to
+      some other account's `plan` field can't mint uncapped usage. The house
+      account is exempt from the payment-method rule - it is never charged,
+      so it never has a card attached.
+    """
+    if account_id is None or account is None:
+        return PLAN_FREE
+
+    plan = account.get("plan")
+
+    if plan == PLAN_HOUSE:
+        return PLAN_HOUSE if account_id == HOUSE_ACCOUNT_ID else PLAN_FREE
+
+    if account.get("payment_method") is None:
+        return PLAN_FREE
+
+    return plan if plan in (PLAN_PREPAID, PLAN_PAYG) else PLAN_FREE
+
 
 def _accounts_collection(db):
     return db.collection(ACCOUNTS_COLLECTION)
@@ -36,14 +107,19 @@ def _member_ref(db, account_id: str, identity: str):
 def new_account_doc(
     name: str, tax_id: Optional[str] = None, address: Optional[dict] = None
 ) -> dict[str, Any]:
-    """Shape for a new `billing_accounts/{id}` document."""
+    """Shape for a new `billing_accounts/{id}` document.
+
+    Starts on `free` - a brand-new account has no payment method, so
+    `effective_plan` would resolve it to `free` regardless of what were
+    written here.
+    """
     now_ms = int(time.time() * 1000)
     return {
         "name": name,
         "tax_id": tax_id,
         "address": address,
         "status": "active",
-        "plan": "free",
+        "plan": PLAN_FREE,
         "member_min_age_ms": DEFAULT_MEMBER_MIN_AGE_MS,
         "payment_method": None,
         "stripe_customer_id": None,

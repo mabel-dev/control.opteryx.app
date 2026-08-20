@@ -14,14 +14,24 @@ moved, and the cutover plan.
 | `/v1/accounts` | Billing accounts | billing.opteryx |
 | `/v1/accounts/{id}/members` | Account membership and invites | billing.opteryx |
 | `/v1/accounts/{id}/payment-methods` | Payment methods (Stripe) | billing.opteryx |
+| `/v1/accounts/{id}/payments` | One-off payments | billing.opteryx |
+| `/v1/accounts/{id}/workspaces` | Workspaces on an account | billing.opteryx |
 | `/v1/accounts/{id}/idp-policy` | Sign-in requirements | new |
 | `/v1/accounts/{id}/idp-policy/preview` | Who a candidate policy would admit | new |
 | `/v1/accounts/{id}/idp-policy/denials` | Recent refused sign-ins | new |
 | `/v1/accounts/{id}/domains` | Claimed email domains | new |
 | `/v1/invoices` | Invoices | billing.opteryx |
-| `/v1/workspaces` | Workspace lifecycle | billing.opteryx |
+| `/v1/workspaces/{name}` | Workspace creation | billing.opteryx |
+| `/v1/workspaces/{name}/properties` | Workspace guard flags | billing.opteryx |
 | `/v1/access/workspace/{ws}/...` | Access grants | policy.opteryx |
 | `/health` | Health check | policy.opteryx |
+
+23 paths / 35 operations, plus `/health` (excluded from the schema).
+
+Workspace *deletion* has no route here. It is `DROP WORKSPACE`, a SQL
+statement against opteryx-core, and the soft-delete lifecycle it replaced
+(`DELETE /v1/workspaces/{name}`, `POST /v1/workspaces/{name}/restore`) is
+gone from this surface.
 
 Not here, deliberately:
 

@@ -14,45 +14,23 @@ document in the `catalogs` Firestore database (the one `policy.opteryx` and
 not here. This module only owns the fields that are genuinely
 billing.opteryx's own concern: `billing_account`, `members`.
 
+The one exception is workspace *creation*, which does write to that database:
+`provision_catalog_namespace` creates the `catalogs/{name}/$properties`
+document and stamps `billing-account-id` on it. That is not a widening of
+scope so much as the completion of it - a workspace exists in three places
+(this service's document, policy.opteryx's grants, and the catalog namespace),
+and until that function existed the create flow wrote only the first two, so
+`opteryx_catalog` raised `WorkspaceNotFound` on the first `CREATE TABLE` in a
+workspace this API had reported as created. See the create route's docstring
+for why the three writes happen in the order they do.
+
 Mirrors `app/billing_accounts.py`'s shape: ref helpers + doc-shape
-constructors, no route logic. Routes live in `app/routes/v1/workspaces.py`
-(BILL-5/BILL-6).
+constructors, no route logic. Routes live in `app/routes/v1/workspaces.py`.
 
---------------------------------------------------------------------------
-Version-pin gap (flagged, not blocking - see implementation-tickets.md's
-BILL-5/BILL-6 entries)
---------------------------------------------------------------------------
-This module is written against the workspace lifecycle API documented in
-docs/design/api-v2.md and implementation-tickets.md's CAT-1/CAT-2 entries:
-`OpteryxCatalog(..., include_deleted=...)`, `soft_delete_workspace()`,
-`restore_workspace()`, and the
-`opteryx_catalog.exceptions.WorkspaceDeleted` exception. As of this writing
-those exist only as an *uncommitted local pass* in the sibling
-`opteryx-catalog` checkout - the `opteryx-catalog==0.4.*` pin in
-this repo's `pyproject.toml` resolves to `0.4.73`, published before that
-work landed. Confirmed directly in this environment: `WorkspaceDeleted`
-does not exist in `opteryx_catalog.exceptions`, and
-`OpteryxCatalog.__init__` has no `include_deleted` parameter, and neither
-lifecycle method exists on the class.
-
-Rather than block on that release, this module:
-  - Falls back to a locally-defined `WorkspaceDeleted` stand-in if the real
-    one isn't importable (`_import_workspace_deleted` below), so the module
-    itself always imports cleanly regardless of which `opteryx-catalog`
-    version is installed.
-  - `build_catalog()` tries the new `include_deleted` kwarg first and falls
-    back to the old constructor signature on `TypeError` - correct-enough
-    against the old package, since soft-delete doesn't exist there either,
-    so no workspace can genuinely be in a deleted state to hide.
-  - `call_lifecycle_method()` checks the method actually exists on the
-    catalog instance before calling it, raising a clear 501 instead of an
-    unhandled `AttributeError` if it doesn't (see
-    `app/routes/v1/workspaces.py`).
-
-Once the `opteryx-catalog` pin is bumped to a release containing CAT-1/
-CAT-2, all of the above continues to work unchanged (the "new" branch is
-just always taken) - the fallbacks are dead code at that point, safe to
-delete, not required to.
+Workspace deletion itself is DROP WORKSPACE, a SQL statement against
+opteryx-core, not a billing.opteryx route - see
+`opteryx_catalog.opteryx_catalog.OpteryxCatalog.drop_workspace`. This module
+has no lifecycle surface beyond reading the two guard flags and `locked-by`.
 """
 
 import os
@@ -65,8 +43,31 @@ from typing import Optional
 from opteryx_catalog import OpteryxCatalog
 
 from app.config_client import get_config
+from app.core import _get_firestore_client
 
 WORKSPACES_COLLECTION = "workspaces"
+
+# The `$properties` document is what makes a workspace exist as far as
+# `opteryx_catalog` is concerned: a Firestore collection exists only by virtue
+# of its documents, so `catalogs/{name}/$properties` IS the namespace. Named
+# here because this module both reads it (reservations, claims) and writes it
+# (provisioning), and `scripts/reserve_workspace_names.py` addresses the same
+# document by the same name.
+PROPERTIES_DOC = "$properties"
+
+# The owning billing account, stamped onto `$properties` at provisioning time.
+# `OpteryxCatalog.__init__` seeds this as None; left that way the two records
+# disagree - billing.opteryx says the workspace bills to an account, the
+# catalog says nothing - and `scripts/reserve_workspace_names.py` reads exactly
+# this field to decide whether a name is already a real workspace rather than
+# one it may reserve.
+BILLING_ACCOUNT_PROPERTY = "billing-account-id"
+
+# Marker on a `$properties` document that holds a name without it being a real
+# workspace. Written by `scripts/reserve_workspace_names.py`. This is the
+# authoritative location: that script writes into the `catalogs` database, so a
+# reservation is only ever visible from here.
+CATALOG_RESERVED_MARKER = "reserved"
 
 # The Firestore database `opteryx_catalog`/`policy.opteryx` already share for
 # namespace-level metadata - see policy.opteryx's app/routes/v1/access.py,
@@ -75,26 +76,6 @@ WORKSPACES_COLLECTION = "workspaces"
 # parity with how describe.opteryx's `_get_catalog_client` resolves this.
 _CATALOG_FIRESTORE_DATABASE_ENV = "FIRESTORE_DATABASE"
 _CATALOG_FIRESTORE_DATABASE_DEFAULT = "catalogs"
-
-
-def _import_workspace_deleted():
-    """Return `opteryx_catalog.exceptions.WorkspaceDeleted`, or a local
-    stand-in if the installed `opteryx-catalog` version predates it - see
-    this module's docstring.
-    """
-    try:
-        from opteryx_catalog.exceptions import WorkspaceDeleted as _Real
-
-        return _Real
-    except ImportError:  # pragma: no cover - exercised only against old pin
-
-        class WorkspaceDeleted(Exception):
-            """Fallback stand-in - see app/workspaces.py's module docstring."""
-
-        return WorkspaceDeleted
-
-
-WorkspaceDeleted = _import_workspace_deleted()
 
 
 def _workspaces_collection(db):
@@ -138,23 +119,117 @@ def build_catalog(workspace: str, include_deleted: bool = False):
     reading the `catalogs` Firestore database (not this service's own
     `(default)` database).
 
-    `include_deleted=True` is required to obtain a handle for a
-    soft-deleted workspace (the manage-listing and restore paths); the
-    default `False` matches every other consumer's fail-closed behavior -
-    raises `WorkspaceDeleted` if the workspace has been soft-deleted.
-
-    See this module's docstring for the `TypeError` fallback - the
-    installed `opteryx-catalog` version may not support `include_deleted`
-    yet.
+    `include_deleted` is accepted for source compatibility but is inert -
+    `OpteryxCatalog.__init__` no longer gates construction on a legacy
+    `deleted-at-ms` field (DROP WORKSPACE replaced the soft-delete model
+    that field belonged to, deleting the `$properties` doc outright instead
+    of flagging it); every caller here can pass either value.
     """
-    kwargs = dict(
+    return OpteryxCatalog(
+        workspace,
+        include_deleted=include_deleted,
         firestore_project=_catalog_project(),
         firestore_database=_catalog_database(),
     )
-    try:
-        return OpteryxCatalog(workspace, include_deleted=include_deleted, **kwargs)
-    except TypeError:
-        return OpteryxCatalog(workspace, **kwargs)
+
+
+class CatalogProvisioningFailed(Exception):
+    """`provision_catalog_namespace` could not confirm the namespace exists.
+
+    Raised only after a read-back has shown the write did not land, so a caller
+    can treat it as "the workspace was NOT created" without further checking.
+    """
+
+
+def read_catalog_properties(name: str) -> Optional[Dict[str, Any]]:
+    """The raw `catalogs/{name}/$properties` document, or None if absent.
+
+    Deliberately a plain Firestore read rather than `build_catalog(...)` +
+    `get_workspace_properties(...)`. The constructor is a decision point - it
+    raises `WorkspaceNotFound` for an absent workspace - and the create path
+    needs to *inspect* that rather than be refused by it: "absent" is the
+    happy path there. Reading the document directly answers
+    reserved/claimed/free (and whether it still carries a legacy
+    `deleted-at-ms`, which the create route refuses to silently resurrect -
+    see `test_create_refuses_a_name_inside_a_soft_delete_grace_window`) in
+    one round trip with no exception dance, and cannot provision anything as
+    a side effect.
+    """
+    db = _get_firestore_client(_catalog_database())
+    snap = db.collection(name).document(PROPERTIES_DOC).get()
+    if not snap.exists:
+        return None
+    return snap.to_dict() or {}
+
+
+def provision_catalog_namespace(name: str, billing_account: str, author: str) -> Dict[str, Any]:
+    """Create the `catalogs/{name}` namespace and stamp its owning account.
+
+    This is the write billing.opteryx was missing. A workspace exists in three
+    places - this service's `workspaces/{name}` doc, policy.opteryx's grants,
+    and the catalog namespace - and until now the create flow wrote only the
+    first two, so `OpteryxCatalog.__init__` raised `WorkspaceNotFound` on the
+    first `CREATE TABLE` in a workspace the API had reported as created.
+
+    `create_if_missing=True` is the sanctioned provisioning path; the
+    constructor otherwise refuses on purpose, so a mistyped workspace name in a
+    query cannot conjure an empty workspace.
+
+    NOT a bare constructor call, for two reasons:
+
+      - The constructor's seeding write is best-effort: it swallows Firestore
+        errors (`logger.debug("Could not seed $properties ...")`) and its
+        existence *read* failing routes past provisioning entirely, so a handle
+        coming back is not evidence that anything was written. Trusting it
+        would rebuild the very bug this function exists to close, just behind a
+        rarer failure.
+      - `billing-account-id` needs stamping regardless (see the constant), and
+        `set_workspace_properties` uses `set(merge=True)`, which raises rather
+        than swallows and creates the document if the constructor's write did
+        not land. That makes it, not the constructor, the load-bearing write.
+
+    The read-back is what lets this return "provisioned" as a fact rather than
+    a hope; `CatalogProvisioningFailed` means nothing downstream should run.
+    """
+    catalog = OpteryxCatalog(
+        name,
+        firestore_project=_catalog_project(),
+        firestore_database=_catalog_database(),
+        create_if_missing=True,
+    )
+    catalog.set_workspace_properties({BILLING_ACCOUNT_PROPERTY: billing_account}, author=author)
+
+    # `owner` is deliberately left unset. It is a single field and a workspace
+    # is created with a member *list* that may hold several owners, so stamping
+    # one of them would misreport the others. The member list in
+    # `workspaces/{name}` is the record of who owns this workspace.
+
+    props = catalog.get_workspace_properties()
+    if props.get(BILLING_ACCOUNT_PROPERTY) != billing_account:
+        raise CatalogProvisioningFailed(
+            f"wrote {PROPERTIES_DOC} for workspace {name!r} but read back "
+            f"{BILLING_ACCOUNT_PROPERTY}={props.get(BILLING_ACCOUNT_PROPERTY)!r}"
+        )
+    return props
+
+
+def release_catalog_namespace(name: str) -> None:
+    """Delete `catalogs/{name}/$properties`, undoing a provisioning.
+
+    NARROW ON PURPOSE. The only sanctioned caller is the create path, undoing
+    a `provision_catalog_namespace` it made moments earlier in the same request
+    and only when it also observed the document absent beforehand - i.e. when
+    deleting restores exactly the state it found. It is not a workspace-delete:
+    that is DROP WORKSPACE, a SQL statement against opteryx-core (see
+    `opteryx_catalog.opteryx_catalog.OpteryxCatalog.drop_workspace`), not a
+    billing.opteryx route.
+
+    Deletes only the `$properties` document, never any dataset documents under
+    the workspace. A namespace that has had a dataset created in it is past the
+    point this could apply to.
+    """
+    db = _get_firestore_client(_catalog_database())
+    db.collection(name).document(PROPERTIES_DOC).delete()
 
 
 def get_workspace_properties(catalog) -> Dict[str, Any]:
@@ -165,8 +240,8 @@ def get_workspace_properties(catalog) -> Dict[str, Any]:
 
     `opteryx_catalog` doesn't expose a public accessor for this - only the
     private `_catalog_ref` attribute - so this reaches into it directly,
-    the same way the library's own lifecycle methods do internally
-    (`opteryx_catalog.py`'s `soft_delete_workspace`/etc). Worth a public
+    the same way the library's own lifecycle methods do internally (e.g.
+    `opteryx_catalog.py`'s `drop_workspace`). Worth a public
     `get_properties()`-style method upstream at some point; not blocking.
     """
     snap = catalog._catalog_ref.document("$properties").get()
@@ -206,24 +281,3 @@ def guard_is_on(properties: Dict[str, Any], name: str) -> bool:
     if value is None:
         return True
     return bool(value)
-
-
-def call_lifecycle_method(catalog, method_name: str, **kwargs):
-    """Call one of the workspace lifecycle methods
-    (`soft_delete_workspace`/`restore_workspace`) on a constructed catalog
-    handle.
-
-    Indirected through here (rather than calling `catalog.<name>()`
-    directly from the route handlers) so a missing method - the installed
-    `opteryx-catalog` version predating CAT-2, see this module's docstring -
-    surfaces as a clear, deliberate error to the route handler instead of an
-    unhandled `AttributeError`.
-    """
-    method = getattr(catalog, method_name, None)
-    if method is None:
-        raise NotImplementedError(
-            f"opteryx_catalog.OpteryxCatalog.{method_name} is not available in the "
-            "installed opteryx-catalog version - the pin needs bumping once "
-            "opteryx-catalog publishes a release containing CAT-2"
-        )
-    return method(**kwargs)

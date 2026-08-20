@@ -1,21 +1,22 @@
-"""Tests for `app/routes/v1/workspaces.py` (BILL-5/BILL-6).
+"""Tests for `app/routes/v1/workspaces.py` (create + manage-listing).
 
 Mounts `workspaces.router` on a small, self-contained FastAPI app (same
 pattern as `test_members_endpoints.py`) and fakes out Firestore with
 `tests/fakes.py`'s `FakeFirestore`.
 
-The `opteryx_catalog.OpteryxCatalog` handle (the `catalogs` Firestore
-database, holding lock/soft-delete state) is faked with `FakeCatalog` below
-rather than the real class - see `app/workspaces.py`'s module docstring for
-why: the installed `opteryx-catalog` pin predates the workspace lifecycle
-methods this module calls, so a real `OpteryxCatalog()` construction would
-either fail outright or (worse) silently no-op against a live Firestore
-project. `app.routes.v1.workspaces.build_catalog` is monkeypatched to
-return `FakeCatalog` instances instead, backed by an in-memory
-`$properties`-shaped dict per workspace name, and the genesis policy
-bootstrap (`create_genesis_policies`, formerly an HTTP call to
-policy.opteryx's POL-2 endpoint) is patched out via `unittest.mock` so these
-tests exercise workspace creation without also exercising policy writes.
+The `catalogs` Firestore database - the second store, holding each workspace's
+`$properties` document - is faked by the `catalog_registry` fixture, which is
+`autouse` and patches all three of the route module's entry points into it
+(`build_catalog`, `read_catalog_properties`, `provision_catalog_namespace`)
+plus the rollback (`release_catalog_namespace`) against one in-memory dict.
+That matters more than it used to: the create route now *writes* to that
+database, so an unpatched test would not merely read from whatever Firestore
+project the environment points at, it would create workspaces there.
+
+The genesis policy bootstrap (`create_genesis_policies`, formerly an HTTP call
+to policy.opteryx's POL-2 endpoint) is patched out via `unittest.mock`, so
+these tests exercise workspace creation without also exercising policy writes.
+No real network call and no real Firestore call is made anywhere in this file.
 """
 
 from unittest.mock import MagicMock
@@ -28,7 +29,7 @@ from fastapi.testclient import TestClient
 
 from app.auth.deps import require_bearer_token
 from app.routes.v1.workspaces import router
-from app.workspaces import WorkspaceDeleted
+from app.workspaces import CatalogProvisioningFailed
 
 from tests.fakes import FakeFirestore
 
@@ -94,12 +95,12 @@ class _FakeCatalogRef:
 
 class FakeCatalog:
     """Minimal double for `opteryx_catalog.OpteryxCatalog` - only the
-    workspace-lifecycle surface `app/routes/v1/workspaces.py` touches:
-    `$properties` state (via `_catalog_ref`, matching
-    `app/workspaces.py:get_workspace_properties`'s private-attribute
-    reach-in) and the two lifecycle methods. No lock/unlock methods: the
-    lock is set from SQL against the workspace, not by this service, so
-    tests seed `locked-by` into the props dict directly.
+    `$properties` surface `app/routes/v1/workspaces.py` touches (via
+    `_catalog_ref`, matching `app/workspaces.py:get_workspace_properties`'s
+    private-attribute reach-in). No lock/unlock or drop methods: the lock is
+    set from SQL against the workspace and DROP WORKSPACE is a SQL statement
+    against opteryx-core, neither is called by this service, so tests seed
+    `locked-by` (or an empty props dict, for a dropped workspace) directly.
     """
 
     def __init__(self, workspace, props):
@@ -110,34 +111,62 @@ class FakeCatalog:
     def _catalog_ref(self):
         return _FakeCatalogRef(self._props)
 
-    def soft_delete_workspace(self, author):
-        self._props["deleted-at-ms"] = 1_000
-        self._props["deleted-by"] = author
 
-    def restore_workspace(self, author):
-        self._props["deleted-at-ms"] = None
-        self._props["deleted-by"] = None
+def _blank_props():
+    return {"deleted-at-ms": None, "deleted-by": None, "locked-by": None, "locked-at-ms": None}
 
 
-@pytest.fixture
+@pytest.fixture(autouse=True)
 def catalog_registry(monkeypatch):
-    """In-memory {workspace_name: $properties-shaped dict}, backing
-    `FakeCatalog`. Return value lets a test seed lock/delete state directly
-    (e.g. `catalog_registry["ws1"] = {"locked-by": "alice", ...}`) before
-    exercising a route.
+    """In-memory `{workspace_name: $properties-shaped dict}` standing in for the
+    whole `catalogs` Firestore database. Return value lets a test seed state
+    directly (e.g. `catalog_registry["ws1"] = {"locked-by": "alice", ...}`)
+    before exercising a route.
+
+    Backs all three of this module's entry points into that database, so they
+    agree with each other the way the real ones do: `build_catalog` (lock and
+    soft-delete state), `read_catalog_properties` (the create path's
+    reserved/claimed/deleted check) and `provision_catalog_namespace` (the
+    create path's write).
+
+    `autouse` on purpose. The create route now touches the catalog store, and a
+    test that forgot this fixture would construct a real `OpteryxCatalog`
+    against whatever Firestore project the environment happens to point at -
+    and, since provisioning writes, would create workspaces there. Making it
+    impossible to forget is cheaper than catching it in review.
     """
     registry: dict[str, dict] = {}
 
     def _build_catalog(name, include_deleted=False):
-        props = registry.setdefault(
-            name,
-            {"deleted-at-ms": None, "deleted-by": None, "locked-by": None, "locked-at-ms": None},
-        )
-        if not include_deleted and props.get("deleted-at-ms") is not None:
-            raise WorkspaceDeleted(name)
+        # include_deleted is accepted but inert here too, matching the real
+        # constructor - nothing gates on `deleted-at-ms` anymore.
+        props = registry.setdefault(name, _blank_props())
         return FakeCatalog(name, props)
 
+    def _read_catalog_properties(name):
+        # No `setdefault` here, unlike `_build_catalog`: absence is the answer
+        # this one exists to give (a free name), so materializing an entry
+        # would destroy the distinction it is being asked about.
+        props = registry.get(name)
+        return dict(props) if props is not None else None
+
+    def _provision_catalog_namespace(name, billing_account, author):
+        props = registry.setdefault(name, _blank_props())
+        props["billing-account-id"] = billing_account
+        props["timestamp-ms"] = 1
+        return dict(props)
+
+    def _release_catalog_namespace(name):
+        registry.pop(name, None)
+
     monkeypatch.setattr("app.routes.v1.workspaces.build_catalog", _build_catalog)
+    monkeypatch.setattr("app.routes.v1.workspaces.read_catalog_properties", _read_catalog_properties)
+    monkeypatch.setattr(
+        "app.routes.v1.workspaces.provision_catalog_namespace", _provision_catalog_namespace
+    )
+    monkeypatch.setattr(
+        "app.routes.v1.workspaces.release_catalog_namespace", _release_catalog_namespace
+    )
     return registry
 
 
@@ -231,6 +260,160 @@ def test_create_rejects_invalid_role(db, as_identity):
     assert r.status_code == 400
 
 
+def _seed_reservation(db, name):
+    """A held name in the shape the *billing* database can carry: a
+    `workspaces/{name}` doc marked reserved and nothing else.
+
+    NOT what `scripts/reserve_workspace_names.py` writes, despite what this
+    said before - that script seeds `catalogs/{name}/$properties`, so these
+    tests were the only place this shape had ever existed and the route's check
+    for it caught no real reservation. See
+    `test_create_refuses_a_name_reserved_in_the_catalog` for the store that
+    actually holds them. Kept because the route still honours this marker.
+    """
+    db._store[f"workspaces/{name}"] = {
+        "reserved": True,
+        "reserved_at": 1,
+        "billing_account": None,
+        "members": [],
+    }
+
+
+def test_create_rejects_reserved_names_before_calling_genesis(db, as_identity):
+    """A reserved claim must not reach policy.opteryx: genesis grants land there
+    before this service writes anything, and a half-created name is not cleanly
+    recoverable, so the refusal has to come first."""
+    _seed_account(db)
+    _seed_member(db, "acct1", "admin1")
+    _seed_reservation(db, "platform")
+    as_identity("admin1")
+
+    with patch(GENESIS) as mock_genesis:
+        r = client.put(
+            "/v1/workspaces/platform",
+            json={"billing_account": "acct1", "members": [{"identity": "admin1", "role": "owner"}]},
+            headers={"Authorization": "Bearer t"},
+        )
+
+    assert r.status_code == 409
+    assert "reserved" in r.json()["detail"]
+    mock_genesis.assert_not_called()
+    assert db._store["workspaces/platform"]["reserved"] is True
+
+
+def test_reservation_is_not_adoptable_by_an_identical_looking_create(db, as_identity):
+    """The reserved check runs before the idempotency comparison. A reservation
+    whose stored shape happens to match the request must still be refused, or the
+    hold is defeated by guessing what it was seeded with."""
+    _seed_account(db)
+    _seed_member(db, "acct1", "admin1")
+    db._store["workspaces/platform"] = {
+        "reserved": True,
+        "billing_account": "acct1",
+        "members": [{"identity": "admin1", "role": "owner"}],
+    }
+    as_identity("admin1")
+
+    with patch(GENESIS) as mock_genesis:
+        r = client.put(
+            "/v1/workspaces/platform",
+            json={"billing_account": "acct1", "members": [{"identity": "admin1", "role": "owner"}]},
+            headers={"Authorization": "Bearer t"},
+        )
+
+    assert r.status_code == 409
+    mock_genesis.assert_not_called()
+
+
+def test_unreserved_names_are_unaffected(db, as_identity):
+    """Reservations are documents, so nothing is refused by name alone -- a name
+    with no document is still first-come."""
+    _seed_account(db)
+    _seed_member(db, "acct1", "admin1")
+    _seed_reservation(db, "platform")
+    as_identity("admin1")
+
+    with patch(GENESIS):
+        r = client.put(
+            "/v1/workspaces/platformers",
+            json={"billing_account": "acct1", "members": [{"identity": "admin1", "role": "owner"}]},
+            headers={"Authorization": "Bearer t"},
+        )
+
+    assert r.status_code == 201
+
+
+def test_create_rejects_names_that_are_not_lowercase(db, as_identity):
+    """Firestore document IDs are case-sensitive, so `Platform` would miss the
+    reservation on `platform` entirely. Rejecting the un-normalized form is what
+    lets a reservation be one document rather than every case variant."""
+    _seed_account(db)
+    _seed_member(db, "acct1", "admin1")
+    _seed_reservation(db, "platform")
+    as_identity("admin1")
+
+    with patch(GENESIS) as mock_genesis:
+        r = client.put(
+            "/v1/workspaces/PlatForm",
+            json={"billing_account": "acct1", "members": [{"identity": "admin1", "role": "owner"}]},
+            headers={"Authorization": "Bearer t"},
+        )
+
+    assert r.status_code == 400
+    assert "lowercase" in r.json()["detail"]
+    mock_genesis.assert_not_called()
+
+
+def test_reservation_is_invisible_to_the_lifecycle_routes(db, as_identity):
+    """A reservation has no billing account or members, so a route that resolves
+    authority from the document would be checking against nothing. It reads as
+    absent instead."""
+    _seed_account(db)
+    _seed_member(db, "acct1", "admin1")
+    _seed_reservation(db, "platform")
+    as_identity("admin1")
+
+    headers = {"Authorization": "Bearer t"}
+    assert client.get("/v1/workspaces/platform/properties", headers=headers).status_code == 404
+
+
+def test_reservations_do_not_appear_in_an_accounts_workspace_listing(
+    db, as_identity, catalog_registry
+):
+    _seed_account(db)
+    _seed_member(db, "acct1", "admin1")
+    _seed_reservation(db, "platform")
+    _seed_workspace(
+        db, "analytics", billing_account="acct1", members=[{"identity": "admin1", "role": "owner"}]
+    )
+    as_identity("admin1")
+
+    r = client.get("/v1/accounts/acct1/workspaces", headers={"Authorization": "Bearer t"})
+
+    assert r.status_code == 200
+    assert [w["name"] for w in r.json()] == ["analytics"]
+
+
+def test_existing_real_workspace_still_retries_idempotently(db, as_identity):
+    """Only the reserved marker refuses. An ordinary workspace document must keep
+    its idempotent-retry behaviour."""
+    _seed_account(db)
+    _seed_member(db, "acct1", "admin1")
+    _seed_workspace(
+        db, "analytics", billing_account="acct1", members=[{"identity": "admin1", "role": "owner"}]
+    )
+    as_identity("admin1")
+
+    with patch(GENESIS, _genesis_raising(409)):
+        r = client.put(
+            "/v1/workspaces/analytics",
+            json={"billing_account": "acct1", "members": [{"identity": "admin1", "role": "owner"}]},
+            headers={"Authorization": "Bearer t"},
+        )
+
+    assert r.status_code == 200
+
+
 def test_create_success_writes_doc_and_calls_genesis(db, as_identity):
     _seed_account(db)
     _seed_member(db, "acct1", "admin1")
@@ -262,6 +445,232 @@ def test_create_success_writes_doc_and_calls_genesis(db, as_identity):
     assert kwargs["claims"]["sub"] == "admin1"
 
     assert db._store["workspaces/ws1"]["billing_account"] == "acct1"
+
+
+# ---------------------------------------------------------------------------
+# The third store: the catalog namespace
+# ---------------------------------------------------------------------------
+
+
+def test_create_provisions_the_catalog_namespace(db, as_identity, catalog_registry):
+    """The bug this exists to close: `PUT /v1/workspaces/{name}` used to write
+    only the billing document and the policy grants, so the workspace was
+    authorized and billed but `opteryx_catalog` had never heard of it and every
+    `CREATE TABLE` in it failed with `WorkspaceNotFound`.
+
+    `billing-account-id` is stamped rather than left as the None the
+    constructor seeds: `scripts/reserve_workspace_names.py` reads exactly that
+    field to decide a name is a real workspace rather than one it may reserve.
+    """
+    _seed_account(db)
+    _seed_member(db, "acct1", "admin1")
+    as_identity("admin1")
+
+    with patch(GENESIS):
+        r = client.put(
+            "/v1/workspaces/ws1",
+            json={"billing_account": "acct1", "members": [{"identity": "admin1", "role": "owner"}]},
+            headers={"Authorization": "Bearer t"},
+        )
+
+    assert r.status_code == 201
+    assert catalog_registry["ws1"]["billing-account-id"] == "acct1"
+
+
+def test_both_local_writes_land_before_genesis_is_called(db, as_identity, catalog_registry):
+    """Ordering, asserted from inside the genesis call itself.
+
+    The grants are the one write this service cannot take back, so both
+    recoverable records have to exist before it is attempted - that is what
+    makes every failure after this point a retryable one.
+    """
+    _seed_account(db)
+    _seed_member(db, "acct1", "admin1")
+    as_identity("admin1")
+    observed = {}
+
+    def _genesis(*args, **kwargs):
+        observed["namespace"] = dict(catalog_registry.get("ws1") or {})
+        observed["billing_doc"] = "workspaces/ws1" in db._store
+
+    with patch(GENESIS, side_effect=_genesis):
+        r = client.put(
+            "/v1/workspaces/ws1",
+            json={"billing_account": "acct1", "members": [{"identity": "admin1", "role": "owner"}]},
+            headers={"Authorization": "Bearer t"},
+        )
+
+    assert r.status_code == 201
+    assert observed["namespace"]["billing-account-id"] == "acct1"
+    assert observed["billing_doc"] is True
+
+
+def test_create_refuses_a_name_reserved_in_the_catalog(db, as_identity, catalog_registry):
+    """Reservations live in `catalogs/{name}/$properties`, which is where
+    `scripts/reserve_workspace_names.py` writes them - NOT in a
+    `workspaces/{name}` document. The route only ever checked the latter, so
+    every reserved name was claimable through this endpoint.
+    """
+    _seed_account(db)
+    _seed_member(db, "acct1", "admin1")
+    as_identity("admin1")
+    catalog_registry["admin"] = {"reserved": True, "status": "reserved because ...", "reserved_at": 1}
+
+    with patch(GENESIS) as mock_genesis:
+        r = client.put(
+            "/v1/workspaces/admin",
+            json={"billing_account": "acct1", "members": [{"identity": "admin1", "role": "owner"}]},
+            headers={"Authorization": "Bearer t"},
+        )
+
+    assert r.status_code == 409
+    assert "reserved" in r.json()["detail"]
+    mock_genesis.assert_not_called()
+    assert "workspaces/admin" not in db._store
+    assert catalog_registry["admin"] == {
+        "reserved": True,
+        "status": "reserved because ...",
+        "reserved_at": 1,
+    }
+
+
+def test_create_refuses_a_name_claimed_by_another_billing_account(db, as_identity, catalog_registry):
+    """The namespace claim is what makes a name taken across accounts, and it
+    is readable before anything is written, so the refusal costs no grants."""
+    _seed_account(db)
+    _seed_member(db, "acct1", "admin1")
+    as_identity("admin1")
+    catalog_registry["ws1"] = {**_blank_props(), "billing-account-id": "someone-else"}
+
+    with patch(GENESIS) as mock_genesis:
+        r = client.put(
+            "/v1/workspaces/ws1",
+            json={"billing_account": "acct1", "members": [{"identity": "admin1", "role": "owner"}]},
+            headers={"Authorization": "Bearer t"},
+        )
+
+    assert r.status_code == 409
+    assert "another billing account" in r.json()["detail"]
+    mock_genesis.assert_not_called()
+    assert catalog_registry["ws1"]["billing-account-id"] == "someone-else"
+
+
+def test_create_refuses_a_name_inside_a_soft_delete_grace_window(db, as_identity, catalog_registry):
+    """A workspace whose `$properties` doc still carries `deleted-at-ms` (a
+    legacy state - nothing sets this anymore; DROP WORKSPACE removes the doc
+    outright) is not a free name. Provisioning over the top would silently
+    resurrect whatever residual state it is still carrying."""
+    _seed_account(db)
+    _seed_member(db, "acct1", "admin1")
+    as_identity("admin1")
+    catalog_registry["ws1"] = {**_blank_props(), "deleted-at-ms": 1_000, "deleted-by": "someone"}
+
+    with patch(GENESIS) as mock_genesis:
+        r = client.put(
+            "/v1/workspaces/ws1",
+            json={"billing_account": "acct1", "members": [{"identity": "admin1", "role": "owner"}]},
+            headers={"Authorization": "Bearer t"},
+        )
+
+    assert r.status_code == 409
+    assert "previous deletion" in r.json()["detail"]
+    mock_genesis.assert_not_called()
+    assert catalog_registry["ws1"]["deleted-at-ms"] == 1_000
+
+
+def test_provisioning_failure_stops_before_genesis(db, as_identity, monkeypatch):
+    """If the namespace cannot be confirmed, nothing else runs. The catalog
+    write is first precisely so that its failure is the cheap one: no grants,
+    no billing document, name still free.
+    """
+    _seed_account(db)
+    _seed_member(db, "acct1", "admin1")
+    as_identity("admin1")
+
+    def _fail(name, billing_account, author):
+        raise CatalogProvisioningFailed("read back billing-account-id=None")
+
+    monkeypatch.setattr("app.routes.v1.workspaces.provision_catalog_namespace", _fail)
+
+    with patch(GENESIS) as mock_genesis:
+        r = client.put(
+            "/v1/workspaces/ws1",
+            json={"billing_account": "acct1", "members": [{"identity": "admin1", "role": "owner"}]},
+            headers={"Authorization": "Bearer t"},
+        )
+
+    assert r.status_code == 504
+    mock_genesis.assert_not_called()
+    assert "workspaces/ws1" not in db._store
+
+
+def test_genesis_409_on_a_foreign_name_rolls_back_this_request_s_writes(
+    db, as_identity, catalog_registry
+):
+    """A 409 with no prior claim means the name is not ours. Both writes this
+    request made have to come back off, or billing.opteryx and policy.opteryx
+    would each name a different owner for it.
+    """
+    _seed_account(db)
+    _seed_member(db, "acct1", "admin1")
+    as_identity("admin1")
+
+    with patch(GENESIS, _genesis_raising(409)):
+        r = client.put(
+            "/v1/workspaces/ws1",
+            json={"billing_account": "acct1", "members": [{"identity": "admin1", "role": "owner"}]},
+            headers={"Authorization": "Bearer t"},
+        )
+
+    assert r.status_code == 409
+    assert "workspaces/ws1" not in db._store
+    assert "ws1" not in catalog_registry
+
+
+def test_genesis_4xx_rolls_back_so_a_refused_caller_holds_nothing(
+    db, as_identity, catalog_registry
+):
+    """The age gate is the common rejection. Genesis validates every grant
+    before writing any, so a 4xx wrote nothing there, and the caller told "not
+    yet" should not be left holding a grantless workspace on their account.
+    """
+    _seed_account(db)
+    _seed_member(db, "acct1", "admin1")
+    as_identity("admin1")
+
+    with patch(GENESIS, _genesis_raising(400, detail="billing account not yet eligible")):
+        r = client.put(
+            "/v1/workspaces/ws1",
+            json={"billing_account": "acct1", "members": [{"identity": "admin1", "role": "owner"}]},
+            headers={"Authorization": "Bearer t"},
+        )
+
+    assert r.status_code == 400
+    assert "workspaces/ws1" not in db._store
+    assert "ws1" not in catalog_registry
+
+
+def test_rollback_never_removes_records_it_did_not_create(db, as_identity, catalog_registry):
+    """The rollback is scoped to this request's own footprint. A retry that
+    finds a pre-existing namespace and billing document, then hits a genesis
+    4xx, must leave both exactly as it found them.
+    """
+    _seed_account(db)
+    _seed_member(db, "acct1", "admin1")
+    as_identity("admin1")
+    _seed_workspace(db, "ws1", members=[{"identity": "admin1", "role": "owner"}])
+    catalog_registry["ws1"] = {**_blank_props(), "billing-account-id": "acct1"}
+
+    with patch(GENESIS, _genesis_raising(400, detail="billing account not yet eligible")):
+        r = client.put(
+            "/v1/workspaces/ws1",
+            json={"billing_account": "acct1", "members": [{"identity": "admin1", "role": "owner"}]},
+            headers={"Authorization": "Bearer t"},
+        )
+
+    assert r.status_code == 400
+    assert db._store["workspaces/ws1"]["billing_account"] == "acct1"
+    assert catalog_registry["ws1"]["billing-account-id"] == "acct1"
 
 
 def test_create_idempotent_retry_on_identical_body(db, as_identity):
@@ -324,15 +733,25 @@ def test_create_conflict_when_genesis_409_with_no_existing_doc(db, as_identity):
     assert "workspaces/ws1" not in db._store
 
 
-def test_create_propagates_genesis_5xx_and_writes_nothing(db, as_identity):
-    """A 5xx out of the genesis bootstrap (e.g. its Firestore read failing,
-    which it reports as 504) propagates with its own status.
+def test_create_leaves_both_local_records_after_a_genesis_5xx(db, as_identity, catalog_registry):
+    """A 5xx out of the genesis bootstrap leaves the two local records in
+    place, on purpose - this assertion is the inverse of what it used to be.
 
-    This asserted 502 when genesis was an HTTP call, because any 5xx response
-    from policy.opteryx was rewritten to "bad gateway". There is no gateway
-    left to be bad - the status the bootstrap raises is the status the caller
-    sees. What has not changed, and is the point of the test, is that a failed
-    bootstrap leaves no `workspaces/{name}` document behind.
+    Two things changed at once. The status is no longer rewritten: genesis was
+    an HTTP call, so any 5xx from policy.opteryx became a generic 502, and
+    in-process the status the bootstrap raises (504 when its own Firestore read
+    fails) is the status the caller sees.
+
+    And the records now survive it. A 5xx does not say whether the grants
+    landed. A lost response to a *successful* genesis is exactly what stranded
+    `billtestws` permanently (billing-test-suite/STATUS.md), and it stranded it
+    because nothing on this side recorded the attempt. Keeping both records is
+    what lets the retry recognize its own work and finish: genesis answers 409,
+    and the handler reads that as success rather than as someone else's name.
+
+    The workspace left behind is not lost - it appears in the account listing
+    and can be deleted - and it is not charged for, since billing meters usage
+    events and an empty workspace produces none.
     """
     _seed_account(db)
     _seed_member(db, "acct1", "admin1")
@@ -346,7 +765,55 @@ def test_create_propagates_genesis_5xx_and_writes_nothing(db, as_identity):
         )
 
     assert r.status_code == 504
-    assert "workspaces/ws1" not in db._store
+    assert db._store["workspaces/ws1"]["billing_account"] == "acct1"
+    assert catalog_registry["ws1"]["billing-account-id"] == "acct1"
+
+
+def test_retry_after_an_uncertain_genesis_failure_completes_the_workspace(db, as_identity):
+    """The `billtestws` strand, end to end: genesis commits, the caller is told
+    it failed, and the retry has to finish the job rather than lose the name.
+
+    Before the ordering change the retry saw no local record, got genesis's
+    409, and returned 409 forever with no way for the customer to recover.
+    """
+    _seed_account(db)
+    _seed_member(db, "acct1", "admin1")
+    as_identity("admin1")
+    body = {"billing_account": "acct1", "members": [{"identity": "admin1", "role": "owner"}]}
+
+    with patch(GENESIS, _genesis_raising(504, detail="dependent service unavailable: firestore")):
+        first = client.put("/v1/workspaces/ws1", json=body, headers={"Authorization": "Bearer t"})
+    assert first.status_code == 504
+
+    # The grants had in fact been committed, so the retry's genesis call
+    # answers 409.
+    with patch(GENESIS, _genesis_raising(409)):
+        retry = client.put("/v1/workspaces/ws1", json=body, headers={"Authorization": "Bearer t"})
+
+    assert retry.status_code == 200
+    assert retry.json()["billing_account"] == "acct1"
+
+
+def test_retry_recovers_when_only_the_namespace_claim_survived(db, as_identity, catalog_registry):
+    """The narrower strand the claim record exists for: the namespace was
+    provisioned and genesis committed, but the billing document never got
+    written. `existing` is None on the retry, so the old code had nothing to
+    recognize; `billing-account-id` on `$properties` is that record now.
+    """
+    _seed_account(db)
+    _seed_member(db, "acct1", "admin1")
+    as_identity("admin1")
+    catalog_registry["ws1"] = {**_blank_props(), "billing-account-id": "acct1"}
+
+    with patch(GENESIS, _genesis_raising(409)):
+        r = client.put(
+            "/v1/workspaces/ws1",
+            json={"billing_account": "acct1", "members": [{"identity": "admin1", "role": "owner"}]},
+            headers={"Authorization": "Bearer t"},
+        )
+
+    assert r.status_code == 201
+    assert db._store["workspaces/ws1"]["billing_account"] == "acct1"
 
 
 def test_create_propagates_genesis_4xx_with_its_detail(db, as_identity):
@@ -394,16 +861,15 @@ def test_list_shows_active_workspace_to_any_member(db, as_identity, catalog_regi
     assert names == ["ws1"]
 
 
-def test_list_hides_soft_deleted_workspace_from_non_owner(db, as_identity, catalog_registry):
+def test_list_skips_a_dropped_workspace(db, as_identity, catalog_registry):
+    """DROP WORKSPACE removes the catalog's `$properties` doc outright - this
+    service's own `workspaces/{name}` registration doc is untouched by it, so
+    the listing has to notice the properties read came back empty and skip
+    the row rather than list a workspace that no longer exists."""
     _seed_account(db)
     _seed_member(db, "acct1", "plain-member", role="member")
     _seed_workspace(db, "ws1", billing_account="acct1", members=[{"identity": "owner1", "role": "owner"}])
-    catalog_registry["ws1"] = {
-        "deleted-at-ms": 1_000,
-        "deleted-by": "owner1",
-        "locked-by": None,
-        "locked-at-ms": None,
-    }
+    catalog_registry["ws1"] = {}
     as_identity("plain-member")
 
     r = client.get("/v1/accounts/acct1/workspaces", headers={"Authorization": "Bearer t"})
@@ -411,36 +877,19 @@ def test_list_hides_soft_deleted_workspace_from_non_owner(db, as_identity, catal
     assert r.json() == []
 
 
-def test_list_shows_soft_deleted_workspace_to_its_owner(db, as_identity, catalog_registry):
-    _seed_account(db)
-    _seed_member(db, "acct1", "owner1", role="member")  # account role irrelevant; workspace role is
-    _seed_workspace(db, "ws1", billing_account="acct1", members=[{"identity": "owner1", "role": "owner"}])
-    catalog_registry["ws1"] = {
-        "deleted-at-ms": 1_000,
-        "deleted-by": "owner1",
-        "locked-by": None,
-        "locked-at-ms": None,
-    }
-    as_identity("owner1")
-
-    r = client.get("/v1/accounts/acct1/workspaces", headers={"Authorization": "Bearer t"})
-    assert r.status_code == 200
-    body = r.json()
-    assert len(body) == 1
-    assert body[0]["name"] == "ws1"
-    assert body[0]["deleted_at_ms"] == 1_000
-
-
 def test_list_reports_guards_default_on_when_unset(db, as_identity, catalog_registry):
     """A workspace nobody has configured is protected on both counts.
 
     The catalog's guards are tri-state and resolve unset -> ON, so the
-    listing must not pass the raw absence through as "off".
+    listing must not pass the raw absence through as "off". Seeded with real
+    provisioning fields (not an empty dict) so this reads as "guards never
+    set on an existing workspace", not as "dropped" - see
+    test_list_skips_a_dropped_workspace for the empty-dict case.
     """
     _seed_account(db)
     _seed_member(db, "acct1", "plain-member", role="member")
     _seed_workspace(db, "ws1", billing_account="acct1", members=[{"identity": "owner1", "role": "owner"}])
-    catalog_registry["ws1"] = {}
+    catalog_registry["ws1"] = {"billing-account-id": "acct1", "timestamp-ms": 1}
     as_identity("plain-member")
 
     r = client.get("/v1/accounts/acct1/workspaces", headers={"Authorization": "Bearer t"})
@@ -547,116 +996,15 @@ def test_guard_properties_defaults_both_on_when_unset(db, as_identity, catalog_r
 
 
 # ---------------------------------------------------------------------------
-# DELETE /v1/workspaces/{name} - soft delete
-# ---------------------------------------------------------------------------
-
-
-def test_delete_requires_billing_admin(db, as_identity, catalog_registry):
-    _seed_account(db)
-    _seed_member(db, "acct1", "plain-member", role="member")
-    _seed_workspace(db, "ws1", billing_account="acct1")
-    as_identity("plain-member")
-
-    r = client.delete("/v1/workspaces/ws1", headers={"Authorization": "Bearer t"})
-    assert r.status_code == 403
-
-
-def test_delete_success(db, as_identity, catalog_registry):
-    _seed_account(db)
-    _seed_member(db, "acct1", "admin1")
-    _seed_workspace(db, "ws1", billing_account="acct1")
-    as_identity("admin1")
-
-    r = client.delete("/v1/workspaces/ws1", headers={"Authorization": "Bearer t"})
-    assert r.status_code == 200
-    assert catalog_registry["ws1"]["deleted-at-ms"] is not None
-    assert catalog_registry["ws1"]["deleted-by"] == "admin1"
-
-
-def test_delete_blocked_while_locked(db, as_identity, catalog_registry):
-    _seed_account(db)
-    _seed_member(db, "acct1", "admin1")
-    _seed_workspace(db, "ws1", billing_account="acct1")
-    catalog_registry["ws1"] = {
-        "deleted-at-ms": None,
-        "deleted-by": None,
-        "locked-by": "owner1",
-        "locked-at-ms": 1,
-    }
-    as_identity("admin1")
-
-    r = client.delete("/v1/workspaces/ws1", headers={"Authorization": "Bearer t"})
-    assert r.status_code == 423
-    assert catalog_registry["ws1"]["deleted-at-ms"] is None
-
-
-def test_delete_already_deleted_is_404(db, as_identity, catalog_registry):
-    _seed_account(db)
-    _seed_member(db, "acct1", "admin1")
-    _seed_workspace(db, "ws1", billing_account="acct1")
-    catalog_registry["ws1"] = {
-        "deleted-at-ms": 1,
-        "deleted-by": "owner1",
-        "locked-by": None,
-        "locked-at-ms": None,
-    }
-    as_identity("admin1")
-
-    r = client.delete("/v1/workspaces/ws1", headers={"Authorization": "Bearer t"})
-    assert r.status_code == 404
-
-
-# ---------------------------------------------------------------------------
-# There are no lock/unlock endpoints. `locked-by` is opteryx-catalog's
-# two-person asset lock, taken via `lock_workspace(author)`; this service only
-# reads it, covered by `test_delete_blocked_while_locked` above and the
-# `locked_by`/`locked_at_ms` assertions in the listing tests.
+# There are no delete/restore endpoints. Deletion is DROP WORKSPACE, a SQL
+# statement against opteryx-core (see opteryx-core's
+# tests/storage/test_catalog_ddl_delegation.py), not a billing.opteryx route -
+# this service has no lifecycle surface left beyond reading the two guard
+# flags and `locked-by` (opteryx-catalog's two-person asset lock, taken via
+# `lock_workspace(author)`; this service only reads it, covered by the
+# `locked_by`/`locked_at_ms` assertions in the listing tests).
 #
-# It is NOT what `ALTER WORKSPACE <name> SET deletion_protection TO ON|OFF`
-# writes - that is a separate `$properties` flag, enforced inside the catalog
-# and reported by the listing since the guard fields were added. This note
-# used to conflate the two, which is how consumers ended up reading the lock
-# as if it were deletion protection.
+# `locked-by` is NOT what `ALTER WORKSPACE <name> SET deletion_protection
+# TO ON|OFF` writes - that is a separate `$properties` flag, enforced inside
+# the catalog and reported by the listing since the guard fields were added.
 # ---------------------------------------------------------------------------
-
-
-# ---------------------------------------------------------------------------
-# POST /v1/workspaces/{name}/restore
-# ---------------------------------------------------------------------------
-
-
-def test_restore_requires_owner(db, as_identity, catalog_registry):
-    _seed_workspace(db, "ws1", members=[{"identity": "owner1", "role": "owner"}])
-    catalog_registry["ws1"] = {
-        "deleted-at-ms": 1,
-        "deleted-by": "owner1",
-        "locked-by": None,
-        "locked-at-ms": None,
-    }
-    as_identity("not-an-owner")
-
-    r = client.post("/v1/workspaces/ws1/restore", headers={"Authorization": "Bearer t"})
-    assert r.status_code == 403
-
-
-def test_restore_success(db, as_identity, catalog_registry):
-    _seed_workspace(db, "ws1", members=[{"identity": "owner1", "role": "owner"}])
-    catalog_registry["ws1"] = {
-        "deleted-at-ms": 1,
-        "deleted-by": "owner1",
-        "locked-by": None,
-        "locked-at-ms": None,
-    }
-    as_identity("owner1")
-
-    r = client.post("/v1/workspaces/ws1/restore", headers={"Authorization": "Bearer t"})
-    assert r.status_code == 200
-    assert catalog_registry["ws1"]["deleted-at-ms"] is None
-
-
-def test_restore_when_not_deleted_is_409(db, as_identity, catalog_registry):
-    _seed_workspace(db, "ws1", members=[{"identity": "owner1", "role": "owner"}])
-    as_identity("owner1")
-
-    r = client.post("/v1/workspaces/ws1/restore", headers={"Authorization": "Bearer t"})
-    assert r.status_code == 409
