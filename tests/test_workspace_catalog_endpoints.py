@@ -29,6 +29,7 @@ from app.auth.deps import require_bearer_token
 from app.routes.v1.workspace_catalog import router
 import app.routes.v1.workspace_catalog as route_module
 
+from app.billing_accounts import ROLE_SERVICE_ACCOUNT
 from tests.fakes import FakeFirestore
 
 app = FastAPI()
@@ -720,3 +721,292 @@ def test_get_degrades_when_the_library_predates_the_stamp(db, binding_lib, as_id
     payload = client.get(f"/v1/workspaces/{WS}/catalog").json()
     assert payload["listing_synced_at_ms"] is None
     assert payload["listing_count"] is None
+
+
+# ---------------------------------------------------------------------------
+# POST .../catalog/test and POST /v1/catalog-connections/test
+#
+# WORKSPACE-CATALOG-DESIGN.md 2.4. Two endpoints because the catalog choice is
+# permanent: the primary test has to work BEFORE a workspace exists. Tier
+# follows the secret - the draft test carries one (account member), the saved
+# test carries nothing (owner-or-admin).
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture(autouse=True)
+def _reset_rate_limit():
+    route_module._rate_calls.clear()
+    yield
+    route_module._rate_calls.clear()
+
+
+@pytest.fixture
+def probe_result(monkeypatch):
+    """Pin the probe: these tests are about tiers, shapes and secrets."""
+    seen = []
+
+    def _set(result=None):
+        outcome = result or {
+            "ok": True,
+            "checked": "namespaces_listed",
+            "namespace_count": 2,
+            "sample": ["interop", "sales"],
+            "latency_ms": 12,
+            "conclusive": True,
+        }
+
+        def _probe(kind, config, auth_mode, workspace):
+            seen.append({"kind": kind, "config": config, "workspace": workspace})
+            answer = dict(outcome)
+            answer["conclusive"] = auth_mode != "ambient"
+            return answer
+
+        monkeypatch.setattr(route_module, "_probe_binding", _probe)
+        return seen
+
+    _set()
+    _set.seen = seen
+    return _set
+
+
+def _seed_account_member(db, identity="olive", status="active", role="member"):
+    db.seed(
+        f"billing_accounts/acct-1/members/{identity}",
+        {"identity": identity, "role": role, "status": status},
+    )
+
+
+DRAFT_BODY = {
+    "kind": "iceberg",
+    "config": {"uri": "https://catalog.example/iceberg/v1"},
+    "auth": {"mode": "ambient"},
+}
+
+
+# --- the draft test: tier ---------------------------------------------------
+
+
+def test_draft_test_allows_an_active_account_member(db, probe_result, as_identity):
+    _seed_account_member(db)
+    as_identity("olive")
+    response = client.post("/v1/catalog-connections/test", json=DRAFT_BODY)
+    assert response.status_code == 200, response.text
+    assert response.json()["ok"] is True
+
+
+def test_draft_test_refuses_a_caller_with_no_account(db, probe_result, as_identity):
+    as_identity("stranger")
+    assert client.post("/v1/catalog-connections/test", json=DRAFT_BODY).status_code == 403
+    assert probe_result.seen == []
+
+
+def test_draft_test_refuses_an_inactive_member(db, probe_result, as_identity):
+    _seed_account_member(db, status="invited")
+    as_identity("olive")
+    assert client.post("/v1/catalog-connections/test", json=DRAFT_BODY).status_code == 403
+
+
+def test_draft_test_refuses_a_service_account(db, probe_result, as_identity):
+    """A machine identity holds a real active member row - that is what bills
+    its usage - and must not reach a credential oracle."""
+    _seed_account_member(db, identity="svc", role=ROLE_SERVICE_ACCOUNT)
+    as_identity("svc")
+    assert client.post("/v1/catalog-connections/test", json=DRAFT_BODY).status_code == 403
+    assert probe_result.seen == []
+
+
+# --- the draft test: shape and secrets --------------------------------------
+
+
+def test_ambient_is_reported_inconclusive(db, probe_result, as_identity):
+    """Control and the worker are different service accounts, so a green tick
+    on ambient proves the address and nothing about the engine's access."""
+    _seed_account_member(db)
+    as_identity("olive")
+    body = client.post("/v1/catalog-connections/test", json=DRAFT_BODY).json()
+    assert body["ok"] is True
+    assert body["conclusive"] is False
+
+
+def test_a_stored_test_is_conclusive_and_injects_the_secret(db, probe_result, as_identity):
+    _seed_account_member(db)
+    as_identity("olive")
+    body = client.post(
+        "/v1/catalog-connections/test",
+        json={
+            "kind": "iceberg",
+            "config": {"uri": "https://catalog.example/iceberg/v1"},
+            "auth": {"mode": "stored", "secret": SECRET, "inject_as": "auth.credential"},
+        },
+    )
+    assert body.status_code == 200, body.text
+    assert body.json()["conclusive"] is True
+    # the secret reached the probe config and nothing else
+    assert probe_result.seen[-1]["config"]["auth"] == {"credential": SECRET}
+
+
+def test_a_failing_test_is_a_200_not_a_4xx(db, probe_result, as_identity):
+    """The request succeeded; the CATALOG failed. Squeezing that into an HTTP
+    status makes the caller guess whose 401 it was."""
+    probe_result(
+        {
+            "ok": False,
+            "error_code": "auth_failed",
+            "upstream_status": 401,
+            "latency_ms": 42,
+            "conclusive": True,
+        }
+    )
+    _seed_account_member(db)
+    as_identity("olive")
+    response = client.post("/v1/catalog-connections/test", json=DRAFT_BODY)
+    assert response.status_code == 200
+    assert response.json()["error_code"] == "auth_failed"
+    assert response.json()["upstream_status"] == 401
+
+
+def test_draft_test_never_logs_the_secret(db, probe_result, as_identity, caplog):
+    _seed_account_member(db)
+    as_identity("olive")
+    with caplog.at_level(logging.DEBUG):
+        response = client.post(
+            "/v1/catalog-connections/test",
+            json={
+                "kind": "iceberg",
+                "config": {"uri": "https://catalog.example/iceberg/v1"},
+                "auth": {"mode": "stored", "secret": SECRET, "inject_as": "token"},
+            },
+        )
+    assert response.status_code == 200
+    assert SECRET not in caplog.text
+    assert SECRET not in response.text
+    # nor the address, which the audit line deliberately omits
+    assert "catalog.example" not in caplog.text
+
+
+def test_ambient_with_a_secret_is_rejected(db, probe_result, as_identity):
+    _seed_account_member(db)
+    as_identity("olive")
+    response = client.post(
+        "/v1/catalog-connections/test",
+        json={"kind": "iceberg", "auth": {"mode": "ambient", "secret": SECRET}},
+    )
+    assert response.status_code == 400
+    assert probe_result.seen == []
+
+
+def test_an_unknown_kind_is_reported_as_unsupported(db, as_identity, monkeypatch):
+    _seed_account_member(db)
+    as_identity("olive")
+    response = client.post("/v1/catalog-connections/test", json={"kind": "mabel"})
+    assert response.status_code == 200
+    assert response.json()["error_code"] == "unsupported"
+
+
+# --- rate limiting ----------------------------------------------------------
+
+
+def test_the_draft_test_is_rate_limited(db, probe_result, as_identity):
+    """It answers "does this secret work" for an arbitrary address; a cap is
+    not optional on that."""
+    _seed_account_member(db)
+    as_identity("olive")
+    for _ in range(route_module.TEST_RATE_LIMIT):
+        assert client.post("/v1/catalog-connections/test", json=DRAFT_BODY).status_code == 200
+    blocked = client.post("/v1/catalog-connections/test", json=DRAFT_BODY)
+    assert blocked.status_code == 429
+    assert blocked.headers["Retry-After"]
+
+
+def test_the_rate_limit_is_per_caller(db, probe_result, as_identity):
+    _seed_account_member(db, identity="olive")
+    _seed_account_member(db, identity="wren")
+    as_identity("olive")
+    for _ in range(route_module.TEST_RATE_LIMIT):
+        client.post("/v1/catalog-connections/test", json=DRAFT_BODY)
+    assert client.post("/v1/catalog-connections/test", json=DRAFT_BODY).status_code == 429
+
+    as_identity("wren")  # someone else's budget is untouched
+    assert client.post("/v1/catalog-connections/test", json=DRAFT_BODY).status_code == 200
+
+
+# --- the saved test ---------------------------------------------------------
+
+
+def test_saved_test_is_owner_or_admin(db, binding_lib, probe_result, as_identity):
+    _seed_workspace(db)
+    _bind(binding_lib)
+    for identity in ("olive", "adam"):
+        as_identity(identity)
+        assert client.post(f"/v1/workspaces/{WS}/catalog/test").status_code == 200
+
+
+@pytest.mark.parametrize("identity", ["wren", "stranger"])
+def test_saved_test_refuses_an_outsider(db, binding_lib, probe_result, as_identity, identity):
+    _seed_workspace(db)
+    _bind(binding_lib)
+    as_identity(identity)
+    assert client.post(f"/v1/workspaces/{WS}/catalog/test").status_code == 403
+    assert probe_result.seen == []
+
+
+def test_saved_test_on_an_unbound_workspace_is_409(db, binding_lib, probe_result, as_identity):
+    _seed_workspace(db)
+    as_identity("olive")
+    response = client.post(f"/v1/workspaces/{WS}/catalog/test")
+    assert response.status_code == 409
+    assert probe_result.seen == []
+
+
+def test_saved_test_decrypts_the_stored_credential(
+    db, binding_lib, probe_result, kms_lib, as_identity, caplog
+):
+    _seed_workspace(db)
+    _bind(
+        binding_lib,
+        config={"uri": "https://catalog.example/iceberg/v1"},
+        auth_mode="stored",
+        ciphertext="envelope(1)",
+        kms_key=KMS_KEY,
+        inject_as="token",
+    )
+    as_identity("adam")
+    with caplog.at_level(logging.DEBUG):
+        response = client.post(f"/v1/workspaces/{WS}/catalog/test")
+    assert response.status_code == 200, response.text
+    assert probe_result.seen[-1]["config"]["token"] == DECRYPTED.decode()
+    assert response.json()["conclusive"] is True
+    assert DECRYPTED.decode() not in caplog.text
+    assert DECRYPTED.decode() not in response.text
+
+
+def test_an_undecryptable_credential_is_a_failed_test_not_a_500(
+    db, binding_lib, probe_result, as_identity, monkeypatch
+):
+    _seed_workspace(db)
+    _bind(binding_lib, auth_mode="stored", ciphertext="x", kms_key=KMS_KEY, inject_as="token")
+    as_identity("olive")
+
+    class Broken:
+        def decrypt_secret(self, ciphertext, kms_key):
+            raise ValueError("bad tag")
+
+    monkeypatch.setattr(route_module, "_kms_lib", lambda: Broken())
+    response = client.post(f"/v1/workspaces/{WS}/catalog/test")
+    assert response.status_code == 200
+    assert response.json() == {
+        "ok": False,
+        "error_code": "auth_failed",
+        "upstream_status": None,
+        "latency_ms": 0,
+        "conclusive": True,
+    }
+    assert probe_result.seen == []
+
+
+def test_saved_test_carries_no_body_and_needs_none(db, binding_lib, probe_result, as_identity):
+    """It tests what is SAVED, which is what makes it owner-or-admin."""
+    _seed_workspace(db)
+    _bind(binding_lib)
+    as_identity("adam")
+    assert client.post(f"/v1/workspaces/{WS}/catalog/test").status_code == 200

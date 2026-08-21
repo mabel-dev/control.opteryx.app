@@ -22,11 +22,31 @@ behaviour permitted anywhere is *stating the age* of the last run (which is
 what `listing_synced_at_ms`/`listing_count` on the GET exist for). Code that
 sees a stale-looking listing may recommend a refresh; it must not call one.
 
+`POST /v1/catalog-connections/test` and `POST /v1/workspaces/{name}/catalog/test`
+answer "can Opteryx actually reach this catalog", the first BEFORE a workspace
+exists (because the catalog choice is permanent, so the answer has to arrive
+while the decision is still reversible) and the second for a workspace that
+already has a binding. Both make this service issue an outbound request to a
+user-supplied address; every network rule for that lives in
+`app.catalog_probe`, and every failure comes back as a code from a closed set,
+never as upstream text - a REST catalog can echo a bearer token into an error
+body.
+
+An ambient test is reported `conclusive: false`, and that flag is the whole
+honesty of the feature: control and the worker run as DIFFERENT service
+accounts, so a green tick here proves the address and reachability but says
+nothing about whether the engine's identity may read the catalog. The design's
+end state is to run the test in the worker (2.4.3 option (c)); until then the
+flag is what keeps the tick from claiming more than it knows.
+
 Tiering follows one rule: the tier is set by whether the request carries a
-secret. PUT and DELETE redefine where a workspace's data comes from and PUT
-can carry a credential, so both are owner-only. GET and sync carry nothing -
-sync's body is empty by design - so both are owner-or-admin, letting an admin
-refresh and diagnose a listing without being able to change the binding.
+secret. PUT and the draft test carry a plaintext credential, so they are
+owner-tier and account-member-tier respectively - the draft one has no
+workspace to be an owner of, and its tier is the set of people who could
+create one anyway. DELETE redefines where data comes from, so owner-only. GET,
+sync and the saved test carry nothing - sync's and the saved test's bodies are
+empty by design - so all three are owner-or-admin, letting an admin diagnose a
+workspace without being able to change it.
 
 Preconditions on PUT, in order: bearer token; the workspace exists in
 governance (`workspaces/{name}`) WITH an owner member - an unowned workspace
@@ -51,7 +71,9 @@ dict returns, Pydantic models only for request bodies, auth helpers kept
 local to the module.
 """
 
+import threading
 import time
+from collections import deque
 from typing import Any
 from typing import Dict
 from typing import Optional
@@ -64,9 +86,13 @@ from pydantic import BaseModel
 
 from app.auth.deps import extract_identity_and_scopes_from_claims
 from app.auth.deps import require_bearer_token
+from app.billing_accounts import member_is_person
+from app.catalog_probe import PROBE_TIMEOUT_SECONDS
+from app.catalog_probe import probe
 from app.core import _get_firestore_client
 from app.config_client import get_config
 from app.logging_utils import get_logger
+from app.routes.v1.catalog_kinds import KNOWN_CATALOG_KINDS
 from app.workspaces import _catalog_database
 from app.workspaces import _workspace_ref
 
@@ -74,12 +100,11 @@ logger = get_logger()
 
 router = APIRouter(tags=["Workspace Catalog"])
 
-# The kind NAMES this deployment accepts. Names only - the mapping from a
-# name to connector/catalog classes lives in the worker's own allowlist
-# (worker.opteryx/app/catalog_resolver.py), never in a registry value, and
-# this copy is deliberately local per this repo's kept-local convention.
-# Revisit sharing if kinds multiply beyond a line or two.
-KNOWN_CATALOG_KINDS = ("iceberg",)
+# The kind NAMES this deployment accepts - DERIVED from the descriptor in
+# catalog_kinds.py rather than written twice, so the names this validates and
+# the names the create form renders cannot disagree. Names only: the mapping
+# from a name to connector/catalog classes lives in the worker's own allowlist
+# (worker.opteryx/app/catalog_resolver.py) and never in a registry value.
 
 AUTH_MODES = ("ambient", "stored")
 
@@ -101,6 +126,17 @@ class CatalogBindingRequest(BaseModel):
     config: Dict[str, Any] = {}
     auth: CatalogAuthRequest = CatalogAuthRequest()
     preserve_sql_case: bool = False
+
+
+class CatalogTestRequest(BaseModel):
+    """A draft binding to test. Carries the RAW secret for a stored-mode test,
+    under exactly the discipline the module docstring sets out: it exists in
+    memory for the length of one probe, is never persisted, and is never
+    logged - not in the audit line, not in an error, not in a result."""
+
+    kind: str
+    config: Dict[str, Any] = {}
+    auth: CatalogAuthRequest = CatalogAuthRequest()
 
 
 # ---------------------------------------------------------------------------
@@ -364,6 +400,130 @@ def _unreachable(exc: Exception) -> HTTPException:
 
 
 # ---------------------------------------------------------------------------
+# Rate limiting for the connection tests
+#
+# The pre-creation test is a credential oracle: it answers "does this secret
+# work" for an arbitrary address, to every active member of any billing
+# account. A cap is not optional on that.
+#
+# In-process and per-instance, which is an honest approximation rather than a
+# guarantee: N instances allow N times the rate. It is a brake on scripted
+# abuse from one caller, not a quota, and a real quota belongs in a shared
+# store if this ever needs to be one. Keyed by identity, not by IP - the
+# identity is what the token proves.
+# ---------------------------------------------------------------------------
+
+TEST_RATE_LIMIT = 10
+TEST_RATE_WINDOW_SECONDS = 60
+
+_rate_lock = threading.Lock()
+_rate_calls: Dict[str, Any] = {}
+
+
+def _check_rate_limit(identity: str) -> None:
+    now = time.monotonic()
+    with _rate_lock:
+        calls = _rate_calls.get(identity)
+        if calls is None:
+            calls = deque()
+            _rate_calls[identity] = calls
+        while calls and now - calls[0] > TEST_RATE_WINDOW_SECONDS:
+            calls.popleft()
+        if len(calls) >= TEST_RATE_LIMIT:
+            retry_after = int(TEST_RATE_WINDOW_SECONDS - (now - calls[0])) + 1
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="too many connection tests; try again shortly",
+                headers={"Retry-After": str(retry_after)},
+            )
+        calls.append(now)
+        # Bound the map: identities that stopped testing should not accumulate.
+        if len(_rate_calls) > 1024:
+            for key in [k for k, v in _rate_calls.items() if not v]:
+                _rate_calls.pop(key, None)
+
+
+def _require_active_account_member_anywhere(db, identity: str) -> None:
+    """The draft test's tier: an active member of ANY billing account.
+
+    Wider than owner-of-one-workspace, and worth naming as such - but not a
+    real widening, since everyone in that set can create a throwaway workspace
+    and reach the workspace-scoped test anyway. What it does exclude is a
+    bearer token with no account membership at all.
+
+    Uses the same `members` collection-group query as
+    `billing_accounts.find_existing_membership`, and so needs the same
+    composite index on (identity ASC, status ASC). That index is not checked
+    into any repo in this fleet - it is created through the console - so this
+    route needs it in place before it will answer in a deployed environment.
+    """
+    try:
+        found = (
+            db.collection_group("members")
+            .where("identity", "==", identity)
+            .where("status", "==", "active")
+            .stream()
+        )
+        # `member_is_person`, not merely "has an active row": a service
+        # account holds a real active member row - that is what puts its usage
+        # on a bill - and a machine identity must not reach a credential
+        # oracle. Same test the other any-active-member checks make.
+        for snapshot in found:
+            if member_is_person(snapshot.to_dict() or {}):
+                return
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+            detail="dependent service unavailable: account store",
+        ) from exc
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail="Caller is not an active member of any billing account",
+    )
+
+
+def _probe_binding(kind: str, config: dict, auth_mode: str, workspace: str) -> dict:
+    """Run one test against `config`, as the 2.4 result object.
+
+    `conclusive` is False for ambient, because control's identity is not the
+    engine's - see the module docstring. The uri is handed to the probe so its
+    SSRF pre-flight runs BEFORE pyiceberg is allowed to open anything.
+    """
+    if kind not in KNOWN_CATALOG_KINDS:
+        return {
+            "ok": False,
+            "error_code": "unsupported",
+            "upstream_status": None,
+            "latency_ms": 0,
+            "conclusive": True,
+        }
+    metastore_class = _iceberg_metastore_class()
+
+    probe_config = dict(config)
+    probe_config.setdefault("connect-timeout", PROBE_TIMEOUT_SECONDS)
+
+    def _list():
+        return _namespaces(metastore_class(workspace=workspace, **probe_config))
+
+    return probe(_list, config.get("uri"), conclusive=(auth_mode != "ambient"))
+
+
+def _audit_test(identity: str, target: str, kind: str, result: dict) -> None:
+    """Actor, target, kind, outcome. Never the config, never the address."""
+    logger.audit(
+        {
+            "event": "workspace.catalog_connection_tested",
+            "actor": identity,
+            "target": target,
+            "kind": kind,
+            "ok": bool(result.get("ok")),
+            "error_code": result.get("error_code"),
+            "conclusive": result.get("conclusive"),
+        }
+    )
+
+
+# ---------------------------------------------------------------------------
 # Routes
 # ---------------------------------------------------------------------------
 
@@ -599,3 +759,100 @@ def sync_catalog_dataset_list(
         "synced_at_ms": result.synced_at_ms,
         "duration_ms": duration_ms,
     }
+
+
+@router.post("/v1/catalog-connections/test")
+def test_draft_catalog_connection(
+    body: CatalogTestRequest,
+    claims: Dict[str, Any] = Depends(require_bearer_token),
+) -> dict:
+    """Test a catalog that no workspace uses yet.
+
+    The primary test, because the catalog choice is permanent: a wrong address
+    or an unusable credential has to surface while it can still be corrected,
+    not at the first query against a workspace that can only be thrown away.
+
+    `ok: false` is a 200. The request succeeded; the CATALOG failed, and
+    squeezing that into an HTTP status makes the caller guess whether a 401
+    came from us or from them.
+    """
+    identity, _ = extract_identity_and_scopes_from_claims(claims)
+    _require_active_account_member_anywhere(_get_firestore_client(), identity)
+    _check_rate_limit(identity)
+
+    if body.auth.mode not in AUTH_MODES:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"unknown auth mode {body.auth.mode!r}, must be one of {sorted(AUTH_MODES)}",
+        )
+
+    config = dict(body.config)
+    if body.auth.mode == "stored":
+        if not body.auth.secret or not body.auth.inject_as:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="auth mode 'stored' requires both `secret` and `inject_as`",
+            )
+        # The one and only use of the raw secret: into the config that is
+        # handed to the probe, and nowhere else. Nothing below reads it back.
+        _inject(config, body.auth.inject_as, body.auth.secret)
+    elif body.auth.secret is not None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="auth mode 'ambient' must not carry a secret - ambient means the "
+            "engine's own identity",
+        )
+
+    # No workspace exists yet; the name is only a label pyiceberg keeps.
+    result = _probe_binding(body.kind, config, body.auth.mode, "draft")
+    _audit_test(identity, "draft", body.kind, result)
+    return result
+
+
+@router.post("/v1/workspaces/{name}/catalog/test")
+def test_saved_catalog_connection(
+    name: str,
+    claims: Dict[str, Any] = Depends(require_bearer_token),
+) -> dict:
+    """Test the binding this workspace already has. Body is ignored.
+
+    Owner-or-admin: the request carries nothing, and diagnosing a workspace is
+    not the same authority as changing one. A stored credential is decrypted
+    for the probe and never leaves this process.
+    """
+    identity, _ = extract_identity_and_scopes_from_claims(claims)
+    ws = _get_workspace_or_404(_get_firestore_client(), name)
+    _require_owner_or_admin(ws, identity)
+    _check_rate_limit(identity)
+
+    binding = _binding_lib().read_catalog_binding(_catalogs_db(), name)
+    if binding is None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="this workspace's tables are stored by Opteryx; there is no external "
+            "catalog to test",
+        )
+
+    config = dict(binding.config)
+    if binding.auth_mode == "stored":
+        try:
+            plaintext = _kms_lib().decrypt_secret(binding.ciphertext, binding.kms_key)
+        except HTTPException:
+            raise
+        except Exception:
+            # A credential that cannot be decrypted IS a failed test, reported
+            # in the same shape as any other failure rather than as a 5xx.
+            result = {
+                "ok": False,
+                "error_code": "auth_failed",
+                "upstream_status": None,
+                "latency_ms": 0,
+                "conclusive": True,
+            }
+            _audit_test(identity, name, binding.kind, result)
+            return result
+        _inject(config, binding.inject_as, plaintext.decode("utf-8"))
+
+    result = _probe_binding(binding.kind, config, binding.auth_mode, name)
+    _audit_test(identity, name, binding.kind, result)
+    return result

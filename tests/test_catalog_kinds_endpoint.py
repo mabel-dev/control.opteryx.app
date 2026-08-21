@@ -1,0 +1,149 @@
+"""`GET /v1/catalog-kinds` - the descriptor, and the rule that it never 501s.
+
+WORKSPACE-CATALOG-DESIGN.md 2.3. This route is what REPORTS a deployment's
+missing pieces, so the one thing it must never do is fail the way the routes
+it describes fail.
+"""
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from app.auth.deps import require_bearer_token
+from app.routes.v1.catalog_kinds import router
+import app.routes.v1.catalog_kinds as route_module
+
+app = FastAPI()
+app.include_router(router)
+client = TestClient(app)
+
+
+@pytest.fixture(autouse=True)
+def as_caller():
+    app.dependency_overrides[require_bearer_token] = lambda: {"sub": "olive"}
+    yield
+    app.dependency_overrides.pop(require_bearer_token, None)
+
+
+@pytest.fixture
+def deployment(monkeypatch):
+    """Pin every capability probe, so these test the REPORT, not this venv."""
+
+    def _set(binding=True, kms=True, kms_key=True, stub=True, iceberg=True, identity=None):
+        monkeypatch.setattr(route_module, "_has_binding_lib", lambda: binding)
+        monkeypatch.setattr(route_module, "_has_kms_lib", lambda: kms)
+        monkeypatch.setattr(route_module, "_kms_key", lambda: "projects/k" if kms_key else None)
+        monkeypatch.setattr(route_module, "_has_stub_lib", lambda: stub)
+        monkeypatch.setattr(route_module, "_has_iceberg", lambda: iceberg)
+        monkeypatch.setattr(
+            route_module, "get_config", lambda key, default=None: identity or default
+        )
+
+    _set()
+    return _set
+
+
+def test_descriptor_carries_the_kinds_and_their_form_shape(deployment):
+    body = client.get("/v1/catalog-kinds").json()
+    kinds = {entry["kind"]: entry for entry in body["kinds"]}
+    assert "iceberg" in kinds
+    iceberg = kinds["iceberg"]
+    assert iceberg["label"] == "Apache Iceberg"
+    paths = [field["path"] for field in iceberg["fields"]]
+    assert "uri" in paths and "warehouse" in paths
+    # A dotted path, because config is an arbitrary nested dict.
+    assert any("." in path for path in paths)
+    assert {mode["mode"] for mode in iceberg["auth_modes"]} == {"ambient", "stored"}
+
+
+def test_known_catalog_kinds_is_derived_from_the_descriptor():
+    """The one table, not two. `workspace_catalog.py` validates names against
+    exactly what this route advertises."""
+    from app.routes.v1.workspace_catalog import KNOWN_CATALOG_KINDS
+
+    assert KNOWN_CATALOG_KINDS == tuple(e["kind"] for e in route_module.CATALOG_KINDS)
+
+
+def test_reserved_and_sensitive_keys_are_reported(deployment):
+    body = client.get("/v1/catalog-kinds").json()
+    assert body["reserved_config_keys"] == ["workspace", "connector", "prefix"]
+    assert "token" in body["sensitive_config_keys"]
+
+
+def test_all_capabilities_available_on_a_complete_deployment(deployment):
+    caps = client.get("/v1/catalog-kinds").json()["capabilities"]
+    assert all(caps[name]["available"] for name in caps)
+
+
+@pytest.mark.parametrize(
+    "gap, expected_reason",
+    [
+        ({"kms": False}, "no_kms_library"),
+        ({"kms_key": False}, "no_kms_key"),
+    ],
+)
+def test_stored_credentials_reports_why_it_is_unavailable(deployment, gap, expected_reason):
+    deployment(**gap)
+    caps = client.get("/v1/catalog-kinds").json()["capabilities"]
+    assert caps["stored_credentials"]["available"] is False
+    assert caps["stored_credentials"]["reason"] == expected_reason
+    assert caps["stored_credentials"]["message"]
+
+
+def test_a_library_too_old_closes_own_catalog(deployment):
+    deployment(binding=False)
+    caps = client.get("/v1/catalog-kinds").json()["capabilities"]
+    assert caps["own_catalog"]["available"] is False
+    # ...and stored credentials cannot be available without it.
+    assert caps["stored_credentials"]["available"] is False
+
+
+def test_no_catalog_client_closes_both_diagnostics(deployment):
+    deployment(iceberg=False)
+    caps = client.get("/v1/catalog-kinds").json()["capabilities"]
+    assert caps["test_connection"]["available"] is False
+    assert caps["dataset_list_sync"]["available"] is False
+
+
+def test_missing_stub_library_closes_only_the_sync(deployment):
+    deployment(stub=False)
+    caps = client.get("/v1/catalog-kinds").json()["capabilities"]
+    assert caps["test_connection"]["available"] is True
+    assert caps["dataset_list_sync"]["available"] is False
+
+
+def test_the_route_never_501s_however_bare_the_deployment(deployment):
+    """The point of the route: it reports the gaps rather than becoming one."""
+    deployment(binding=False, kms=False, kms_key=False, stub=False, iceberg=False)
+    response = client.get("/v1/catalog-kinds")
+    assert response.status_code == 200
+    caps = response.json()["capabilities"]
+    assert not any(caps[name]["available"] for name in caps)
+
+
+def test_ambient_identity_is_reported_when_configured(deployment):
+    deployment(identity="worker@opteryx-prod.iam.gserviceaccount.com")
+    body = client.get("/v1/catalog-kinds").json()
+    assert body["ambient_identity"] == "worker@opteryx-prod.iam.gserviceaccount.com"
+
+
+def test_ambient_identity_is_omitted_rather_than_null(deployment):
+    """A UI checks presence; a null would render as an identity named 'null'."""
+    assert "ambient_identity" not in client.get("/v1/catalog-kinds").json()
+
+
+def test_the_descriptor_is_cacheable_and_revalidates(deployment):
+    first = client.get("/v1/catalog-kinds")
+    assert first.headers["Cache-Control"] == "private, max-age=300"
+    etag = first.headers["ETag"]
+    assert etag
+
+    again = client.get("/v1/catalog-kinds", headers={"If-None-Match": etag})
+    assert again.status_code == 304
+
+
+def test_the_etag_changes_when_a_capability_changes(deployment):
+    before = client.get("/v1/catalog-kinds").headers["ETag"]
+    deployment(kms_key=False)
+    after = client.get("/v1/catalog-kinds").headers["ETag"]
+    assert before != after

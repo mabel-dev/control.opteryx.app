@@ -514,13 +514,34 @@ def _catalog_summary(props: dict) -> dict:
     `{"bound": false, "kind": "native"}` - the same shape
     `GET /v1/workspaces/{name}/catalog` returns for it.
 
-    Name only. The block's `config` and `auth` are not in a listing at any
-    tier; see the call site.
+    For a bound workspace it also carries `auth_mode` (which identity reads
+    the catalog - the thing an operator scans for) and `version` (the binding
+    generation, so a client can tell a rebind from a no-op without a second
+    call).
+
+    Names and modes only. The block's `config`, its `ciphertext` and its
+    `inject_as` are not in a listing at any tier, and `kms_key` is left out
+    too - not because it is secret (the per-workspace GET returns it) but
+    because a key resource name is noise on a scan surface.
     """
     block = props.get("catalog") or {}
     if not block:
         return {"bound": False, "kind": "native"}
-    return {"bound": True, "kind": block.get("kind") or "native"}
+    auth = block.get("auth") or {}
+    return {
+        "bound": True,
+        "kind": block.get("kind") or "native",
+        "auth_mode": auth.get("mode") or "ambient",
+        "version": block.get("version"),
+        # When this workspace's dataset list was last projected into
+        # Firestore, and how big it was. Here because a bound workspace whose
+        # listing is EMPTY looks identical to one that has no tables, and the
+        # only honest thing to say in that case is how old the list is - which
+        # a dataset browser cannot say without carrying it. Both null means
+        # never refreshed. Free, like the rest of this object.
+        "listing_synced_at_ms": block.get("listing-synced-at-ms"),
+        "listing_count": block.get("listing-count"),
+    }
 
 
 @router.get("/v1/accounts/{account_id}/workspaces", status_code=status.HTTP_200_OK)
@@ -649,6 +670,13 @@ def get_workspace_guard_properties(
         "name": name,
         "deletion_protection": guard_is_on(props, DELETION_PROTECTION_PROPERTY),
         "egress_protection": guard_is_on(props, EGRESS_PROTECTION_PROPERTY),
+        # Same sub-object the account listing reports, for the same reason
+        # this route exists at all: that listing is driven by
+        # `where("billing_account", "==", ...)` and cannot see a workspace
+        # that predates billing. A catalog marker that silently vanished for
+        # exactly those workspaces would repeat the bug this route was added
+        # to fix.
+        "catalog": _catalog_summary(props),
     }
 
 

@@ -2,6 +2,7 @@ from fastapi import APIRouter
 
 from .access import router as access_router
 from .accounts import router as accounts_router
+from .catalog_kinds import router as catalog_kinds_router
 from .domains import router as domains_router
 from .health import router as health_router
 from .idp_policy import router as idp_policy_router
@@ -27,6 +28,10 @@ router.include_router(workspaces_router)
 # a static trailing segment, so it composes with the `/v1/workspaces/{name}`
 # routes above without shadowing them.
 router.include_router(workspace_catalog_router)
+# What catalog kinds this deployment offers and what each one's form needs
+# (`/v1/catalog-kinds`), plus nothing workspace-scoped - it is what a create
+# form reads BEFORE any workspace exists.
+router.include_router(catalog_kinds_router)
 
 # Sign-in requirements and the domain claims that back them. Mounted after
 # `accounts_router` so the static `/v1/accounts/{id}/idp-policy` segments are

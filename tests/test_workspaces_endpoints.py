@@ -983,6 +983,45 @@ def test_guard_properties_needs_no_billing_row(db, as_identity, catalog_registry
     assert body["egress_protection"] is True
 
 
+def test_guard_properties_reports_the_catalog_for_a_pre_billing_workspace(
+    db, as_identity, catalog_registry
+):
+    """The listing cannot see a workspace with no billing row; this route can.
+
+    A catalog marker that silently vanished for exactly those workspaces
+    would repeat the bug this route was added to fix for the guards.
+    """
+    catalog_registry["ws1"] = {
+        "catalog": {"kind": "iceberg", "auth": {"mode": "stored"}, "version": 7}
+    }
+    as_identity("owner1")
+
+    with patch("app.routes.v1.workspaces._check_workspace_access", return_value=True):
+        r = client.get("/v1/workspaces/ws1/properties", headers={"Authorization": "Bearer t"})
+
+    assert r.status_code == 200
+    assert r.json()["catalog"] == {
+        "bound": True,
+        "kind": "iceberg",
+        "auth_mode": "stored",
+        "version": 7,
+        "listing_synced_at_ms": None,
+        "listing_count": None,
+    }
+
+
+def test_guard_properties_reports_native_for_an_unbound_workspace(
+    db, as_identity, catalog_registry
+):
+    catalog_registry["ws1"] = {}
+    as_identity("owner1")
+
+    with patch("app.routes.v1.workspaces._check_workspace_access", return_value=True):
+        r = client.get("/v1/workspaces/ws1/properties", headers={"Authorization": "Bearer t"})
+
+    assert r.json()["catalog"] == {"bound": False, "kind": "native"}
+
+
 def test_guard_properties_defaults_both_on_when_unset(db, as_identity, catalog_registry):
     catalog_registry["ws1"] = {}
     as_identity("owner1")
@@ -1049,7 +1088,14 @@ def test_list_reports_a_bound_workspace_by_kind(db, as_identity, catalog_registr
 
     r = client.get("/v1/accounts/acct1/workspaces", headers={"Authorization": "Bearer t"})
     assert r.status_code == 200
-    assert r.json()[0]["catalog"] == {"bound": True, "kind": "iceberg"}
+    assert r.json()[0]["catalog"] == {
+        "bound": True,
+        "kind": "iceberg",
+        "auth_mode": "ambient",
+        "version": 7,
+        "listing_synced_at_ms": None,
+        "listing_count": None,
+    }
 
 
 def test_list_never_carries_config_or_credentials(db, as_identity, catalog_registry):
@@ -1076,7 +1122,15 @@ def test_list_never_carries_config_or_credentials(db, as_identity, catalog_regis
 
     r = client.get("/v1/accounts/acct1/workspaces", headers={"Authorization": "Bearer t"})
     assert r.status_code == 200
-    assert set(r.json()[0]["catalog"]) == {"bound", "kind"}
+    assert set(r.json()[0]["catalog"]) == {
+        "bound",
+        "kind",
+        "auth_mode",
+        "version",
+        "listing_synced_at_ms",
+        "listing_count",
+    }
+    assert r.json()[0]["catalog"]["auth_mode"] == "stored"  # the mode, never the material
     for leak in ("SENTINEL-CIPHERTEXT", "internal-host", "s3://private", "cryptoKeys"):
         assert leak not in r.text
 
@@ -1093,4 +1147,36 @@ def test_list_reports_a_kindless_block_as_native(db, as_identity, catalog_regist
 
     r = client.get("/v1/accounts/acct1/workspaces", headers={"Authorization": "Bearer t"})
     assert r.status_code == 200
-    assert r.json()[0]["catalog"] == {"bound": True, "kind": "native"}
+    assert r.json()[0]["catalog"] == {
+        "bound": True,
+        "kind": "native",
+        "auth_mode": "ambient",
+        "version": 7,
+        "listing_synced_at_ms": None,
+        "listing_count": None,
+    }
+
+
+def test_list_reports_the_dataset_list_age_for_a_bound_workspace(
+    db, as_identity, catalog_registry
+):
+    """A bound workspace with an EMPTY listing is indistinguishable from one
+    with no tables, so the only honest thing a dataset browser can say is how
+    old the list is - which it cannot say unless this carries it."""
+    _seed_account(db)
+    _seed_member(db, "acct1", "plain-member", role="member")
+    _seed_workspace(db, "ws1", billing_account="acct1", members=[{"identity": "owner1", "role": "owner"}])
+    catalog_registry["ws1"] = {
+        "catalog": {
+            "kind": "iceberg",
+            "version": 7,
+            "listing-synced-at-ms": 1_700_000_000_000,
+            "listing-count": 24,
+        }
+    }
+    as_identity("plain-member")
+
+    r = client.get("/v1/accounts/acct1/workspaces", headers={"Authorization": "Bearer t"})
+    body = r.json()[0]["catalog"]
+    assert body["listing_synced_at_ms"] == 1_700_000_000_000
+    assert body["listing_count"] == 24
