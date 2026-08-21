@@ -41,7 +41,7 @@ from app.billing_accounts import new_genesis_member_doc
 from app.core import _get_firestore_client
 from app.workspaces import WORKSPACES_COLLECTION
 
-router = APIRouter()
+router = APIRouter(tags=["Accounts"])
 
 
 class AccountCreateRequest(BaseModel):

@@ -43,7 +43,7 @@ from app.logging_utils import get_logger
 
 logger = get_logger()
 
-router = APIRouter()
+router = APIRouter(tags=["Domains"])
 
 TXT_RECORD_PREFIX = "opteryx-domain-verification"
 

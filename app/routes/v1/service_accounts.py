@@ -47,7 +47,7 @@ from app.routes.v1.members import _require_active_member
 
 logger = get_logger()
 
-router = APIRouter()
+router = APIRouter(tags=["Service Accounts"])
 
 
 class AddServiceAccountRequest(BaseModel):

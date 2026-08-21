@@ -46,7 +46,7 @@ from app.logging_utils import get_logger
 
 logger = get_logger()
 
-router = APIRouter()
+router = APIRouter(tags=["Members"])
 
 VALID_ROLES = {"billing_admin", "member"}
 

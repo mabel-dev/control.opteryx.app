@@ -72,7 +72,7 @@ from app.workspaces import _workspace_ref
 
 logger = get_logger()
 
-router = APIRouter()
+router = APIRouter(tags=["Workspace Catalog"])
 
 # The kind NAMES this deployment accepts. Names only - the mapping from a
 # name to connector/catalog classes lives in the worker's own allowlist

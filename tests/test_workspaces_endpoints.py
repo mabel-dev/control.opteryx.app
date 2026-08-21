@@ -1008,3 +1008,89 @@ def test_guard_properties_defaults_both_on_when_unset(db, as_identity, catalog_r
 # TO ON|OFF` writes - that is a separate `$properties` flag, enforced inside
 # the catalog and reported by the listing since the guard fields were added.
 # ---------------------------------------------------------------------------
+
+
+# ---------------------------------------------------------------------------
+# GET /v1/accounts/{id}/workspaces - the catalog field
+#
+# web.opteryx's catalog-marks.js marks each workspace in the Studio's dataset
+# tree and the permissions rail with the catalog backing it. It prefers this
+# listing and falls back to one `GET .../catalog` per unmarked workspace,
+# capped at 24, when no row carries the field. Reporting it here retires that
+# fallback - and costs nothing, because the loop already reads the
+# `$properties` doc it comes from.
+# ---------------------------------------------------------------------------
+
+
+def test_list_reports_an_unbound_workspace_as_native(db, as_identity, catalog_registry):
+    """Present and explicit, never omitted: the consumer tells "this
+    deployment doesn't report the field" from "this workspace is on Opteryx
+    storage" by presence alone, so an unbound row must still carry it."""
+    _seed_account(db)
+    _seed_member(db, "acct1", "plain-member", role="member")
+    _seed_workspace(db, "ws1", billing_account="acct1", members=[{"identity": "owner1", "role": "owner"}])
+    catalog_registry["ws1"] = {"billing-account-id": "acct1", "timestamp-ms": 1}
+    as_identity("plain-member")
+
+    r = client.get("/v1/accounts/acct1/workspaces", headers={"Authorization": "Bearer t"})
+    assert r.status_code == 200
+    assert r.json()[0]["catalog"] == {"bound": False, "kind": "native"}
+
+
+def test_list_reports_a_bound_workspace_by_kind(db, as_identity, catalog_registry):
+    _seed_account(db)
+    _seed_member(db, "acct1", "plain-member", role="member")
+    _seed_workspace(db, "ws1", billing_account="acct1", members=[{"identity": "owner1", "role": "owner"}])
+    catalog_registry["ws1"] = {
+        "billing-account-id": "acct1",
+        "catalog": {"kind": "iceberg", "config": {}, "version": 7},
+    }
+    as_identity("plain-member")
+
+    r = client.get("/v1/accounts/acct1/workspaces", headers={"Authorization": "Bearer t"})
+    assert r.status_code == 200
+    assert r.json()[0]["catalog"] == {"bound": True, "kind": "iceberg"}
+
+
+def test_list_never_carries_config_or_credentials(db, as_identity, catalog_registry):
+    """The kind NAME and nothing else. `config` can name internal hosts and
+    `auth` carries the ciphertext; a listing any account member can read is
+    not where either belongs, and `GET .../catalog` (owner-or-admin, already
+    redacting) stays the only way to read the binding."""
+    _seed_account(db)
+    _seed_member(db, "acct1", "plain-member", role="member")
+    _seed_workspace(db, "ws1", billing_account="acct1", members=[{"identity": "owner1", "role": "owner"}])
+    catalog_registry["ws1"] = {
+        "catalog": {
+            "kind": "iceberg",
+            "config": {"uri": "https://internal-host.example", "warehouse": "s3://private"},
+            "auth": {
+                "mode": "stored",
+                "ciphertext": "SENTINEL-CIPHERTEXT",
+                "kms-key": "projects/p/locations/l/keyRings/r/cryptoKeys/k",
+            },
+            "version": 7,
+        }
+    }
+    as_identity("plain-member")
+
+    r = client.get("/v1/accounts/acct1/workspaces", headers={"Authorization": "Bearer t"})
+    assert r.status_code == 200
+    assert set(r.json()[0]["catalog"]) == {"bound", "kind"}
+    for leak in ("SENTINEL-CIPHERTEXT", "internal-host", "s3://private", "cryptoKeys"):
+        assert leak not in r.text
+
+
+def test_list_reports_a_kindless_block_as_native(db, as_identity, catalog_registry):
+    """A block with no readable kind still means "not Opteryx storage" - so
+    `bound` stays true and the kind degrades, rather than the row claiming
+    the workspace is on Opteryx storage when it demonstrably is not."""
+    _seed_account(db)
+    _seed_member(db, "acct1", "plain-member", role="member")
+    _seed_workspace(db, "ws1", billing_account="acct1", members=[{"identity": "owner1", "role": "owner"}])
+    catalog_registry["ws1"] = {"catalog": {"config": {}, "version": 7}}
+    as_identity("plain-member")
+
+    r = client.get("/v1/accounts/acct1/workspaces", headers={"Authorization": "Bearer t"})
+    assert r.status_code == 200
+    assert r.json()[0]["catalog"] == {"bound": True, "kind": "native"}

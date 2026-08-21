@@ -8,7 +8,7 @@ from fastapi import status
 
 from app.auth.deps import require_bearer_token
 
-router = APIRouter()
+router = APIRouter(tags=["Invoices"])
 
 
 @router.get("/v1/invoices", status_code=status.HTTP_200_OK)

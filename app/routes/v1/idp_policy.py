@@ -47,7 +47,7 @@ from app.logging_utils import get_logger
 
 logger = get_logger()
 
-router = APIRouter()
+router = APIRouter(tags=["IDP Policy"])
 
 # How recently the caller must have signed in interactively to change the
 # policy. A stale browser session is fine for reading; changing the rule that

@@ -75,7 +75,7 @@ from app.logging_utils import get_logger
 
 logger = get_logger()
 
-router = APIRouter()
+router = APIRouter(tags=["Payment Methods"])
 
 
 class AttachPaymentMethodRequest(BaseModel):

@@ -72,7 +72,7 @@ from app.workspaces import release_catalog_namespace
 
 logger = get_logger()
 
-router = APIRouter()
+router = APIRouter(tags=["Workspaces"])
 
 VALID_WORKSPACE_ROLES = {"owner", "writer", "reader"}
 
@@ -504,6 +504,25 @@ def create_workspace(
     return _workspace_out(name, doc)
 
 
+def _catalog_summary(props: dict) -> dict:
+    """`{bound, kind}` for one workspace's `$properties` doc.
+
+    Always an object, never omitted and never null: a consumer distinguishes
+    "this deployment does not report the field" from "this workspace is on
+    Opteryx storage" by the field's PRESENCE, and an unbound workspace that
+    reported nothing would read as the former. An unbound workspace is
+    `{"bound": false, "kind": "native"}` - the same shape
+    `GET /v1/workspaces/{name}/catalog` returns for it.
+
+    Name only. The block's `config` and `auth` are not in a listing at any
+    tier; see the call site.
+    """
+    block = props.get("catalog") or {}
+    if not block:
+        return {"bound": False, "kind": "native"}
+    return {"bound": True, "kind": block.get("kind") or "native"}
+
+
 @router.get("/v1/accounts/{account_id}/workspaces", status_code=status.HTTP_200_OK)
 def list_account_workspaces(
     account_id: str, claims: Dict[str, Any] = Depends(require_bearer_token)
@@ -569,6 +588,18 @@ def list_account_workspaces(
         # unset means ON, and that rule belongs on this side of the wire.
         out["deletion_protection"] = guard_is_on(props, DELETION_PROTECTION_PROPERTY)
         out["egress_protection"] = guard_is_on(props, EGRESS_PROTECTION_PROPERTY)
+        # Which catalog backs the workspace - `bound` plus the kind NAME, and
+        # deliberately nothing else. The block also carries `config` and an
+        # `auth` sub-block; neither belongs in a listing, and the per-workspace
+        # `GET /v1/workspaces/{name}/catalog` (owner-or-admin, ciphertext
+        # redacted) stays the only way to read the binding itself.
+        #
+        # Free: `props` IS the `$properties` doc this loop already read for the
+        # lock state and the two guards, so no consumer pays a round trip for
+        # this. That is the whole point - the UI's fallback is one
+        # `GET .../catalog` per unmarked workspace, capped, which is what this
+        # field exists to retire.
+        out["catalog"] = _catalog_summary(props)
         results.append(out)
 
     return results
