@@ -361,24 +361,291 @@ def _namespaces(metastore) -> list:
     return found
 
 
-def _external_listing(metastore) -> list:
-    """`[(collection, name), ...]` for every table the external catalog lists.
+def _stored_columns(relation_schema) -> list:
+    """An external table's schema in the catalog's own stored spelling.
+
+    `IcebergDataset.schema()` already renders types into Opteryx's display
+    vocabulary (`BIGINT`, `VARCHAR`, `DECIMAL(38, 9)`), which is exactly what
+    `_stored_type_display` reads back out - so a projected column renders
+    identically to one this catalog owns, and odata's `$metadata` needs no
+    special case for a stub.
+
+    Field ids come from Iceberg where it has them. The positional fallback is
+    for a catalog that does not, and is only ever used to key this same
+    document's own statistics.
+    """
+    columns = []
+    for position, column in enumerate(getattr(relation_schema, "columns", None) or [], start=1):
+        entry = {
+            "id": getattr(column, "id", None) or position,
+            "name": column.name,
+            "type": column.type,
+            "nullable": bool(getattr(column, "nullable", True)),
+        }
+        for attribute, key in (
+            ("element_type", "element-type"),
+            ("precision", "precision"),
+            ("scale", "scale"),
+        ):
+            value = getattr(column, attribute, None)
+            if value is not None:
+                entry[key] = value
+        columns.append(entry)
+    return columns
+
+
+def _table_facts(dataset) -> dict:
+    """Everything the TABLE METADATA alone can answer - no manifest read.
+
+    This is the cheap tier, and it is most of the answer. Loading a table for
+    its schema already fetches its metadata document, and that document
+    carries the snapshot summary (row count, file count, total size, delete
+    counts), the last-updated time, the sort order and the partition spec.
+    Computing any of those from manifests instead would be paying for numbers
+    already in hand.
+
+    It is also ALL of it, deliberately. Per-column min/max lives in the
+    manifests, one read per table on top of this, and nothing in the product
+    consumes it - so the projection does not pay for it. See `_dataset_detail`
+    for the rest of that reasoning.
+
+    Every field is independently optional: a foreign catalog that omits one
+    yields None for it and nothing else changes.
+    """
+    facts: dict = {"summary": None, "last_modified_ms": None, "sort_orders": [], "partitions": []}
+
+    try:
+        metadata = dataset.metadata
+    except Exception:
+        metadata = None
+
+    try:
+        snapshot = dataset.snapshot()
+    except Exception:
+        snapshot = None
+    if snapshot is not None:
+        facts["summary"] = getattr(snapshot, "summary", None)
+        facts["last_modified_ms"] = getattr(snapshot, "timestamp_ms", None)
+
+    if metadata is None:
+        return facts
+
+    # `last-updated-ms` covers metadata-only commits (a schema change, a
+    # property edit) that write no snapshot, so it is the better answer where
+    # both exist.
+    facts["last_modified_ms"] = (
+        getattr(metadata, "last_updated_ms", None) or facts["last_modified_ms"]
+    )
+
+    try:
+        facts["sort_orders"] = _sort_orders(metadata, dataset)
+    except Exception:
+        facts["sort_orders"] = []
+    try:
+        facts["partitions"] = _partition_columns(metadata)
+    except Exception:
+        facts["partitions"] = []
+    return facts
+
+
+def _default_of(entries, default_id, id_attribute):
+    """The entry a `default-*-id` points at, or the only sensible fallback."""
+    entries = list(entries or [])
+    if not entries:
+        return None
+    if default_id is not None:
+        for entry in entries:
+            if getattr(entry, id_attribute, None) == default_id:
+                return entry
+    return entries[0]
+
+
+def _sort_orders(metadata, dataset) -> list:
+    """The table's sort order, in the shape odata already understands.
+
+    `normalize_sort_order` accepts Iceberg's own sort-order object and will
+    resolve a column by `source-id` - but resolving an id to a NAME costs a
+    schema-document read, which a stub has no schema document to satisfy. So
+    the column name is resolved HERE, from the schema this call already holds,
+    and written alongside the id. odata then reports `ordered` and `orderBy`
+    for an external table with no extra read at all.
+
+    An unsorted table has one sort order with no fields; it yields [] rather
+    than an entry claiming an order it does not have.
+    """
+    order = _default_of(
+        getattr(metadata, "sort_orders", None),
+        getattr(metadata, "default_sort_order_id", None),
+        "order_id",
+    )
+    fields = list(getattr(order, "fields", None) or []) if order is not None else []
+    if not fields:
+        return []
+
+    try:
+        name_by_id = {
+            getattr(column, "id", None): column.name for column in dataset.schema().columns
+        }
+    except Exception:
+        name_by_id = {}
+
+    written = []
+    for field in fields:
+        source_id = getattr(field, "source_id", None)
+        direction = getattr(field, "direction", None)
+        entry = {
+            "source-id": source_id,
+            "direction": str(getattr(direction, "value", direction) or "asc").lower(),
+        }
+        name = name_by_id.get(source_id)
+        if name:
+            entry["name"] = name
+        transform = getattr(field, "transform", None)
+        if transform is not None:
+            entry["transform"] = str(transform)
+        written.append(entry)
+    return [{"order-id": getattr(order, "order_id", None), "fields": written}]
+
+
+def _partition_columns(metadata) -> list:
+    """The names of the table's partition fields, in spec order."""
+    spec = _default_of(
+        getattr(metadata, "partition_specs", None),
+        getattr(metadata, "default_spec_id", None),
+        "spec_id",
+    )
+    fields = list(getattr(spec, "fields", None) or []) if spec is not None else []
+    return [field.name for field in fields if getattr(field, "name", None)]
+
+
+def _summary_int(summary, key):
+    """One Iceberg snapshot-summary number, or None.
+
+    Summary values are strings by the Iceberg spec, and the summary itself is
+    optional on a snapshot - a table that has never been written to has no
+    current snapshot at all. Every one of those is "we do not know", which is
+    a different answer from zero and is stored as an absent key.
+    """
+    if summary is None:
+        return None
+    try:
+        raw = summary.get(key)
+    except Exception:
+        return None
+    if raw is None:
+        return None
+    try:
+        return int(raw)
+    except TypeError, ValueError:
+        return None
+
+
+def _dataset_detail(metastore, identifier: str) -> dict:
+    """What one external table projects to.
+
+    **Everything here is free.** Loading a table hands back its metadata
+    document, and that one document carries the schema, the snapshot summary
+    (row count, data-file count, total size, delete counts), the last-updated
+    time, the sort order and the partition spec. So the whole cost of
+    projecting a table is the load itself - one round trip - and the whole
+    refresh is one `list_tables` per namespace plus one load per table.
+
+    What is deliberately NOT collected is per-column min/max, null counts and
+    column sizes. Those live in the manifests: a further read per table that
+    scales with the table's file COUNT rather than its size, and is unbounded
+    on a table with many small files. Nothing in the product reads them -
+    odata needs columns for `$metadata` and takes ordering from `sort-orders`,
+    and queries resolve live statistics through the engine's own connector -
+    so they would be a cost with no reader. If something ever needs them they
+    are a `dataset.scan()` away, and they belong behind their own opt-in
+    rather than in the refresh everyone runs.
+
+    No data file is opened at any point, and none ever was: the manifest tier
+    this used to include read Iceberg manifests, not Parquet.
+
+    Independently degradable. A table whose schema cannot be spelled still
+    projects its counts; a catalog exposing no metadata document still
+    projects its schema. Raises only when the table could not be loaded at
+    all, which the caller counts: a refresh where NO table loads is an
+    unreachable catalog, not a catalog of unreadable tables.
+    """
+    dataset = metastore.load_dataset(identifier)
+
+    columns = []
+    try:
+        columns = _stored_columns(dataset.schema())
+    except Exception as exc:
+        # A type Tier 1 does not model (nested/complex) raises here. The table
+        # is still real and still listable; it just has no schema we can
+        # spell. Nothing about the exception is logged beyond its type - a
+        # catalog's error text can echo back configuration.
+        logger.info("catalog sync: no projectable schema for a dataset (%s)", type(exc).__name__)
+
+    detail: dict = {}
+    if columns:
+        detail["schema"] = columns
+
+    facts = _table_facts(dataset)
+
+    if facts["last_modified_ms"]:
+        # The field odata's $metadata already reads for last-modified, spelled
+        # the way the native path spells it.
+        detail["timestamp_ms"] = int(facts["last_modified_ms"])
+    if facts["sort_orders"]:
+        detail["sort_orders"] = facts["sort_orders"]
+    if facts["partitions"]:
+        detail["partition_columns"] = facts["partitions"]
+
+    statistics: dict = {}
+    for key, field in (
+        ("total-records", "row-count"),
+        ("total-data-files", "data-file-count"),
+        ("total-files-size", "total-file-size-bytes"),
+        ("total-delete-files", "delete-file-count"),
+        ("total-position-deletes", "position-delete-count"),
+        ("total-equality-deletes", "equality-delete-count"),
+    ):
+        value = _summary_int(facts["summary"], key)
+        if value is not None:
+            statistics[field] = value
+    if statistics:
+        detail["statistics"] = statistics
+
+    return detail
+
+
+def _external_projection(metastore, stub_lib) -> tuple:
+    """`(entries, notes)` for every table the external catalog lists.
 
     `list_datasets` returns fully-qualified dotted identifiers, split here
     left-anchored: `a.b.people` is dataset `b.people` in collection `a`,
     matching how the rest of Opteryx parses a qualified name. An identifier
     with no dot has no collection to sit in and is skipped rather than
     invented into one.
+
+    `notes` carries what the numbers alone would hide: how many tables were
+    listed but could not be opened, and so project a name with no new detail.
     """
-    listing = []
+    entries = []
+    notes = {"listed": 0, "unreadable": 0}
+
     for namespace in _namespaces(metastore):
         for identifier in metastore.list_datasets(namespace):
             text = str(identifier)
             if "." not in text:
                 continue
             collection, name = text.split(".", 1)
-            listing.append((collection, name))
-    return listing
+            notes["listed"] += 1
+            try:
+                detail = _dataset_detail(metastore, text)
+            except Exception as exc:
+                notes["unreadable"] += 1
+                logger.info("catalog sync: dataset could not be opened (%s)", type(exc).__name__)
+                entries.append((collection, name, {stub_lib.RETAIN_DETAIL: True}))
+                continue
+            entries.append((collection, name, detail))
+
+    return entries, notes
 
 
 def _unreachable(exc: Exception) -> HTTPException:
@@ -696,6 +963,15 @@ def sync_catalog_dataset_list(
     Order matters. Every external round trip happens before the first write,
     so an unreachable catalog leaves the stored listing exactly as it was and
     the 502/504 can say so without hedging.
+
+    What it costs the customer's catalog: one `list_tables` per namespace,
+    then one table load per TABLE for its schema, then a manifest read per
+    table for row counts and column bounds. That is a great deal more than
+    the name-only listing this started as, and it is the reason the
+    user-initiated-only rule is not a preference. Schema is there because
+    odata's `$metadata` emits nothing for a dataset with no resolvable
+    columns - a name-only stub was visible in the service document and
+    invisible to Excel and Power BI.
     """
     identity, _ = extract_identity_and_scopes_from_claims(claims)
     ws = _get_workspace_or_404(_get_firestore_client(), name)
@@ -717,11 +993,22 @@ def sync_catalog_dataset_list(
 
     started = time.perf_counter()
     try:
-        listing = _external_listing(_metastore_for(binding, name))
+        listing, notes = _external_projection(_metastore_for(binding, name), stub_lib)
     except HTTPException:
         raise
     except Exception as exc:
         raise _unreachable(exc) from exc
+
+    # Every table listed and not one of them would open: that is a catalog
+    # that has gone away between the listing and the reads, not a catalog of
+    # unreadable tables. Writing the projection here would report a
+    # successful refresh for a run that learned nothing.
+    if notes["listed"] and notes["unreadable"] == notes["listed"]:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="the catalog listed its tables but none of them could be read; the "
+            "stored dataset list is unchanged",
+        )
 
     try:
         result = stub_lib.sync_stub_datasets(catalogs_db, name, listing)
@@ -747,7 +1034,9 @@ def sync_catalog_dataset_list(
             "workspace": name,
             "added": result.added,
             "removed": result.removed,
+            "updated": result.updated,
             "total": result.total,
+            "unreadable": notes["unreadable"],
             "duration_ms": duration_ms,
         }
     )
@@ -758,6 +1047,14 @@ def sync_catalog_dataset_list(
         "total": result.total,
         "synced_at_ms": result.synced_at_ms,
         "duration_ms": duration_ms,
+        # Beyond the four the UI renders today. `updated` is a stub whose
+        # schema or statistics moved while its name did not - invisible in
+        # added/removed, and the whole point of collecting detail at all.
+        # `unreadable` is the coverage this run did NOT achieve: tables listed
+        # but not openable, which project a name and keep whatever detail an
+        # earlier run stored.
+        "updated": result.updated,
+        "unreadable": notes["unreadable"],
     }
 
 

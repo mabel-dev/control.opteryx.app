@@ -21,9 +21,10 @@ dependencies = [
     # opteryx_catalog.security.kms before anything is written. Without the
     # extra that import fails and the endpoint answers a clean 501, so the
     # stored-credential path is unavailable however it is configured.
-    # 0.4.102 is the first release carrying opteryx_catalog.stub_projection,
-    # which `POST .../catalog/sync` writes the dataset-list projection through.
-    "opteryx-catalog[kms]>=0.4.102,<0.5",
+    # 0.4.103 is the first release carrying opteryx_catalog.stub_projection's
+    # schema/statistics projection and its RETAIN_DETAIL sentinel, both of
+    # which `POST .../catalog/sync` uses directly.
+    "opteryx-catalog[kms]>=0.4.103,<0.5",
     "opteryx-core>=0.9.69,<0.10",
     # `POST /v1/workspaces/{name}/catalog/sync` is the one place this service
     # talks to a customer's own catalog: it builds an IcebergMetastore and

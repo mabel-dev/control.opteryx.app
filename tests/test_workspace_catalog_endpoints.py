@@ -367,9 +367,10 @@ def test_no_log_line_ever_carries_the_secret(db, binding_lib, kms_lib, kms_confi
 
 
 class FakeStubResult:
-    def __init__(self, added, removed, total, synced_at_ms):
+    def __init__(self, added, removed, updated, total, synced_at_ms):
         self.added = added
         self.removed = removed
+        self.updated = updated
         self.total = total
         self.synced_at_ms = synced_at_ms
 
@@ -381,6 +382,8 @@ class FakeStubLib:
     left it exactly as it was - the promise the 502/504 wording makes.
     """
 
+    RETAIN_DETAIL = "retain-detail"
+
     def __init__(self):
         self.listings = {}
         self.calls = []
@@ -390,9 +393,87 @@ class FakeStubLib:
         self.calls.append((workspace, listing))
         previous = self.listings.get(workspace, [])
         self.listings[workspace] = listing
-        added = len([entry for entry in listing if entry not in previous])
-        removed = len([entry for entry in previous if entry not in listing])
-        return FakeStubResult(added, removed, len(listing), 1_700_000_000_000)
+        names = {(entry[0], entry[1]) for entry in listing}
+        previous_names = {(entry[0], entry[1]) for entry in previous}
+        added = len(names - previous_names)
+        removed = len(previous_names - names)
+        updated = len(
+            [
+                entry
+                for entry in listing
+                if (entry[0], entry[1]) in previous_names and entry not in previous
+            ]
+        )
+        return FakeStubResult(added, removed, updated, len(names), 1_700_000_000_000)
+
+
+class FakeColumn:
+    """Attribute-shaped like opteryx_catalog's SchemaColumn."""
+
+    def __init__(self, name, type, id=None, nullable=True, precision=None, scale=None):
+        self.name = name
+        self.type = type
+        self.id = id
+        self.nullable = nullable
+        self.element_type = None
+        self.precision = precision
+        self.scale = scale
+
+
+class FakeDataset:
+    """What load_dataset hands back: a schema, a snapshot, and data files."""
+
+    COLUMNS = (
+        FakeColumn("user_id", "BIGINT", id=1, nullable=False),
+        FakeColumn("country", "VARCHAR", id=2),
+    )
+    SUMMARY = {
+        "total-records": "1200",
+        "total-data-files": "2",
+        "total-files-size": "1900",
+        "total-position-deletes": "7",
+    }
+    LAST_UPDATED_MS = 1_755_000_000_000
+    # Iceberg spells a sort field by source-id and a direction enum; the
+    # partition spec names its fields.
+    SORT_FIELDS = (
+        types.SimpleNamespace(
+            source_id=2,
+            direction=types.SimpleNamespace(value="desc"),
+            transform="identity",
+        ),
+    )
+    PARTITION_FIELDS = (types.SimpleNamespace(name="country"),)
+
+    def __init__(self, identifier):
+        self.identifier = identifier
+
+    @property
+    def metadata(self):
+        return types.SimpleNamespace(
+            last_updated_ms=self.LAST_UPDATED_MS,
+            default_sort_order_id=1,
+            sort_orders=[types.SimpleNamespace(order_id=1, fields=list(self.SORT_FIELDS))],
+            default_spec_id=0,
+            partition_specs=[
+                types.SimpleNamespace(spec_id=0, fields=list(self.PARTITION_FIELDS))
+            ],
+        )
+
+    def schema(self):
+        return types.SimpleNamespace(columns=list(self.COLUMNS))
+
+    def snapshot(self):
+        return types.SimpleNamespace(summary=dict(self.SUMMARY), timestamp_ms=self.LAST_UPDATED_MS)
+
+    def scan(self):
+        # Reading manifests is what the projection deliberately does NOT do:
+        # it costs a read per table, scales with a table's file count, and
+        # nothing in the product consumes the min/max it would yield. Every
+        # sync test in this file inherits this guard, so reintroducing the
+        # manifest tier by accident fails loudly rather than quietly costing
+        # a customer money on every refresh.
+        raise AssertionError("catalog sync must not read manifests")
 
 
 class FakeMetastore:
@@ -403,13 +484,19 @@ class FakeMetastore:
         "interop": ["interop.people", "interop.orders"],
         "interop.eu": ["interop.eu.people"],
     }
+    DATASET = FakeDataset
 
     def __init__(self, workspace, **config):
         self.workspace = workspace
         self.config = config
+        self.loaded = []
 
     def list_datasets(self, namespace):
         return list(self.TABLES.get(namespace, []))
+
+    def load_dataset(self, identifier):
+        self.loaded.append(identifier)
+        return self.DATASET(identifier)
 
 
 class FakeCatalogHandle:
@@ -444,6 +531,17 @@ EXPECTED_LISTING = [
     ("interop", "orders"),
     ("interop", "eu.people"),
 ]
+
+
+def _names(listing):
+    return [(entry[0], entry[1]) for entry in listing]
+
+
+def _detail(listing, collection, name):
+    for entry in listing:
+        if (entry[0], entry[1]) == (collection, name):
+            return entry[2] if len(entry) > 2 else {}
+    raise AssertionError(f"{collection}.{name} was not projected")
 
 
 @pytest.fixture
@@ -521,7 +619,7 @@ def test_sync_splits_nested_namespaces_left_anchored(
     _bind(binding_lib)
     as_identity("olive")
     client.post(f"/v1/workspaces/{WS}/catalog/sync")
-    assert stub_lib.calls[0][1] == EXPECTED_LISTING
+    assert _names(stub_lib.calls[0][1]) == EXPECTED_LISTING
 
 
 def test_sync_uses_list_collections_when_the_library_has_it(
@@ -532,7 +630,7 @@ def test_sync_uses_list_collections_when_the_library_has_it(
     _bind(binding_lib)
     as_identity("olive")
     assert client.post(f"/v1/workspaces/{WS}/catalog/sync").status_code == 200
-    assert stub_lib.calls[0][1] == EXPECTED_LISTING
+    assert _names(stub_lib.calls[0][1]) == EXPECTED_LISTING
 
 
 def test_second_sync_reports_added_and_removed(
@@ -577,14 +675,14 @@ def test_unreachable_catalog_leaves_the_stored_listing_unchanged(
     as_identity("olive")
 
     # a listing already on file, from a run that did reach the catalog
-    stub_lib.listings[WS] = list(EXPECTED_LISTING)
+    stub_lib.listings[WS] = [(c, n, {}) for c, n in EXPECTED_LISTING]
 
     _install_failing_metastore(monkeypatch, exc)
     response = client.post(f"/v1/workspaces/{WS}/catalog/sync")
     assert response.status_code == expected
     assert "unchanged" in response.json()["detail"]
     assert stub_lib.calls == []
-    assert stub_lib.listings[WS] == EXPECTED_LISTING
+    assert _names(stub_lib.listings[WS]) == EXPECTED_LISTING
 
 
 def test_missing_opteryx_iceberg_is_501(db, binding_lib, stub_lib, as_identity, monkeypatch):
@@ -1010,3 +1108,348 @@ def test_saved_test_carries_no_body_and_needs_none(db, binding_lib, probe_result
     _bind(binding_lib)
     as_identity("adam")
     assert client.post(f"/v1/workspaces/{WS}/catalog/test").status_code == 200
+
+
+# ---------------------------------------------------------------------------
+# Schema and statistics collection
+#
+# Names alone left a stub in odata's service document but out of its
+# $metadata, which emits no EntityType for a dataset with no resolvable
+# columns. Collecting detail costs a table load per table and a manifest read
+# on top, so the tests that matter most are the degrade paths: what a refresh
+# does when one table, or every table, will not open.
+# ---------------------------------------------------------------------------
+
+
+def test_schema_is_projected_in_the_stored_spelling(
+    db, binding_lib, stub_lib, metastore, as_identity
+):
+    _seed_workspace(db)
+    _bind(binding_lib)
+    as_identity("olive")
+    client.post(f"/v1/workspaces/{WS}/catalog/sync")
+
+    schema = _detail(stub_lib.calls[0][1], "interop", "people")["schema"]
+    assert schema == [
+        {"id": 1, "name": "user_id", "type": "BIGINT", "nullable": False},
+        {"id": 2, "name": "country", "type": "VARCHAR", "nullable": True},
+    ]
+
+
+def test_a_table_that_will_not_open_keeps_its_name_and_its_stored_detail(
+    db, binding_lib, stub_lib, metastore, as_identity
+):
+    class Selective(FakePyicebergMetastore):
+        def load_dataset(self, identifier):
+            if identifier == "interop.orders":
+                raise RuntimeError("table metadata is corrupt")
+            return FakeDataset(identifier)
+
+    metastore(Selective)
+    _seed_workspace(db)
+    _bind(binding_lib)
+    as_identity("olive")
+    payload = client.post(f"/v1/workspaces/{WS}/catalog/sync").json()
+
+    listing = stub_lib.calls[0][1]
+    # still listed, so it does not disappear from the dataset browser...
+    assert ("interop", "orders") in _names(listing)
+    # ...and retention keeps whatever an earlier, healthier run stored rather
+    # than erasing a schema that is almost certainly still correct
+    assert _detail(listing, "interop", "orders") == {"retain-detail": True}
+    # its neighbours are unaffected
+    assert "schema" in _detail(listing, "interop", "people")
+    assert payload["unreadable"] == 1
+    assert payload["total"] == 3
+
+
+def test_a_table_with_no_projectable_schema_still_lists(
+    db, binding_lib, stub_lib, metastore, as_identity
+):
+    class NoSchema(FakeDataset):
+        def schema(self):
+            raise NotImplementedError("nested Iceberg types are out of Tier 1 scope")
+
+    class Metastore(FakePyicebergMetastore):
+        DATASET = NoSchema
+
+    metastore(Metastore)
+    _seed_workspace(db)
+    _bind(binding_lib)
+    as_identity("olive")
+    assert client.post(f"/v1/workspaces/{WS}/catalog/sync").status_code == 200
+
+    detail = _detail(stub_lib.calls[0][1], "interop", "people")
+    assert "schema" not in detail
+    assert detail["statistics"]["row-count"] == 1200
+
+
+def test_every_table_unreadable_is_an_unreachable_catalog(
+    db, binding_lib, stub_lib, metastore, as_identity
+):
+    class AllBroken(FakePyicebergMetastore):
+        def load_dataset(self, identifier):
+            raise ConnectionError("connection reset")
+
+    metastore(AllBroken)
+    _seed_workspace(db)
+    _bind(binding_lib)
+    as_identity("olive")
+    stub_lib.listings[WS] = [(c, n, {}) for c, n in EXPECTED_LISTING]
+
+    response = client.post(f"/v1/workspaces/{WS}/catalog/sync")
+    # listing every table and reading none of them is a catalog that went away
+    # mid-refresh, not a catalog of unreadable tables
+    assert response.status_code == 502
+    assert "unchanged" in response.json()["detail"]
+    assert stub_lib.calls == []
+    assert _names(stub_lib.listings[WS]) == EXPECTED_LISTING
+
+
+def test_an_empty_catalog_is_not_mistaken_for_an_unreachable_one(
+    db, binding_lib, stub_lib, metastore, as_identity
+):
+    class Empty(FakePyicebergMetastore):
+        TABLES = {}
+
+    metastore(Empty)
+    _seed_workspace(db)
+    _bind(binding_lib)
+    as_identity("olive")
+    payload = client.post(f"/v1/workspaces/{WS}/catalog/sync").json()
+    assert payload["total"] == 0
+    assert payload["unreadable"] == 0
+
+
+def test_response_reports_updated_when_only_the_detail_moved(
+    db, binding_lib, stub_lib, metastore, as_identity
+):
+    _seed_workspace(db)
+    _bind(binding_lib)
+    as_identity("olive")
+    client.post(f"/v1/workspaces/{WS}/catalog/sync")
+
+    class Grown(FakeDataset):
+        SUMMARY = {"total-records": "1300"}
+
+    class Metastore(FakePyicebergMetastore):
+        DATASET = Grown
+
+    metastore(Metastore)
+    payload = client.post(f"/v1/workspaces/{WS}/catalog/sync").json()
+    # the name list did not move, so added/removed say nothing happened
+    assert (payload["added"], payload["removed"]) == (0, 0)
+    assert payload["updated"] == 3
+
+
+def test_the_ui_fields_are_unchanged_by_the_additions(
+    db, binding_lib, stub_lib, metastore, as_identity
+):
+    _seed_workspace(db)
+    _bind(binding_lib)
+    as_identity("olive")
+    payload = client.post(f"/v1/workspaces/{WS}/catalog/sync").json()
+    # catalog-panel.js renders exactly these, and reads nothing else
+    for field in ("workspace", "added", "removed", "total", "synced_at_ms", "duration_ms"):
+        assert field in payload
+    assert payload["total"] == 3
+
+
+# ---------------------------------------------------------------------------
+# The cheap tier: what the table metadata alone answers
+#
+# Loading a table for its schema already fetches its metadata document, which
+# carries the snapshot summary, the last-updated time, the sort order and the
+# partition spec. None of these costs a manifest read, and two of them
+# (last-modified, sort order) are fields odata already consumes.
+# ---------------------------------------------------------------------------
+
+
+def test_counts_come_from_the_snapshot_summary_not_the_manifests(
+    db, binding_lib, stub_lib, metastore, as_identity
+):
+    class NoScan(FakeDataset):
+        def scan(self):
+            raise AssertionError("the manifests must not be read for these numbers")
+
+    class Metastore(FakePyicebergMetastore):
+        DATASET = NoScan
+
+    metastore(Metastore)
+    _seed_workspace(db)
+    _bind(binding_lib)
+    as_identity("olive")
+    assert client.post(f"/v1/workspaces/{WS}/catalog/sync").status_code == 200
+
+    stats = _detail(stub_lib.calls[0][1], "interop", "people")["statistics"]
+    assert stats["row-count"] == 1200
+    assert stats["data-file-count"] == 2
+    assert stats["total-file-size-bytes"] == 1900
+
+
+def test_delete_counts_are_projected_so_the_row_count_is_readable(
+    db, binding_lib, stub_lib, metastore, as_identity
+):
+    _seed_workspace(db)
+    _bind(binding_lib)
+    as_identity("olive")
+    client.post(f"/v1/workspaces/{WS}/catalog/sync")
+
+    stats = _detail(stub_lib.calls[0][1], "interop", "people")["statistics"]
+    # `total-records` counts rows in data files; row-level deletes are tracked
+    # separately, so a reader needs both to know the count is approximate on a
+    # merge-on-read table
+    assert stats["position-delete-count"] == 7
+
+
+def test_last_modified_is_projected(db, binding_lib, stub_lib, metastore, as_identity):
+    _seed_workspace(db)
+    _bind(binding_lib)
+    as_identity("olive")
+    client.post(f"/v1/workspaces/{WS}/catalog/sync")
+
+    detail = _detail(stub_lib.calls[0][1], "interop", "people")
+    # the field odata's $metadata already reads for last-modified
+    assert detail["timestamp_ms"] == FakeDataset.LAST_UPDATED_MS
+
+
+def test_sort_order_is_projected_with_the_column_name_resolved(
+    db, binding_lib, stub_lib, metastore, as_identity
+):
+    _seed_workspace(db)
+    _bind(binding_lib)
+    as_identity("olive")
+    client.post(f"/v1/workspaces/{WS}/catalog/sync")
+
+    orders = _detail(stub_lib.calls[0][1], "interop", "people")["sort_orders"]
+    field = orders[0]["fields"][0]
+    assert field["source-id"] == 2
+    assert field["direction"] == "desc"
+    # the NAME is what saves odata a schema-document read it could not satisfy
+    # for a stub anyway - resolved here, from a schema already in hand
+    assert field["name"] == "country"
+
+
+def test_an_unsorted_table_claims_no_sort_order(
+    db, binding_lib, stub_lib, metastore, as_identity
+):
+    class Unsorted(FakeDataset):
+        SORT_FIELDS = ()
+
+    class Metastore(FakePyicebergMetastore):
+        DATASET = Unsorted
+
+    metastore(Metastore)
+    _seed_workspace(db)
+    _bind(binding_lib)
+    as_identity("olive")
+    client.post(f"/v1/workspaces/{WS}/catalog/sync")
+    # Iceberg gives an unsorted table an empty sort order; projecting it would
+    # make odata report `ordered: true` for a table with no order at all
+    assert "sort_orders" not in _detail(stub_lib.calls[0][1], "interop", "people")
+
+
+def test_partition_columns_are_projected(db, binding_lib, stub_lib, metastore, as_identity):
+    _seed_workspace(db)
+    _bind(binding_lib)
+    as_identity("olive")
+    client.post(f"/v1/workspaces/{WS}/catalog/sync")
+    detail = _detail(stub_lib.calls[0][1], "interop", "people")
+    assert detail["partition_columns"] == ["country"]
+
+
+
+
+def test_statistics_come_from_the_snapshot_summary(
+    db, binding_lib, stub_lib, metastore, as_identity
+):
+    _seed_workspace(db)
+    _bind(binding_lib)
+    as_identity("olive")
+    client.post(f"/v1/workspaces/{WS}/catalog/sync")
+
+    stats = _detail(stub_lib.calls[0][1], "interop", "people")["statistics"]
+    assert stats["row-count"] == 1200
+    assert stats["data-file-count"] == 2
+    assert stats["total-file-size-bytes"] == 1900
+    # no per-column bounds: they live in the manifests, which the base fake's
+    # scan() refuses to serve precisely so this stays true
+    assert "columns" not in stats
+
+
+def test_a_table_with_no_snapshot_still_projects_its_schema(
+    db, binding_lib, stub_lib, metastore, as_identity
+):
+    class NeverWritten(FakeDataset):
+        SUMMARY = {}
+
+        def snapshot(self):
+            return None
+
+    class Metastore(FakePyicebergMetastore):
+        DATASET = NeverWritten
+
+    metastore(Metastore)
+    _seed_workspace(db)
+    _bind(binding_lib)
+    as_identity("olive")
+    assert client.post(f"/v1/workspaces/{WS}/catalog/sync").status_code == 200
+
+    detail = _detail(stub_lib.calls[0][1], "interop", "people")
+    # a table nobody has written to has no counts to report - and inventing a
+    # zero would be a different claim from "we do not know"
+    assert "statistics" not in detail
+    assert "schema" in detail
+    # the metadata document still answers the structural questions
+    assert detail["sort_orders"]
+    assert detail["timestamp_ms"] == FakeDataset.LAST_UPDATED_MS
+
+
+def test_a_catalog_with_no_metadata_document_still_projects(
+    db, binding_lib, stub_lib, metastore, as_identity
+):
+    class Bare(FakeDataset):
+        @property
+        def metadata(self):
+            raise AttributeError("this catalog exposes no table metadata")
+
+        def snapshot(self):
+            return None
+
+    class Metastore(FakePyicebergMetastore):
+        DATASET = Bare
+
+    metastore(Metastore)
+    _seed_workspace(db)
+    _bind(binding_lib)
+    as_identity("olive")
+    assert client.post(f"/v1/workspaces/{WS}/catalog/sync").status_code == 200
+
+    detail = _detail(stub_lib.calls[0][1], "interop", "people")
+    # every cheap-tier field is independently optional; the schema is
+    # unaffected by their absence, and the table still lists
+    assert "timestamp_ms" not in detail
+    assert "sort_orders" not in detail
+    assert "statistics" not in detail
+    assert "schema" in detail
+
+
+def test_no_config_value_reaches_a_log_line(
+    db, binding_lib, stub_lib, metastore, as_identity, caplog
+):
+    class Broken(FakePyicebergMetastore):
+        def load_dataset(self, identifier):
+            if identifier == "interop.orders":
+                raise RuntimeError("catalog said: warehouse SENTINEL-WAREHOUSE is invalid")
+            return FakeDataset(identifier)
+
+    metastore(Broken)
+    _seed_workspace(db)
+    _bind(binding_lib, config={"uri": "https://example", "warehouse": "SENTINEL-WAREHOUSE"})
+    as_identity("olive")
+    with caplog.at_level(logging.DEBUG):
+        assert client.post(f"/v1/workspaces/{WS}/catalog/sync").status_code == 200
+    # the degrade paths log an exception TYPE and nothing else - a catalog's
+    # own error text can echo configuration straight back
+    assert "SENTINEL-WAREHOUSE" not in caplog.text
+    assert "catalog sync: dataset could not be opened (RuntimeError)" in caplog.text
