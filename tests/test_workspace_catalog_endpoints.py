@@ -11,6 +11,11 @@ WORKSPACE_CATALOG_RESOLUTION_PLAN.md: owner vs. non-owner vs.
 unowned-workspace for PUT, GET redaction, DELETE reverting to native, and the
 log-inspection test that a request body carrying a secret never reaches any
 log line.
+
+Phase 6's `POST .../catalog/sync` is covered at the bottom: the
+owner/admin/outsider matrix (owner-or-admin, because the request carries no
+secret), the 409 for an unbound workspace, and the unreachable-catalog paths,
+which must leave the stored listing untouched.
 """
 
 import logging
@@ -33,6 +38,7 @@ client = TestClient(app)
 
 WS = "acme"
 SECRET = "SENTINEL-RAW-SECRET"
+DECRYPTED = b"SENTINEL-DECRYPTED-SECRET"
 KMS_KEY = "projects/p/locations/l/keyRings/r/cryptoKeys/k"
 
 
@@ -53,6 +59,8 @@ class FakeBindingRecord:
         self.version = fields.get("version", 1)
         self.updated_at_ms = fields.get("updated_at_ms", 1)
         self.updated_by = fields.get("updated_by", "someone")
+        self.listing_synced_at_ms = fields.get("listing_synced_at_ms")
+        self.listing_count = fields.get("listing_count")
 
 
 class FakeBindingLib:
@@ -84,10 +92,15 @@ class FakeBindingLib:
 class FakeKmsLib:
     def __init__(self):
         self.encrypted = []
+        self.decrypted = []
 
     def encrypt_secret(self, plaintext, kms_key):
         self.encrypted.append((plaintext, kms_key))
         return f"envelope({len(self.encrypted)})"
+
+    def decrypt_secret(self, ciphertext, kms_key):
+        self.decrypted.append((ciphertext, kms_key))
+        return DECRYPTED
 
 
 @pytest.fixture
@@ -345,3 +358,365 @@ def test_no_log_line_ever_carries_the_secret(db, binding_lib, kms_lib, kms_confi
     assert response.status_code == 200  # the request really went through
     assert SECRET not in caplog.text
     assert "envelope(" not in caplog.text  # nor the ciphertext
+
+
+# ---------------------------------------------------------------------------
+# POST .../catalog/sync - Phase 6
+# ---------------------------------------------------------------------------
+
+
+class FakeStubResult:
+    def __init__(self, added, removed, total, synced_at_ms):
+        self.added = added
+        self.removed = removed
+        self.total = total
+        self.synced_at_ms = synced_at_ms
+
+
+class FakeStubLib:
+    """In-memory double of opteryx_catalog.stub_projection.
+
+    Holds the projected listing so a test can assert an unreachable catalog
+    left it exactly as it was - the promise the 502/504 wording makes.
+    """
+
+    def __init__(self):
+        self.listings = {}
+        self.calls = []
+
+    def sync_stub_datasets(self, db, workspace, listing):
+        listing = list(listing)
+        self.calls.append((workspace, listing))
+        previous = self.listings.get(workspace, [])
+        self.listings[workspace] = listing
+        added = len([entry for entry in listing if entry not in previous])
+        removed = len([entry for entry in previous if entry not in listing])
+        return FakeStubResult(added, removed, len(listing), 1_700_000_000_000)
+
+
+class FakeMetastore:
+    """A Tier-1-shaped external catalog: two namespaces, one of them nested."""
+
+    NAMESPACES = ("interop", "interop.eu")
+    TABLES = {
+        "interop": ["interop.people", "interop.orders"],
+        "interop.eu": ["interop.eu.people"],
+    }
+
+    def __init__(self, workspace, **config):
+        self.workspace = workspace
+        self.config = config
+
+    def list_datasets(self, namespace):
+        return list(self.TABLES.get(namespace, []))
+
+
+class FakeCatalogHandle:
+    """pyiceberg's own `list_namespaces(parent)` - children of one parent."""
+
+    def list_namespaces(self, parent=()):
+        parent = tuple(parent)
+        return [
+            tuple(ns.split("."))
+            for ns in FakeMetastore.NAMESPACES
+            if tuple(ns.split("."))[:-1] == parent
+        ]
+
+
+class FakePyicebergMetastore(FakeMetastore):
+    """No `list_collections`, so the namespace walk falls to pyiceberg."""
+
+    def __init__(self, workspace, **config):
+        super().__init__(workspace, **config)
+        self._catalog = FakeCatalogHandle()
+
+
+class FakeListingMetastore(FakeMetastore):
+    """A future opteryx-iceberg that enumerates namespaces itself."""
+
+    def list_collections(self):
+        return list(self.NAMESPACES)
+
+
+EXPECTED_LISTING = [
+    ("interop", "people"),
+    ("interop", "orders"),
+    ("interop", "eu.people"),
+]
+
+
+@pytest.fixture
+def stub_lib(monkeypatch):
+    lib = FakeStubLib()
+    monkeypatch.setattr(route_module, "_stub_lib", lambda: lib)
+    return lib
+
+
+@pytest.fixture
+def metastore(monkeypatch):
+    def _install(cls=FakePyicebergMetastore):
+        monkeypatch.setattr(route_module, "_iceberg_metastore_class", lambda: cls)
+        return cls
+
+    _install()
+    return _install
+
+
+def _bind(binding_lib, **overrides):
+    overrides.setdefault("kind", "iceberg")
+    binding_lib.bindings[WS] = FakeBindingRecord(**overrides)
+    return binding_lib.bindings[WS]
+
+
+def test_sync_as_owner_returns_the_ui_shape(db, binding_lib, stub_lib, metastore, as_identity):
+    _seed_workspace(db)
+    _bind(binding_lib)
+    as_identity("olive")
+    response = client.post(f"/v1/workspaces/{WS}/catalog/sync")
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert payload["workspace"] == WS
+    assert payload["added"] == 3
+    assert payload["removed"] == 0
+    assert payload["total"] == 3
+    assert payload["synced_at_ms"] == 1_700_000_000_000
+    assert isinstance(payload["duration_ms"], int)
+
+
+def test_sync_is_owner_or_admin_not_owner_only(db, binding_lib, stub_lib, metastore, as_identity):
+    _seed_workspace(db)
+    _bind(binding_lib)
+    as_identity("adam")  # admin: carries no secret, so it is allowed
+    assert client.post(f"/v1/workspaces/{WS}/catalog/sync").status_code == 200
+
+
+@pytest.mark.parametrize("identity", ["wren", "stranger"])
+def test_sync_as_outsider_is_403(db, binding_lib, stub_lib, metastore, as_identity, identity):
+    _seed_workspace(db)
+    _bind(binding_lib)
+    as_identity(identity)
+    assert client.post(f"/v1/workspaces/{WS}/catalog/sync").status_code == 403
+    assert stub_lib.calls == []
+
+
+def test_sync_on_missing_workspace_is_404(db, binding_lib, stub_lib, metastore, as_identity):
+    as_identity("olive")
+    assert client.post("/v1/workspaces/nowhere/catalog/sync").status_code == 404
+
+
+def test_sync_on_unbound_workspace_is_409(db, binding_lib, stub_lib, metastore, as_identity):
+    _seed_workspace(db)
+    as_identity("olive")
+    response = client.post(f"/v1/workspaces/{WS}/catalog/sync")
+    assert response.status_code == 409
+    assert "listed by Opteryx already" in response.json()["detail"]
+    assert stub_lib.calls == []
+
+
+def test_sync_splits_nested_namespaces_left_anchored(
+    db, binding_lib, stub_lib, metastore, as_identity
+):
+    _seed_workspace(db)
+    _bind(binding_lib)
+    as_identity("olive")
+    client.post(f"/v1/workspaces/{WS}/catalog/sync")
+    assert stub_lib.calls[0][1] == EXPECTED_LISTING
+
+
+def test_sync_uses_list_collections_when_the_library_has_it(
+    db, binding_lib, stub_lib, metastore, as_identity
+):
+    metastore(FakeListingMetastore)
+    _seed_workspace(db)
+    _bind(binding_lib)
+    as_identity("olive")
+    assert client.post(f"/v1/workspaces/{WS}/catalog/sync").status_code == 200
+    assert stub_lib.calls[0][1] == EXPECTED_LISTING
+
+
+def test_second_sync_reports_added_and_removed(
+    db, binding_lib, stub_lib, metastore, as_identity
+):
+    _seed_workspace(db)
+    _bind(binding_lib)
+    as_identity("olive")
+    client.post(f"/v1/workspaces/{WS}/catalog/sync")
+
+    class Shrunk(FakePyicebergMetastore):
+        TABLES = {"interop": ["interop.people", "interop.invoices"], "interop.eu": []}
+
+    metastore(Shrunk)
+    payload = client.post(f"/v1/workspaces/{WS}/catalog/sync").json()
+    assert (payload["added"], payload["removed"], payload["total"]) == (1, 2, 2)
+
+
+# -- the catalog didn't answer ---------------------------------------------
+
+
+def _install_failing_metastore(monkeypatch, exc):
+    class Failing(FakePyicebergMetastore):
+        def list_datasets(self, namespace):
+            raise exc
+
+    monkeypatch.setattr(route_module, "_iceberg_metastore_class", lambda: Failing)
+
+
+@pytest.mark.parametrize(
+    "exc, expected",
+    [
+        (ConnectionError("no route to host"), 502),
+        (TimeoutError("took too long"), 504),
+    ],
+)
+def test_unreachable_catalog_leaves_the_stored_listing_unchanged(
+    db, binding_lib, stub_lib, as_identity, monkeypatch, exc, expected
+):
+    _seed_workspace(db)
+    _bind(binding_lib)
+    as_identity("olive")
+
+    # a listing already on file, from a run that did reach the catalog
+    stub_lib.listings[WS] = list(EXPECTED_LISTING)
+
+    _install_failing_metastore(monkeypatch, exc)
+    response = client.post(f"/v1/workspaces/{WS}/catalog/sync")
+    assert response.status_code == expected
+    assert "unchanged" in response.json()["detail"]
+    assert stub_lib.calls == []
+    assert stub_lib.listings[WS] == EXPECTED_LISTING
+
+
+def test_missing_opteryx_iceberg_is_501(db, binding_lib, stub_lib, as_identity, monkeypatch):
+    _seed_workspace(db)
+    _bind(binding_lib)
+    as_identity("olive")
+
+    def _absent():
+        raise route_module.HTTPException(status_code=501, detail="needs opteryx-iceberg")
+
+    monkeypatch.setattr(route_module, "_iceberg_metastore_class", _absent)
+    assert client.post(f"/v1/workspaces/{WS}/catalog/sync").status_code == 501
+    assert stub_lib.calls == []
+
+
+def test_missing_stub_library_is_501_before_the_catalog_is_billed(
+    db, binding_lib, metastore, as_identity, monkeypatch
+):
+    _seed_workspace(db)
+    _bind(binding_lib)
+    as_identity("olive")
+
+    called = []
+
+    class Counting(FakePyicebergMetastore):
+        def list_datasets(self, namespace):
+            called.append(namespace)
+            return super().list_datasets(namespace)
+
+    metastore(Counting)
+
+    def _absent():
+        raise route_module.HTTPException(status_code=501, detail="needs stub_projection")
+
+    monkeypatch.setattr(route_module, "_stub_lib", _absent)
+    assert client.post(f"/v1/workspaces/{WS}/catalog/sync").status_code == 501
+    assert called == []  # the customer's catalog was never contacted
+
+
+def test_unknown_kind_cannot_be_refreshed(db, binding_lib, stub_lib, metastore, as_identity):
+    _seed_workspace(db)
+    _bind(binding_lib, kind="mabel")
+    as_identity("olive")
+    response = client.post(f"/v1/workspaces/{WS}/catalog/sync")
+    assert response.status_code == 501
+    assert stub_lib.calls == []
+
+
+# -- stored credentials on the refresh path --------------------------------
+
+
+def test_sync_injects_a_decrypted_credential_and_never_reveals_it(
+    db, binding_lib, stub_lib, kms_lib, as_identity, monkeypatch, caplog
+):
+    _seed_workspace(db)
+    _bind(
+        binding_lib,
+        config={"uri": "https://example"},
+        auth_mode="stored",
+        ciphertext="envelope(1)",
+        kms_key=KMS_KEY,
+        inject_as="auth.credential",
+    )
+    as_identity("olive")
+
+    built = {}
+
+    class Recording(FakePyicebergMetastore):
+        def __init__(self, workspace, **config):
+            super().__init__(workspace, **config)
+            built["config"] = config
+
+    monkeypatch.setattr(route_module, "_iceberg_metastore_class", lambda: Recording)
+
+    with caplog.at_level(logging.DEBUG):
+        response = client.post(f"/v1/workspaces/{WS}/catalog/sync")
+    assert response.status_code == 200, response.text
+    assert built["config"]["auth"] == {"credential": DECRYPTED.decode()}
+    assert DECRYPTED.decode() not in response.text
+    assert DECRYPTED.decode() not in caplog.text
+
+
+def test_sync_reports_a_failed_decrypt_without_material(
+    db, binding_lib, stub_lib, metastore, as_identity, monkeypatch
+):
+    _seed_workspace(db)
+    _bind(
+        binding_lib,
+        auth_mode="stored",
+        ciphertext="envelope(1)",
+        kms_key=KMS_KEY,
+        inject_as="token",
+    )
+    as_identity("olive")
+
+    class Broken:
+        def decrypt_secret(self, ciphertext, kms_key):
+            raise ValueError("bad tag")
+
+    monkeypatch.setattr(route_module, "_kms_lib", lambda: Broken())
+    response = client.post(f"/v1/workspaces/{WS}/catalog/sync")
+    assert response.status_code == 502
+    assert "unchanged" in response.json()["detail"]
+    assert stub_lib.calls == []
+
+
+# -- GET carries the freshness stamp ---------------------------------------
+
+
+def test_get_reports_listing_freshness(db, binding_lib, as_identity):
+    _seed_workspace(db)
+    _bind(binding_lib, listing_synced_at_ms=1_700_000_000_000, listing_count=24)
+    as_identity("adam")
+    payload = client.get(f"/v1/workspaces/{WS}/catalog").json()
+    assert payload["listing_synced_at_ms"] == 1_700_000_000_000
+    assert payload["listing_count"] == 24
+
+
+def test_get_reports_never_refreshed_as_nulls(db, binding_lib, as_identity):
+    _seed_workspace(db)
+    _bind(binding_lib)
+    as_identity("adam")
+    payload = client.get(f"/v1/workspaces/{WS}/catalog").json()
+    assert payload["listing_synced_at_ms"] is None
+    assert payload["listing_count"] is None
+
+
+def test_get_degrades_when_the_library_predates_the_stamp(db, binding_lib, as_identity):
+    _seed_workspace(db)
+    record = _bind(binding_lib)
+    del record.listing_synced_at_ms
+    del record.listing_count
+    as_identity("adam")
+    payload = client.get(f"/v1/workspaces/{WS}/catalog").json()
+    assert payload["listing_synced_at_ms"] is None
+    assert payload["listing_count"] is None

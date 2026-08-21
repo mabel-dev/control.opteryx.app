@@ -16,8 +16,23 @@ dependencies = [
     "fastapi==0.141.1",
     "google-cloud-firestore==2.28.1",
     "google-cloud-secret-manager==2.30.0",
-    "opteryx-catalog>=0.4.96,<0.5",
+    # [kms] pulls google-cloud-kms: `PUT /v1/workspaces/{name}/catalog` with
+    # auth mode "stored" encrypts the client secret through
+    # opteryx_catalog.security.kms before anything is written. Without the
+    # extra that import fails and the endpoint answers a clean 501, so the
+    # stored-credential path is unavailable however it is configured.
+    # 0.4.102 is the first release carrying opteryx_catalog.stub_projection,
+    # which `POST .../catalog/sync` writes the dataset-list projection through.
+    "opteryx-catalog[kms]>=0.4.102,<0.5",
     "opteryx-core>=0.9.69,<0.10",
+    # `POST /v1/workspaces/{name}/catalog/sync` is the one place this service
+    # talks to a customer's own catalog: it builds an IcebergMetastore and
+    # re-lists it so the workspace's tables can be projected into Firestore as
+    # stub dataset docs. That pulls pyiceberg in transitively - a weight
+    # accepted deliberately (WORKSPACE_CATALOG_RESOLUTION_PLAN.md Phase 6) for
+    # a service already carrying pydantic. Without it the refresh answers a
+    # clean 501 and every other catalog route is unaffected.
+    "opteryx-iceberg>=0.1.2,<0.2",
     "python-jose[cryptography]==3.5.0",
     "python-multipart==0.0.32",
     "requests==2.34.2",

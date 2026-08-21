@@ -7,6 +7,27 @@ module is its Phase 5). The binding itself lives on the workspace's
 `opteryx_catalog.binding`; these routes own the authorization and the
 credential encryption that the library deliberately does not.
 
+`POST /v1/workspaces/{name}/catalog/sync` (Phase 6) is the other half: it
+re-lists the workspace's external catalog and projects the result into
+Firestore as stub dataset documents, so a bound workspace's tables are
+visible to listing surfaces (odata.opteryx's service document, and the
+Studio's dataset tree through it). Queries and permissions never consult
+those stubs - only listing does, so staleness costs visibility and nothing
+else.
+
+**Nothing may auto-trigger the sync.** Not on page load, not after a binding
+write, not on a listing miss. It re-lists every namespace in a customer's
+catalog and their provider may bill them for it, so the only automatic
+behaviour permitted anywhere is *stating the age* of the last run (which is
+what `listing_synced_at_ms`/`listing_count` on the GET exist for). Code that
+sees a stale-looking listing may recommend a refresh; it must not call one.
+
+Tiering follows one rule: the tier is set by whether the request carries a
+secret. PUT and DELETE redefine where a workspace's data comes from and PUT
+can carry a credential, so both are owner-only. GET and sync carry nothing -
+sync's body is empty by design - so both are owner-or-admin, letting an admin
+refresh and diagnose a listing without being able to change the binding.
+
 Preconditions on PUT, in order: bearer token; the workspace exists in
 governance (`workspaces/{name}`) WITH an owner member - an unowned workspace
 is not queryable and cannot be bound (decided; enforcing at bind time is
@@ -30,6 +51,7 @@ dict returns, Pydantic models only for request bodies, auth helpers kept
 local to the module.
 """
 
+import time
 from typing import Any
 from typing import Dict
 from typing import Optional
@@ -113,6 +135,37 @@ def _kms_lib():
     return kms
 
 
+def _stub_lib():
+    try:
+        from opteryx_catalog import stub_projection
+    except ImportError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_501_NOT_IMPLEMENTED,
+            detail="refreshing the dataset list needs an opteryx-catalog release that "
+            "ships opteryx_catalog.stub_projection",
+        ) from exc
+    return stub_projection
+
+
+def _iceberg_metastore_class():
+    """`IcebergMetastore`, or a 501 saying which deployment piece is missing.
+
+    This is the one place control.opteryx talks to an external catalog, and it
+    is why opteryx-iceberg (and pyiceberg through it) is in this service's
+    dependency set - a decision recorded in WORKSPACE_CATALOG_RESOLUTION_PLAN.md
+    Phase 6. A deployment without it still serves every binding route; only
+    the refresh answers 501, in the words the UI renders verbatim.
+    """
+    try:
+        from opteryx_iceberg import IcebergMetastore
+    except ImportError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_501_NOT_IMPLEMENTED,
+            detail="refreshing the dataset list needs opteryx-iceberg installed here",
+        ) from exc
+    return IcebergMetastore
+
+
 # ---------------------------------------------------------------------------
 # Local auth helpers (mirrors workspaces.py's private helpers - kept local
 # rather than shared to match this repo's per-route-module convention).
@@ -170,6 +223,147 @@ def _catalogs_db():
 
 
 # ---------------------------------------------------------------------------
+# The external catalog, for the dataset-list refresh only
+# ---------------------------------------------------------------------------
+
+# How deep a nested external namespace tree is walked. Iceberg namespaces
+# nest arbitrarily; a cycle is impossible but a pathological tree is not, and
+# every level costs the customer a round trip against their own catalog.
+MAX_NAMESPACE_DEPTH = 6
+
+
+def _inject(config: dict, dotted_path: str, value: str) -> None:
+    """Place a decrypted credential at `dotted_path` inside `config`.
+
+    Mirrors worker.opteryx's `catalog_resolver._inject` - the refresh has to
+    reach the same catalog the engine reaches, so it builds the handle the
+    same way. A path segment colliding with a non-mapping config value is an
+    error rather than a silent overwrite.
+    """
+    parts = dotted_path.split(".")
+    node = config
+    for part in parts[:-1]:
+        step = node.get(part)
+        if step is None:
+            step = {}
+            node[part] = step
+        if not isinstance(step, dict):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="this binding's inject-as path does not name a config mapping",
+            )
+        node = step
+    node[parts[-1]] = value
+
+
+def _metastore_for(binding, workspace: str):
+    """A read-only handle on the workspace's external catalog.
+
+    The name -> code step, kept local to this repo exactly as
+    KNOWN_CATALOG_KINDS is; the worker holds its own copy for the query path.
+    One entry today - revisit sharing if kinds multiply.
+    """
+    if binding.kind not in KNOWN_CATALOG_KINDS:
+        raise HTTPException(
+            status_code=status.HTTP_501_NOT_IMPLEMENTED,
+            detail=f"this deployment cannot refresh the dataset list for a "
+            f"{binding.kind!r} catalog",
+        )
+
+    config = dict(binding.config)
+    if binding.auth_mode == "stored":
+        try:
+            plaintext = _kms_lib().decrypt_secret(binding.ciphertext, binding.kms_key)
+        except HTTPException:
+            raise
+        except Exception as exc:
+            # decrypt_secret's own message is material-free; keep this one the
+            # same way. Nothing here logs or returns any part of the secret.
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="the stored credential for this workspace could not be decrypted; "
+                "the dataset list is unchanged",
+            ) from exc
+        _inject(config, binding.inject_as, plaintext.decode("utf-8"))
+
+    return _iceberg_metastore_class()(workspace=workspace, **config)
+
+
+def _namespaces(metastore) -> list:
+    """Every namespace in the external catalog, dotted.
+
+    Tier 1's `Metastore` surface has per-namespace table listing but no
+    namespace enumeration (WORKSPACE_CATALOG_RESOLUTION.md §5 flags exactly
+    this as its open verification item), so this prefers a `list_collections`
+    if the installed opteryx-iceberg has grown one and otherwise walks
+    pyiceberg's own `list_namespaces` on the wrapped catalog handle. When the
+    method lands upstream this falls to the first branch with no change here.
+    """
+    lister = getattr(metastore, "list_collections", None)
+    if callable(lister):
+        return [str(entry) for entry in lister()]
+
+    catalog = getattr(metastore, "_catalog", None)
+    if catalog is None:  # pragma: no cover - defensive
+        raise HTTPException(
+            status_code=status.HTTP_501_NOT_IMPLEMENTED,
+            detail="this deployment's catalog client cannot enumerate namespaces",
+        )
+
+    found = []
+    frontier = [()]
+    for _ in range(MAX_NAMESPACE_DEPTH):
+        if not frontier:
+            break
+        children = []
+        for parent in frontier:
+            for entry in catalog.list_namespaces(parent):
+                namespace = tuple(entry)
+                found.append(".".join(namespace))
+                children.append(namespace)
+        frontier = children
+    return found
+
+
+def _external_listing(metastore) -> list:
+    """`[(collection, name), ...]` for every table the external catalog lists.
+
+    `list_datasets` returns fully-qualified dotted identifiers, split here
+    left-anchored: `a.b.people` is dataset `b.people` in collection `a`,
+    matching how the rest of Opteryx parses a qualified name. An identifier
+    with no dot has no collection to sit in and is skipped rather than
+    invented into one.
+    """
+    listing = []
+    for namespace in _namespaces(metastore):
+        for identifier in metastore.list_datasets(namespace):
+            text = str(identifier)
+            if "." not in text:
+                continue
+            collection, name = text.split(".", 1)
+            listing.append((collection, name))
+    return listing
+
+
+def _unreachable(exc: Exception) -> HTTPException:
+    """The external catalog didn't answer - 504 for a timeout, else 502.
+
+    The wording is load-bearing: the refresh writes nothing until the listing
+    is complete, so a caller can be told without hedging that their stored
+    dataset list is exactly as it was.
+    """
+    timed_out = isinstance(exc, TimeoutError) or "timeout" in type(exc).__name__.lower()
+    return HTTPException(
+        status_code=(status.HTTP_504_GATEWAY_TIMEOUT if timed_out else status.HTTP_502_BAD_GATEWAY),
+        detail=(
+            "the catalog did not answer in time; the stored dataset list is unchanged"
+            if timed_out
+            else "the catalog could not be reached; the stored dataset list is unchanged"
+        ),
+    )
+
+
+# ---------------------------------------------------------------------------
 # Routes
 # ---------------------------------------------------------------------------
 
@@ -202,6 +396,15 @@ def get_catalog_binding(
         "version": binding.version,
         "updated_at_ms": binding.updated_at_ms,
         "updated_by": binding.updated_by,
+        # When the dataset list was last projected into Firestore, and how
+        # many names it held. Both absent (null) means "never refreshed" -
+        # which is a fact a UI must be able to state, because a refresh
+        # control with no "last refreshed" beside it gets pressed repeatedly
+        # just to find out whether it needed pressing. getattr, not attribute
+        # access: an opteryx-catalog old enough to lack these fields should
+        # degrade to "never refreshed", not 500 the whole GET.
+        "listing_synced_at_ms": getattr(binding, "listing_synced_at_ms", None),
+        "listing_count": getattr(binding, "listing_count", None),
     }
 
 
@@ -316,3 +519,83 @@ def delete_catalog_binding(
             }
         )
     return {"workspace": name, "bound": False, "kind": "native", "removed": removed}
+
+
+@router.post("/v1/workspaces/{name}/catalog/sync")
+def sync_catalog_dataset_list(
+    name: str,
+    claims: Dict[str, Any] = Depends(require_bearer_token),
+) -> dict:
+    """Re-list the workspace's external catalog into stub dataset documents.
+
+    Owner-or-admin, not owner-only: the request carries nothing, so an admin
+    can refresh and diagnose a listing without being able to change where the
+    workspace's data comes from. See the module docstring for the tiering rule
+    and for why nothing may call this on a user's behalf.
+
+    Order matters. Every external round trip happens before the first write,
+    so an unreachable catalog leaves the stored listing exactly as it was and
+    the 502/504 can say so without hedging.
+    """
+    identity, _ = extract_identity_and_scopes_from_claims(claims)
+    ws = _get_workspace_or_404(_get_firestore_client(), name)
+    _require_owner_or_admin(ws, identity)
+
+    catalogs_db = _catalogs_db()
+    binding = _binding_lib().read_catalog_binding(catalogs_db, name)
+    if binding is None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="this workspace's datasets are listed by Opteryx already; there is no "
+            "external catalog to refresh from",
+        )
+
+    # Resolve the stub writer before the external calls: a deployment that
+    # cannot write the projection should say 501 rather than bill the
+    # customer's catalog for a listing it will then throw away.
+    stub_lib = _stub_lib()
+
+    started = time.perf_counter()
+    try:
+        listing = _external_listing(_metastore_for(binding, name))
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise _unreachable(exc) from exc
+
+    try:
+        result = stub_lib.sync_stub_datasets(catalogs_db, name, listing)
+    except KeyError as exc:
+        # WorkspaceNotFound subclasses KeyError: governance knows the name but
+        # the catalogs database has no $properties doc for it.
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="workspace not found in catalog store"
+        ) from exc
+    except ValueError as exc:
+        # InvalidCatalogBinding subclasses ValueError; a malformed listing
+        # raises plain ValueError. Neither message carries config values.
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+
+    duration_ms = int((time.perf_counter() - started) * 1000)
+
+    # Counts only - never a dataset name, never anything from the binding's
+    # config or auth.
+    logger.audit(
+        {
+            "event": "workspace.catalog_dataset_list_synced",
+            "actor": identity,
+            "workspace": name,
+            "added": result.added,
+            "removed": result.removed,
+            "total": result.total,
+            "duration_ms": duration_ms,
+        }
+    )
+    return {
+        "workspace": name,
+        "added": result.added,
+        "removed": result.removed,
+        "total": result.total,
+        "synced_at_ms": result.synced_at_ms,
+        "duration_ms": duration_ms,
+    }
