@@ -416,6 +416,97 @@ def test_remove_by_billing_admin_succeeds(db, as_identity):
     assert r.status_code == 200
 
 
+def _seed_service_account(db, client_id, account_id="acct1", contact="victim", created_by=None):
+    """A service account record, as authenticate.opteryx writes them.
+
+    Same "(default)" database, `clients/{client_id}` - control.opteryx reads
+    it directly rather than calling back over HTTP, which is the same
+    arrangement authenticate.opteryx uses to read `billing_accounts`.
+    """
+    db.seed(
+        f"clients/{client_id}",
+        {
+            "type": "service_account",
+            "account_id": account_id,
+            "created_by": created_by or contact,
+            "contact": contact,
+            "status": "active",
+        },
+    )
+
+
+def test_remove_is_blocked_while_still_a_contact(db, as_identity):
+    """A bot whose contact was removed keeps running, keeps billing, and belongs
+    to nobody. Reassigning first is one edit on the service accounts page."""
+    _seed_account(db)
+    _seed_member(db, "acct1", "admin1", role="billing_admin", status_="active")
+    _seed_member(db, "acct1", "victim", role="member", status_="active")
+    _seed_service_account(db, "scanbot", contact="victim")
+    as_identity("admin1")
+
+    r = client.delete("/v1/accounts/acct1/members/victim", headers={"Authorization": "Bearer t"})
+
+    assert r.status_code == 409, r.text
+    assert "scanbot" in r.json()["detail"]
+    assert "billing_accounts/acct1/members/victim" in db._store
+
+
+def test_remove_self_is_blocked_while_still_a_contact(db, as_identity):
+    """Self-removal is the same hole, and the person leaving is the one who
+    knows who should take over."""
+    _seed_account(db)
+    _seed_member(db, "acct1", "plain-member", role="member", status_="active")
+    _seed_service_account(db, "scanbot", contact="plain-member")
+    as_identity("plain-member")
+
+    r = client.delete(
+        "/v1/accounts/acct1/members/plain-member", headers={"Authorization": "Bearer t"}
+    )
+
+    assert r.status_code == 409, r.text
+    assert "billing_accounts/acct1/members/plain-member" in db._store
+
+
+def test_remove_is_allowed_once_the_contact_is_reassigned(db, as_identity):
+    _seed_account(db)
+    _seed_member(db, "acct1", "admin1", role="billing_admin", status_="active")
+    _seed_member(db, "acct1", "victim", role="member", status_="active")
+    _seed_service_account(db, "scanbot", contact="admin1", created_by="victim")
+    as_identity("admin1")
+
+    r = client.delete("/v1/accounts/acct1/members/victim", headers={"Authorization": "Bearer t"})
+
+    # Still the creator of scanbot - that is an audit fact, not a
+    # responsibility, and it must not keep them pinned to the account.
+    assert r.status_code == 200, r.text
+    assert "billing_accounts/acct1/members/victim" not in db._store
+
+
+def test_a_contact_on_another_billing_account_does_not_block(db, as_identity):
+    _seed_account(db)
+    _seed_member(db, "acct1", "admin1", role="billing_admin", status_="active")
+    _seed_member(db, "acct1", "victim", role="member", status_="active")
+    _seed_service_account(db, "elsewhere", account_id="acct2", contact="victim")
+    as_identity("admin1")
+
+    r = client.delete("/v1/accounts/acct1/members/victim", headers={"Authorization": "Bearer t"})
+
+    assert r.status_code == 200, r.text
+
+
+def test_a_human_client_record_does_not_block(db, as_identity):
+    """`clients` holds humans too, and a human is not a service account."""
+    _seed_account(db)
+    _seed_member(db, "acct1", "admin1", role="billing_admin", status_="active")
+    _seed_member(db, "acct1", "victim", role="member", status_="active")
+    db.seed("clients/victim", {"account_id": "acct1", "contact": "victim", "status": "active"})
+    as_identity("admin1")
+
+    r = client.delete("/v1/accounts/acct1/members/victim", headers={"Authorization": "Bearer t"})
+
+    assert r.status_code == 200, r.text
+
+
 # ---------------------------------------------------------------------------
 # Update role (PATCH)
 # ---------------------------------------------------------------------------

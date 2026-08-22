@@ -344,6 +344,47 @@ def accept_invite(
     return member
 
 
+def _service_accounts_contacted_by(db, account_id: str, identity: str) -> List[str]:
+    """Service accounts on `account_id` that name `identity` as their contact.
+
+    Reads authenticate.opteryx's `clients` collection directly. Both services
+    are deployed into the same GCP project and share the "(default)" database -
+    the same arrangement that lets authenticate.opteryx read `billing_accounts`
+    for its own membership checks rather than calling back over HTTP - so this
+    is a query, not a network hop that could fail open mid-removal.
+
+    A contact grants nothing. It is there so a machine identity is never
+    anonymous, which is exactly the property that removing its contact would
+    quietly destroy: the bot keeps running, keeps billing, and stops having
+    anyone attached to it.
+
+    Fails CLOSED is not an option here either - a Firestore blip must not make
+    an offboarding impossible - so on error this returns empty and the removal
+    proceeds. authenticate.opteryx never trusts the block for that reason: a
+    contact who is no longer a member reads as stale there, and the account's
+    billing_admins answer in their place.
+    """
+    try:
+        query = (
+            db.collection("clients")
+            .where("account_id", "==", account_id)
+            .where("contact", "==", identity)
+        )
+        return sorted(
+            doc.id
+            for doc in query.stream()
+            if (doc.to_dict() or {}).get("type") == "service_account"
+        )
+    except Exception as exc:
+        logger.warning(
+            "_service_accounts_contacted_by: query failed - account_id=%s identity=%s error=%s",
+            account_id,
+            identity,
+            exc,
+        )
+        return []
+
+
 @router.delete("/v1/accounts/{account_id}/members/{identity}", status_code=status.HTTP_200_OK)
 def remove_member(
     account_id: str, identity: str, claims: Dict[str, Any] = Depends(require_bearer_token)
@@ -379,6 +420,24 @@ def remove_member(
 
     if caller_identity != identity:
         _require_billing_admin(db, account_id, caller_identity)
+
+    # Removing someone who is still the contact for a machine identity would
+    # leave that identity running, billing, and belonging to nobody. Reassign
+    # first - the service accounts page takes any member of the account, so
+    # this is one edit, not an escalation.
+    #
+    # Applies to self-removal too: leaving the account you are still
+    # responsible for is the same hole, and the person leaving is the one who
+    # knows who should take over.
+    contacted = _service_accounts_contacted_by(db, account_id, identity)
+    if contacted:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                f"{identity} is the contact for {', '.join(contacted)} - "
+                "reassign the contact before removing them"
+            ),
+        )
 
     _member_ref(db, account_id, identity).delete()
 
