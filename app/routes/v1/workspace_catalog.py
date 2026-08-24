@@ -617,11 +617,20 @@ def _dataset_detail(metastore, identifier: str) -> dict:
 def _external_projection(metastore, stub_lib) -> tuple:
     """`(entries, notes)` for every table the external catalog lists.
 
-    `list_datasets` returns fully-qualified dotted identifiers, split here
-    left-anchored: `a.b.people` is dataset `b.people` in collection `a`,
-    matching how the rest of Opteryx parses a qualified name. An identifier
-    with no dot has no collection to sit in and is skipped rather than
-    invented into one.
+    A dataset is addressed `collection.dataset`, split left-anchored from the
+    fully-qualified name: `a.b.people` is dataset `b.people` in collection `a`,
+    matching how the rest of Opteryx parses a qualified name.
+
+    The qualified name is BUILT here from the namespace and the table name,
+    rather than assumed to arrive qualified. That is the fix: opteryx-iceberg's
+    `list_datasets` returns bare names (`identifier[-1]`, deliberately - see its
+    docstring), so a table came back as `space_missions`, failed the old
+    `"." not in text` guard, and was skipped. Silently, and for every table in
+    every namespace: a catalog full of tables synced as `listed: 0`, which reads
+    exactly like an empty catalog. This module's own test double returns
+    QUALIFIED names, which is why the suite passed over it - hence the strip
+    below, which tolerates both by removing only the namespace the table was
+    listed under.
 
     `notes` carries what the numbers alone would hide: how many tables were
     listed but could not be opened, and so project a name with no new detail.
@@ -630,10 +639,11 @@ def _external_projection(metastore, stub_lib) -> tuple:
     notes = {"listed": 0, "unreadable": 0}
 
     for namespace in _namespaces(metastore):
+        prefix = str(namespace)
         for identifier in metastore.list_datasets(namespace):
-            text = str(identifier)
-            if "." not in text:
-                continue
+            raw = str(identifier)
+            bare = raw[len(prefix) + 1 :] if raw.startswith(prefix + ".") else raw
+            text = f"{prefix}.{bare}"
             collection, name = text.split(".", 1)
             notes["listed"] += 1
             try:
