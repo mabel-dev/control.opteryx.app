@@ -795,6 +795,108 @@ def _audit_test(identity: str, target: str, kind: str, result: dict) -> None:
 # ---------------------------------------------------------------------------
 
 
+def clear_catalog_binding_for(name: str) -> bool:
+    """Remove a binding, for the creation path's rollback. Returns whether one went.
+
+    Separate from the DELETE route because that route is an authorization
+    surface - owner-only, audited as a user action. This is compensation for a
+    write the same request just made, and has neither an actor to check nor a
+    user action to record.
+    """
+    return bool(_binding_lib().clear_catalog_binding(_catalogs_db(), name))
+
+
+def read_binding_kind(name: str) -> Optional[str]:
+    """The kind currently bound to `name`, or None if it is on Opteryx storage.
+
+    Exists so workspace creation can honour its own idempotency contract: a
+    repeat PUT carrying the same catalog block is a no-op, one carrying a
+    different KIND is a conflict. Never a silent overwrite, because the type is
+    fixed for the workspace's lifetime; never a silent ignore, because a caller
+    who asked for Iceberg and got Opteryx storage has to be told.
+    """
+    try:
+        binding = _binding_lib().read_catalog_binding(_catalogs_db(), name)
+    except KeyError:
+        return None
+    if not binding:
+        return None
+    return getattr(binding, "kind", None) or None
+
+
+def validate_and_write_binding(
+    name: str,
+    body: "CatalogBindingRequest",
+    identity: str,
+) -> int:
+    """Validate a binding and persist it. Returns the binding version.
+
+    Shared by `PUT /v1/workspaces/{name}/catalog` and by workspace CREATION,
+    which must write the block in the same request that makes the workspace -
+    the type is fixed for the workspace's lifetime, so a second call that could
+    fail independently would leave a workspace that was meant to be Iceberg
+    existing as an Opteryx-storage one, repairable only by deleting it.
+
+    It is one function rather than two because of what it handles: the raw
+    secret. That discipline - in memory only, encrypted once, never logged, an
+    ambient binding refused if it carries one at all - is not a thing to have
+    two copies of.
+
+    Raises HTTPException with the same statuses the PUT route documents.
+    """
+    if body.kind not in KNOWN_CATALOG_KINDS:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"unknown catalog kind {body.kind!r}, must be one of {sorted(KNOWN_CATALOG_KINDS)}",
+        )
+    if body.auth.mode not in AUTH_MODES:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"unknown auth mode {body.auth.mode!r}, must be one of {sorted(AUTH_MODES)}",
+        )
+
+    ciphertext = None
+    kms_key = None
+    if body.auth.mode == "stored":
+        if not body.auth.secret or not body.auth.inject_as:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="auth mode 'stored' requires both `secret` and `inject_as`",
+            )
+        kms_key = get_config(CATALOG_KMS_KEY_CONFIG)
+        if not kms_key:
+            raise HTTPException(
+                status_code=status.HTTP_501_NOT_IMPLEMENTED,
+                detail="stored credentials are not enabled on this deployment "
+                f"({CATALOG_KMS_KEY_CONFIG} is not configured)",
+            )
+        ciphertext = _kms_lib().encrypt_secret(body.auth.secret, kms_key)
+    elif body.auth.secret is not None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="auth mode 'ambient' must not carry a secret - ambient means the "
+            "engine's own identity",
+        )
+
+    try:
+        return _binding_lib().write_catalog_binding(
+            _catalogs_db(),
+            name,
+            kind=body.kind,
+            config=body.config,
+            auth_mode=body.auth.mode,
+            ciphertext=ciphertext,
+            kms_key=kms_key,
+            inject_as=body.auth.inject_as,
+            preserve_sql_case=body.preserve_sql_case,
+            updated_by=identity,
+        )
+    except ValueError as exc:
+        # InvalidCatalogBinding subclasses ValueError; its messages carry no
+        # config values by that module's contract.
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+
 @router.get("/v1/workspaces/{name}/catalog")
 def get_catalog_binding(
     name: str,

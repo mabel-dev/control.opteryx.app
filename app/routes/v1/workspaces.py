@@ -36,6 +36,7 @@ inside handlers so tests can monkeypatch it.
 from typing import Any
 from typing import Dict
 from typing import List
+from typing import Optional
 
 from fastapi import APIRouter
 from fastapi import Depends
@@ -62,6 +63,10 @@ from app.workspaces import EGRESS_PROTECTION_PROPERTY
 from app.workspaces import CatalogProvisioningFailed
 from app.workspaces import _workspace_ref
 from app.workspaces import _workspaces_collection
+from app.routes.v1.workspace_catalog import CatalogBindingRequest
+from app.routes.v1.workspace_catalog import clear_catalog_binding_for
+from app.routes.v1.workspace_catalog import read_binding_kind
+from app.routes.v1.workspace_catalog import validate_and_write_binding
 from app.workspaces import build_catalog
 from app.workspaces import get_workspace_properties
 from app.workspaces import guard_is_on
@@ -99,6 +104,19 @@ class WorkspaceMemberGrant(BaseModel):
 class WorkspaceCreateRequest(BaseModel):
     billing_account: str
     members: List[WorkspaceMemberGrant]
+    # Omitted = Opteryx storage. Present = an external catalog, and it MUST be
+    # supplied here rather than bound afterwards: where a workspace's tables
+    # live is fixed at creation and cannot be changed (WORKSPACE-CATALOG-DESIGN
+    # §3), so a second call that could fail on its own would leave a workspace
+    # meant to be Iceberg existing as an Opteryx-storage one - repairable only
+    # by deleting it. `PUT .../catalog` is settings-only and deliberately
+    # refuses to create a binding where none exists, so it cannot rescue that
+    # state either.
+    #
+    # Until this field existed the UI's catalog block was silently dropped as an
+    # unknown field: the workspace was created, nothing errored, and it was
+    # Opteryx storage.
+    catalog: Optional[CatalogBindingRequest] = None
 
 
 # --------------------------------------------------------------------------
@@ -167,7 +185,9 @@ def _get_catalog_or_404(name: str, include_deleted: bool = False):
         ) from exc
 
 
-def _rollback_partial_create(db, name: str, drop_billing_doc: bool, drop_namespace: bool) -> None:
+def _rollback_partial_create(
+    db, name: str, drop_billing_doc: bool, drop_namespace: bool, drop_catalog: bool = False
+) -> None:
     """Undo this request's own writes after policy.opteryx has definitively
     refused the genesis call, restoring the name to how this request found it.
 
@@ -190,6 +210,16 @@ def _rollback_partial_create(db, name: str, drop_billing_doc: bool, drop_namespa
     returning an error, and the state left behind is visible in the account
     listing and deletable, unlike what it replaced.
     """
+    # The binding first: it is a FIELD on the namespace's $properties doc, so
+    # dropping the namespace below takes it with it - but only when this request
+    # created the namespace. A binding written onto a namespace that predates
+    # the request has to come off on its own, or the workspace is left bound to
+    # a catalog the caller was just told they could not have.
+    if drop_catalog:
+        try:
+            clear_catalog_binding_for(name)
+        except Exception:
+            logger.exception(f"create_workspace: could not roll back catalog binding for {name}")
     if drop_billing_doc:
         try:
             _workspace_ref(db, name).delete()
@@ -444,6 +474,38 @@ def create_workspace(
     wrote_billing_doc = existing is None
     wrote_namespace = props_before is None
 
+    # ----- Write 2b of 3: the catalog binding -------------------------------
+    # Here, and not in a follow-up call, because the workspace's catalog type is
+    # fixed for its lifetime: a separate request that could fail on its own
+    # leaves a workspace meant to be Iceberg existing as an Opteryx-storage one,
+    # and `PUT .../catalog` is settings-only and cannot repair it.
+    #
+    # After the billing document so a failure here leaves a recoverable record,
+    # and BEFORE genesis so it is still inside the compensatable window - the
+    # same reasoning that put writes 1 and 2 ahead of the irreversible call.
+    wrote_catalog = False
+    if body.catalog is not None:
+        bound_kind = read_binding_kind(name)
+        if bound_kind is not None and bound_kind != body.catalog.kind:
+            # A retry that changed its mind, not a retry. Refused rather than
+            # overwritten: the type cannot change, so honouring this would
+            # silently produce a workspace whose stored type disagrees with what
+            # its data was written under.
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="catalog_type_is_fixed",
+            )
+        if bound_kind is None:
+            try:
+                validate_and_write_binding(name, body.catalog, identity)
+                wrote_catalog = True
+            except HTTPException:
+                # Roll back this request's own writes before re-raising, so a
+                # rejected binding does not leave a half-made workspace behind.
+                # A caller told "no" must not be left holding one.
+                _rollback_partial_create(db, name, wrote_billing_doc, wrote_namespace)
+                raise
+
     # ----- Write 3 of 3: the grants (irreversible) --------------------------
     try:
         _bootstrap_genesis_policies(name, body.members, claims)
@@ -461,7 +523,7 @@ def create_workspace(
                 # billing record and the access grants each naming a different
                 # owner, and would make `reserve_workspace_names.py` report the
                 # name as belonging to this account.
-                _rollback_partial_create(db, name, wrote_billing_doc, wrote_namespace)
+                _rollback_partial_create(db, name, wrote_billing_doc, wrote_namespace, wrote_catalog)
                 raise HTTPException(
                     status_code=status.HTTP_409_CONFLICT,
                     detail="workspace name already has access policies",
@@ -492,7 +554,7 @@ def create_workspace(
             # nothing, and the caller who is told "not yet" should not be left
             # holding a grantless workspace attached to their account until
             # they think to retry.
-            _rollback_partial_create(db, name, wrote_billing_doc, wrote_namespace)
+            _rollback_partial_create(db, name, wrote_billing_doc, wrote_namespace, wrote_catalog)
         # A 5xx is NOT rolled back: `create_genesis_policies` raises 504 on a
         # Firestore failure, which leaves it unknown whether the grants landed,
         # and the record is what lets a retry find out. See
