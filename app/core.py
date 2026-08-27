@@ -2,7 +2,7 @@ import os
 from typing import TYPE_CHECKING
 from typing import Optional
 
-from app.logging_utils import get_logger
+from opteryx_shared_services.logging import get_logger
 
 if TYPE_CHECKING:  # pragma: no cover - import only for typing
     from google.cloud import firestore  # type: ignore

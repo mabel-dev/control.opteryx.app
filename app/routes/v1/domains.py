@@ -39,7 +39,7 @@ from app.billing_accounts import _account_ref
 from app.billing_accounts import _member_ref
 from app.core import _get_firestore_client
 from app.idp_policy import DOMAINS_SUBCOLLECTION
-from app.logging_utils import get_logger
+from opteryx_shared_services.logging import get_logger
 
 logger = get_logger()
 
@@ -115,7 +115,7 @@ def _verification_token(account_id: str, domain: str) -> str:
     a third party predicting another account's token. `DOMAIN_VERIFICATION_KEY`
     should still be set per environment.
     """
-    from app.config_client import get_config
+    from opteryx_shared_services.config import get_config
 
     key = get_config("DOMAIN_VERIFICATION_KEY", "opteryx-domain-verification")
     digest = hmac.new(

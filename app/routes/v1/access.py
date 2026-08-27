@@ -13,7 +13,7 @@ from google.cloud.firestore_v1.base_query import FieldFilter
 from app.auth.deps import extract_identity_and_scopes_from_claims, require_bearer_token
 from app.core import _get_firestore_client
 from app.docs import docs_metadata
-from app.logging_utils import get_logger
+from opteryx_shared_services.logging import get_logger
 from app.models.policy import (
     ROLES,
     CreatePolicyRequest,

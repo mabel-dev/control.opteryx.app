@@ -38,11 +38,11 @@ from app.billing_accounts import _members_collection
 from app.billing_accounts import find_existing_membership
 from app.billing_accounts import member_is_person
 from app.billing_accounts import new_member_doc
-from app.config_client import get_config
+from opteryx_shared_services.config import get_config
 from app.core import _get_firestore_client
 from app.idp_policy import account_has_policy
 from app.idp_policy import set_idp_bound
-from app.logging_utils import get_logger
+from opteryx_shared_services.logging import get_logger
 
 logger = get_logger()
 

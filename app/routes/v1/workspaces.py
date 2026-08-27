@@ -51,7 +51,7 @@ from app.billing_accounts import _account_ref
 from app.billing_accounts import _member_ref
 from app.billing_accounts import member_is_person
 from app.core import _get_firestore_client
-from app.logging_utils import get_logger
+from opteryx_shared_services.logging import get_logger
 from app.models.policy import GenesisGrant
 from app.models.policy import GenesisGrantRequest
 from app.routes.v1.access import _check_workspace_access

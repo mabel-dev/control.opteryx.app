@@ -10,7 +10,7 @@ JSON line with no formatter prefix, so GCP Cloud Logging parses it into
 import io
 import json
 
-from app.logging_utils import _AuditOnlyFilter, get_logger
+from opteryx_shared_services.logging import _AuditOnlyFilter, get_logger
 
 
 def _handler_with_filter(logger, filter_cls):

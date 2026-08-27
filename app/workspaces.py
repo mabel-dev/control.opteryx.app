@@ -42,7 +42,7 @@ from typing import Optional
 
 from opteryx_catalog import OpteryxCatalog
 
-from app.config_client import get_config
+from opteryx_shared_services.config import get_config
 from app.core import _get_firestore_client
 
 WORKSPACES_COLLECTION = "workspaces"

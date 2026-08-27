@@ -21,11 +21,11 @@ import logging
 
 import pytest
 
-from app.logging_utils import AUDIT
-from app.logging_utils import AuditFormatter
-from app.logging_utils import StructuredFormatter
-from app.logging_utils import _use_structured_logging
-from app.logging_utils import set_trace_context
+from opteryx_shared_services.logging import AUDIT
+from opteryx_shared_services.logging import AuditFormatter
+from opteryx_shared_services.logging import StructuredFormatter
+from opteryx_shared_services.logging import _use_structured_logging
+from opteryx_shared_services.logging import set_trace_context
 
 
 @pytest.fixture(autouse=True)

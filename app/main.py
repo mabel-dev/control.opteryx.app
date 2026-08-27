@@ -1,16 +1,38 @@
+from contextlib import asynccontextmanager
 from brotli_asgi import BrotliMiddleware
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 
-from app.logging_utils import get_logger
-from app.middleware.audit import AuditMiddleware
+from opteryx_shared_services.logging import get_logger
+from opteryx_shared_services.audit import AuditMiddleware
+from app.preflight import preflight
 from app.middleware.cors import configure_cors
 from app.routes import router as routes_router
 
 logger = get_logger()
 logger.setLevel(5)
 
-service = FastAPI(title="Opteryx Control Service", default_response_class=JSONResponse)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Prove this instance can serve before it is allowed to accept anything.
+
+    A second line of defence only. `python -m app.preflight` in the Dockerfile
+    is what fails a Cloud Run revision; a lifespan that raises can at most kill
+    one child of a server that respawns it behind an already-open port. It
+    still covers a child respawned long after startup, and running the server
+    by hand.
+
+    Deliberately in the lifespan rather than at import: importing this module is
+    something tests and tooling do, and it must not require a reachable GCP
+    project. Set `HEALTH_DEPENDENCY_CHECKS=false` to run without the probes.
+    """
+    preflight.run_startup_checks()
+    yield
+
+
+service = FastAPI(title="Opteryx Control Service", default_response_class=JSONResponse, lifespan=lifespan)
 
 # Configure CORS (reads from platform configuration)
 configure_cors(service)

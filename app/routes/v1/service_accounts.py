@@ -40,7 +40,7 @@ from app.billing_accounts import find_existing_membership
 from app.billing_accounts import new_service_account_member_doc
 from app.billing_accounts import service_account_limit
 from app.core import _get_firestore_client
-from app.logging_utils import get_logger
+from opteryx_shared_services.logging import get_logger
 from app.routes.v1.members import _get_account
 from app.routes.v1.members import _get_membership
 from app.routes.v1.members import _require_active_member

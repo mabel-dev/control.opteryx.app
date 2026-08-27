@@ -36,7 +36,7 @@ from typing import Iterable
 from typing import Optional
 
 from app.billing_accounts import _account_ref
-from app.logging_utils import get_logger
+from opteryx_shared_services.logging import get_logger
 
 logger = get_logger()
 

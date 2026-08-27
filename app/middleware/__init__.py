@@ -1,2 +1,2 @@
 # middleware package
-from .audit import AuditMiddleware
+from opteryx_shared_services.audit import AuditMiddleware

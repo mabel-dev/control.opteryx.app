@@ -90,8 +90,8 @@ from app.billing_accounts import member_is_person
 from app.catalog_probe import PROBE_TIMEOUT_SECONDS
 from app.catalog_probe import probe
 from app.core import _get_firestore_client
-from app.config_client import get_config
-from app.logging_utils import get_logger
+from opteryx_shared_services.config import get_config
+from opteryx_shared_services.logging import get_logger
 from app.routes.v1.catalog_kinds import KNOWN_CATALOG_KINDS
 from app.workspaces import _catalog_database
 from app.workspaces import _workspace_ref

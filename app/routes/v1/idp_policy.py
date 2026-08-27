@@ -43,7 +43,7 @@ from app.idp_policy import propagate_idp_bound
 from app.idp_policy import normalize_policy
 from app.idp_policy import preview as preview_policy
 from app.idp_policy import validate_policy
-from app.logging_utils import get_logger
+from opteryx_shared_services.logging import get_logger
 
 logger = get_logger()
 

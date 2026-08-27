@@ -46,7 +46,7 @@ from fastapi import Response
 from fastapi import status
 
 from app.auth.deps import require_bearer_token
-from app.config_client import get_config
+from opteryx_shared_services.config import get_config
 
 router = APIRouter()
 

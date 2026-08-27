@@ -71,7 +71,7 @@ from app.billing_accounts import _member_ref
 from app.billing_accounts import member_is_person
 from app.billing_accounts import new_payment_method
 from app.core import _get_firestore_client
-from app.logging_utils import get_logger
+from opteryx_shared_services.logging import get_logger
 
 logger = get_logger()
 
