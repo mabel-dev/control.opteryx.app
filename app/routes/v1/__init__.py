@@ -8,6 +8,7 @@ from .health import router as health_router
 from .idp_policy import router as idp_policy_router
 from .invoices import router as invoices_router
 from .members import router as members_router
+from .notifications import router as notifications_router
 from .payment_methods import router as payment_methods_router
 from .service_accounts import router as service_accounts_router
 from .workspace_catalog import router as workspace_catalog_router
@@ -43,5 +44,9 @@ router.include_router(domains_router)
 # router prefix of `/v1/access`, so its paths do not collide with the
 # `/v1/accounts` routes above despite the shared "acc" stem.
 router.include_router(access_router)
+
+# The bell feed (`/v1/notifications`). Static-segment paths only, and none of
+# them take a recipient - the feed is resolved from the caller's token.
+router.include_router(notifications_router)
 
 router.include_router(health_router)

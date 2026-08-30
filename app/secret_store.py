@@ -375,3 +375,23 @@ def find_key_by_kid(kid: str) -> Optional[Tuple[str, str]]:
             except gcp_exceptions.GoogleAPICallError:
                 continue
     return None
+
+
+def get_secret_value(secret_name: str) -> Optional[str]:
+    """Return the secret payload as a string for a named secret resource.
+
+    Accepts either a full resource path `projects/{project}/secrets/{secret}`
+    or a secret identifier; in the latter case the detected project is used and
+    `projects/{project}/secrets/{secret}/versions/latest` is accessed.
+    Returns None on errors - callers decide what a missing secret means, and
+    for the admin token that means refusing the request rather than allowing it.
+    """
+    try:
+        _, client, project = get_secret_backend()
+        if secret_name.startswith("projects/"):
+            name = f"{secret_name}/versions/latest"
+        else:
+            name = f"projects/{project}/secrets/{secret_name}/versions/latest"
+        return client.access_secret_version(request={"name": name}).payload.data.decode()
+    except Exception:
+        return None

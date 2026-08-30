@@ -1,0 +1,272 @@
+"""Tests for `app/routes/v1/notifications.py`.
+
+The invariant worth defending here is that a feed is reachable only by the
+principal it belongs to. There is no route that takes a client_id from the
+caller on the read side, so the tests assert the *absence* of a way in: a
+token for one subject sees that subject's feed and nothing else, whatever it
+asks for.
+
+The rest covers the states a bell can be in - unread counting, read, dismissed
+- because those are what the Studio renders, and the mock that preceded this
+kept them in localStorage where they were per-browser.
+"""
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from app.auth.deps import require_bearer_token
+from app.routes.v1.notifications import router as notifications_router
+
+from tests.fakes import FakeFirestore
+
+app = FastAPI()
+app.include_router(notifications_router)
+
+client = TestClient(app)
+
+# Real-shaped client ids: the recipient field requires 4-32 chars starting with
+# a letter, and a 3-character name silently turns every cross-account assertion
+# below into a vacuous one.
+ALICE = "alice_acct"
+BOB = "bob_acct"
+
+
+@pytest.fixture
+def db(monkeypatch):
+    """An in-memory Firestore standing in for the feed tree."""
+    fake = FakeFirestore()
+
+    # Patched at both call sites: `app.notifications` binds the helper at
+    # import time, so patching `app.core` alone reaches nothing and the test
+    # falls through to a real client.
+    for module in ("app.core", "app.notifications"):
+        monkeypatch.setattr(f"{module}._get_firestore_client", lambda: fake, raising=False)
+
+    class _Query:
+        DESCENDING = "DESCENDING"
+
+    monkeypatch.setattr("google.cloud.firestore.Query", _Query, raising=False)
+    return fake
+
+
+@pytest.fixture(autouse=True)
+def admin_secret(monkeypatch):
+    monkeypatch.setattr("app.auth.deps.get_secret_value", lambda name: "admin-secret")
+
+
+@pytest.fixture
+def as_identity():
+    def _set(identity):
+        app.dependency_overrides[require_bearer_token] = lambda: {"sub": identity}
+
+    yield _set
+    app.dependency_overrides.pop(require_bearer_token, None)
+
+
+def _feed(db, client_id):
+    """The raw documents in one principal's feed, keyed by notification id."""
+    prefix = f"notifications/{client_id}/items/"
+    return {
+        path[len(prefix) :]: data for path, data in db._store.items() if path.startswith(prefix)
+    }
+
+
+def _create(client_id, **overrides):
+    payload = {
+        "client_id": client_id,
+        "kind": "grant.added",
+        "title": "Access granted",
+        "body": "You were granted READ on the finance collection.",
+    }
+    payload.update(overrides)
+    return client.post(
+        "/v1/internal/notifications",
+        json=payload,
+        headers={"X-Admin-Token": "admin-secret"},
+    )
+
+
+# ---------------------------------------------------------------- document
+
+
+def test_document_shape_defaults():
+    from app import notifications
+
+    doc = notifications.new_notification_doc(
+        kind="grant.added", title="Access granted", now_ms=1_000
+    )
+
+    assert doc["read_at"] is None
+    assert doc["dismissed_at"] is None
+    # Reserved for the group fan-out the design defers; present and null now so
+    # it never needs backfilling onto documents whose provenance is gone.
+    assert doc["dedupe_key"] is None
+    assert doc["expires_at"] > doc["created_at"]
+
+
+def test_document_rejects_unknown_severity():
+    from app import notifications
+
+    with pytest.raises(ValueError):
+        notifications.new_notification_doc(kind="k", title="t", severity="loud")
+
+
+def test_transient_kinds_expire_sooner_than_account_events():
+    from app import notifications
+
+    account = notifications.new_notification_doc(kind="account.created", title="t", now_ms=0)
+    transient = notifications.new_notification_doc(kind="query.finished", title="t", now_ms=0)
+    assert transient["expires_at"] < account["expires_at"]
+
+
+# ------------------------------------------------------------------- write
+
+
+def test_create_requires_admin_token(db):
+    response = client.post(
+        "/v1/internal/notifications",
+        json={"client_id": ALICE, "kind": "grant.added", "title": "hi"},
+    )
+    assert response.status_code == 403
+    assert _feed(db, ALICE) == {}
+
+
+def test_create_writes_into_the_named_feed(db):
+    assert _create(ALICE).status_code == 201
+
+    assert len(_feed(db, ALICE)) == 1
+    assert _feed(db, BOB) == {}
+
+
+def test_create_rejects_a_malformed_notification(db):
+    response = _create(ALICE, severity="loud")
+    assert response.status_code == 400
+    assert _feed(db, ALICE) == {}
+
+
+def test_create_rejects_a_malformed_recipient(db):
+    response = _create("no")
+    assert response.status_code == 422
+    assert _feed(db, "no") == {}
+
+
+# -------------------------------------------------------------------- read
+
+
+def test_list_returns_own_feed_with_unread_count(db, as_identity):
+    _create(ALICE, title="First")
+    _create(ALICE, title="Second")
+    _create(BOB, title="Not yours")
+
+    as_identity(ALICE)
+    response = client.get("/v1/notifications")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["unread"] == 2
+    assert {n["title"] for n in body["notifications"]} == {"First", "Second"}
+
+
+def test_list_cannot_be_pointed_at_another_account(db, as_identity):
+    """The feed comes from the token, so a client_id in the query is inert."""
+    _create(BOB, title="Bob's business")
+
+    as_identity(ALICE)
+    response = client.get("/v1/notifications", params={"client_id": BOB})
+
+    assert response.status_code == 200
+    assert response.json()["notifications"] == []
+
+
+def test_list_requires_a_token(db):
+    assert client.get("/v1/notifications").status_code == 401
+
+
+def test_unread_counts_the_whole_feed_not_the_page(db, as_identity):
+    for i in range(5):
+        _create(ALICE, title=f"n{i}")
+
+    as_identity(ALICE)
+    response = client.get("/v1/notifications", params={"limit": 2})
+
+    body = response.json()
+    assert len(body["notifications"]) == 2
+    assert body["unread"] == 5
+
+
+# ------------------------------------------------------------- read state
+
+
+def test_marking_read_clears_it_from_the_unread_count(db, as_identity):
+    _create(ALICE)
+    as_identity(ALICE)
+    notification_id = client.get("/v1/notifications").json()["notifications"][0]["id"]
+
+    assert client.post(f"/v1/notifications/{notification_id}/read").status_code == 200
+
+    body = client.get("/v1/notifications").json()
+    assert body["unread"] == 0
+    # Read, not gone: it stays in the feed.
+    assert len(body["notifications"]) == 1
+
+
+def test_dismissing_removes_it_from_the_feed_but_keeps_the_document(db, as_identity):
+    _create(ALICE)
+    as_identity(ALICE)
+    notification_id = client.get("/v1/notifications").json()["notifications"][0]["id"]
+
+    client.post(f"/v1/notifications/{notification_id}/dismiss")
+
+    assert client.get("/v1/notifications").json() == {"notifications": [], "unread": 0}
+    # The document survives: group suppression, when it lands, needs the
+    # decision to outlive the notification that prompted it.
+    assert _feed(db, ALICE)[notification_id]["dismissed_at"] is not None
+
+
+def test_cannot_mark_another_accounts_notification_read(db, as_identity):
+    _create(BOB)
+    notification_id = next(iter(_feed(db, BOB)))
+
+    as_identity(ALICE)
+    response = client.post(f"/v1/notifications/{notification_id}/read")
+
+    assert response.status_code == 404
+    assert _feed(db, BOB)[notification_id]["read_at"] is None
+
+
+def test_read_all_marks_every_unread(db, as_identity):
+    for i in range(3):
+        _create(ALICE, title=f"n{i}")
+
+    as_identity(ALICE)
+    response = client.post("/v1/notifications/read-all")
+
+    assert response.json()["updated"] == 3
+    assert client.get("/v1/notifications").json()["unread"] == 0
+
+
+def test_read_all_leaves_dismissed_alone(db, as_identity):
+    _create(ALICE)
+    as_identity(ALICE)
+    notification_id = next(iter(_feed(db, ALICE)))
+    client.post(f"/v1/notifications/{notification_id}/dismiss")
+
+    assert client.post("/v1/notifications/read-all").json()["updated"] == 0
+    assert _feed(db, ALICE)[notification_id]["read_at"] is None
+
+
+# ------------------------------------------------------------------ paths
+
+
+def test_feed_hangs_off_a_control_owned_root():
+    """Not under authenticate.opteryx's `clients/{client_id}` tree.
+
+    Two services writing into one document tree is the ownership split this
+    move exists to undo, so the path is asserted rather than left to drift.
+    """
+    from app import notifications
+
+    fake = FakeFirestore()
+    ref = notifications.notification_ref(fake, ALICE, "abc")
+    assert ref.path == f"notifications/{ALICE}/items/abc"

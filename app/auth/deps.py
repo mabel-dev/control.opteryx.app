@@ -1,5 +1,6 @@
 """Authentication dependencies for the billing service."""
 
+import hmac
 from typing import Any
 from typing import Dict
 from typing import Optional
@@ -13,6 +14,7 @@ from jose import jwt as jose_jwt
 
 from opteryx_shared_services.config import get_config
 from opteryx_shared_services.logging import get_logger
+from app.secret_store import get_secret_value
 from app.secret_store import load_public_key
 
 logger = get_logger()
@@ -156,3 +158,30 @@ def extract_identity_and_scopes_from_claims(claims: Dict[str, Any]) -> tuple[str
         scopes = []
 
     return identity, scopes
+
+
+def require_admin_token(x_admin_token: Optional[str] = Header(None)) -> None:
+    """Require the shared service-to-service admin secret.
+
+    Used by the notification writer, which no human calls: a producer is
+    `jobs` finishing a query or `upload` finishing an import, neither of which
+    holds a user JWT at the moment it has something to say. That is why this
+    route does not simply forward the caller's token the way the service
+    account routes do - there is no caller to forward.
+
+    The secret is the fleet-wide `sudo-password`, the same one
+    authenticate.opteryx's admin routes check. A deployment that cannot read it
+    refuses admin actions rather than permitting them.
+    """
+    admin_token = None
+    try:
+        admin_token = get_secret_value("sudo-password")
+    except Exception:
+        admin_token = None
+
+    if not admin_token:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN, detail="admin actions not permitted"
+        )
+    if not x_admin_token or not hmac.compare_digest(str(x_admin_token), str(admin_token)):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="invalid admin token")

@@ -1,0 +1,276 @@
+"""The bell feed: notifications addressed to one principal.
+
+Design: `web.opteryx/NOTIFICATIONS-DESIGN.md`. That document places this in
+`authenticate.opteryx`, where it was first built; it lives here instead
+because a bell feed authenticates nothing. It is account-scoped state about
+what happened to you, which is this service's charter, and three of the five
+kinds below (`account.created`, `grant.added`, `grant.revoked`) are produced
+a few modules away rather than over HTTP. The group fan-out the design defers
+(§9) needs `access` and `members`, both of which are here and neither of
+which is there.
+
+The two things worth carrying in your head while reading this module:
+
+  - **One recipient per document.** Every notification lives under
+    `notifications/{client_id}/items`, so the path is the authorization
+    model - there is no query that could hand a caller someone else's feed,
+    and nothing here filters by identity because nothing here needs to.
+
+  - **Read state is server-side.** The Studio's mock kept it in
+    `localStorage`, which is per-browser: a notification dealt with on your
+    desktop reappeared on your laptop. That behaviour is what teaches people
+    to ignore bells, and removing it is most of the point of this feed.
+
+The recipient is a `client_id` - the `sub` an authenticate.opteryx token
+carries - not a billing account id. A feed belongs to whoever reads it, and
+the people on one billing account do not share a bell.
+
+Group-addressed notifications ("everyone who owns this dataset", which the
+recommender will want) are deliberately not built - see the design doc §9.
+Two fields exist here only to keep that door open: `dedupe_key`, which stays
+null for now, and `dismissed_at`, which is why dismissal is a flag rather than
+a delete. Retrofitting either once producers exist means backfilling documents
+whose provenance is gone.
+"""
+
+from __future__ import annotations
+
+import time
+import uuid
+from typing import Any
+from typing import Dict
+from typing import List
+from typing import Optional
+
+from opteryx_shared_services.logging import get_logger
+
+from app.core import _get_firestore_client
+
+logger = get_logger()
+
+# Root of the feed tree. A collection of its own rather than a subcollection of
+# `billing_accounts` or of authenticate.opteryx's `clients/{client_id}`: the
+# recipient is a principal, and this service should not be a second writer into
+# a tree another service owns.
+NOTIFICATIONS = "notifications"
+ITEMS = "items"
+
+# A feed is a thing you skim, not a thing you page through. The cap bounds
+# both the read and the bill: a producer that runs away degrades one user's
+# feed instead of the Firestore invoice. Oldest *read* documents are pruned
+# first, so an unread backlog survives a burst of read noise.
+MAX_PER_USER = 200
+
+# Default lifetimes. Account and access events are worth keeping around long
+# enough to answer "when did I get this?"; a finished-query notice is stale
+# within the week. A Firestore TTL policy on `expires_at` does the deleting,
+# so nothing here has to run a cleanup job.
+_DEFAULT_TTL_MS = {
+    "account.created": 90 * 24 * 60 * 60 * 1000,
+    "grant.added": 90 * 24 * 60 * 60 * 1000,
+    "grant.revoked": 90 * 24 * 60 * 60 * 1000,
+    "export.finished": 7 * 24 * 60 * 60 * 1000,
+    "query.finished": 7 * 24 * 60 * 60 * 1000,
+}
+_FALLBACK_TTL_MS = 30 * 24 * 60 * 60 * 1000
+
+SEVERITIES = ("info", "action")
+
+
+def notifications_ref(db, client_id: str):
+    """The notification feed for `client_id`.
+
+    Every notification is addressed to exactly one principal, so this path is
+    also the authorization model: a caller can only ever be handed the feed
+    under their own client_id. See NOTIFICATIONS-DESIGN.md §2.
+    """
+    return db.collection(NOTIFICATIONS).document(client_id).collection(ITEMS)
+
+
+def notification_ref(db, client_id: str, notification_id: str):
+    """A single notification belonging to `client_id`."""
+    return notifications_ref(db, client_id).document(notification_id)
+
+
+def _now_ms() -> int:
+    return int(time.time() * 1000)
+
+
+def new_notification_doc(
+    kind: str,
+    title: str,
+    body: str = "",
+    target: Optional[Dict[str, Any]] = None,
+    severity: str = "info",
+    expires_at: Optional[int] = None,
+    dedupe_key: Optional[str] = None,
+    now_ms: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Shape for a `notifications/{client_id}/items/{id}` document.
+
+    Split out from `create` so the shape can be asserted without a Firestore
+    client, the same way `new_workspace_doc` is in `app/workspaces.py`.
+    """
+    if not kind:
+        raise ValueError("kind is required")
+    if not title:
+        raise ValueError("title is required")
+    if severity not in SEVERITIES:
+        raise ValueError(f"severity must be one of {SEVERITIES}, got {severity!r}")
+
+    created = now_ms if now_ms is not None else _now_ms()
+    ttl = _DEFAULT_TTL_MS.get(kind, _FALLBACK_TTL_MS)
+
+    return {
+        "kind": kind,
+        "title": title,
+        "body": body or "",
+        # Where clicking the notification should take the reader. A
+        # notification you cannot act on from is a log line.
+        "target": target or None,
+        "severity": severity,
+        "created_at": created,
+        "read_at": None,
+        "dismissed_at": None,
+        "expires_at": expires_at if expires_at is not None else created + ttl,
+        # Reserved for group fan-out; see the module docstring.
+        "dedupe_key": dedupe_key,
+    }
+
+
+def create(client_id: str, **fields: Any) -> Dict[str, Any]:
+    """Write one notification for `client_id` and return it with its id.
+
+    In-process callers (a grant change, an account creation) should reach this
+    function rather than the HTTP route: the route exists for the services that
+    are not this one.
+    """
+    doc = new_notification_doc(**fields)
+    notification_id = uuid.uuid4().hex
+
+    db = _get_firestore_client()
+    notification_ref(db, client_id, notification_id).set(doc)
+    _prune(db, client_id)
+
+    logger.info(f"notification created - client_id={client_id} kind={doc['kind']}")
+    return {"id": notification_id, **doc}
+
+
+def list_for(client_id: str, limit: int = 50) -> Dict[str, Any]:
+    """The feed for `client_id`, newest first, plus the unread count.
+
+    Dismissed documents are filtered here rather than in the query. A
+    `where("dismissed_at", "==", None)` alongside `order_by("created_at")`
+    needs a composite index, and this collection is capped at MAX_PER_USER -
+    paying for an index to avoid skipping a handful of documents in Python is
+    the wrong trade, and an unbuilt index fails closed at runtime rather than
+    at deploy.
+    """
+    from google.cloud import firestore
+
+    db = _get_firestore_client()
+    query = (
+        notifications_ref(db, client_id)
+        .order_by("created_at", direction=firestore.Query.DESCENDING)
+        .limit(MAX_PER_USER)
+    )
+
+    notifications: List[Dict[str, Any]] = []
+    unread = 0
+    for snapshot in query.stream():
+        data = snapshot.to_dict() or {}
+        if data.get("dismissed_at"):
+            continue
+        if not data.get("read_at"):
+            unread += 1
+        if len(notifications) < limit:
+            notifications.append({"id": snapshot.id, **data})
+
+    # `unread` counts the whole feed, not the returned page: a bell that says
+    # "3" because that is all that fit on the page is a bell that lies.
+    return {"notifications": notifications, "unread": unread}
+
+
+def _stamp(client_id: str, notification_id: str, field: str) -> bool:
+    """Set `field` to now on one notification. False if it does not exist."""
+    db = _get_firestore_client()
+    ref = notification_ref(db, client_id, notification_id)
+    if not ref.get().exists:
+        return False
+    ref.update({field: _now_ms()})
+    return True
+
+
+def mark_read(client_id: str, notification_id: str) -> bool:
+    return _stamp(client_id, notification_id, "read_at")
+
+
+def dismiss(client_id: str, notification_id: str) -> bool:
+    """Dismissal is a flag, not a delete.
+
+    A dismissal is a decision, and the group-notification suppression the
+    design doc defers needs decisions to outlive the document that prompted
+    them. The TTL policy does the actual removing.
+    """
+    return _stamp(client_id, notification_id, "dismissed_at")
+
+
+def mark_all_read(client_id: str) -> int:
+    """Mark every unread notification read. Returns how many were changed."""
+    db = _get_firestore_client()
+    now = _now_ms()
+    changed = 0
+    for snapshot in notifications_ref(db, client_id).stream():
+        data = snapshot.to_dict() or {}
+        if data.get("read_at") or data.get("dismissed_at"):
+            continue
+        snapshot.reference.update({"read_at": now})
+        changed += 1
+    return changed
+
+
+def _prune(db, client_id: str) -> None:
+    """Hold the feed to MAX_PER_USER, dropping oldest-read first.
+
+    Best-effort: a failure here must not fail the write that triggered it. The
+    TTL policy is the real garbage collector, and the next create tries again.
+    """
+    try:
+        from google.cloud import firestore
+
+        snapshots = list(
+            notifications_ref(db, client_id)
+            .order_by("created_at", direction=firestore.Query.DESCENDING)
+            .stream()
+        )
+        if len(snapshots) <= MAX_PER_USER:
+            return
+
+        # Keep unread ahead of read regardless of age, then oldest go first.
+        surplus = sorted(
+            snapshots,
+            key=lambda s: (
+                bool((s.to_dict() or {}).get("read_at")),
+                -((s.to_dict() or {}).get("created_at") or 0),
+            ),
+        )[MAX_PER_USER:]
+        for snapshot in surplus:
+            snapshot.reference.delete()
+    except Exception as exc:  # pragma: no cover - defensive
+        logger.warning(f"notification prune failed - client_id={client_id}: {exc}")
+
+
+__all__ = [
+    "NOTIFICATIONS",
+    "ITEMS",
+    "MAX_PER_USER",
+    "SEVERITIES",
+    "notifications_ref",
+    "notification_ref",
+    "new_notification_doc",
+    "create",
+    "list_for",
+    "mark_read",
+    "dismiss",
+    "mark_all_read",
+]

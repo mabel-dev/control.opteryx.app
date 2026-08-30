@@ -25,14 +25,26 @@ moved, and the cutover plan.
 | `/v1/workspaces/{name}` | Workspace creation | billing.opteryx |
 | `/v1/workspaces/{name}/properties` | Workspace guard flags | billing.opteryx |
 | `/v1/access/workspace/{ws}/...` | Access grants | policy.opteryx |
+| `/v1/notifications` | The bell feed in the Studio status bar | authenticate.opteryx |
+| `/v1/notifications/read-all` | Mark the whole feed read | authenticate.opteryx |
+| `/v1/notifications/{id}/read` | Mark one notification read | authenticate.opteryx |
+| `/v1/notifications/{id}/dismiss` | Drop one notification from the feed | authenticate.opteryx |
+| `/v1/internal/notifications` | Service-to-service write into one feed | authenticate.opteryx |
 | `/health` | Health check | policy.opteryx |
 
-23 paths / 35 operations, plus `/health` (excluded from the schema).
+35 paths / 50 operations, plus `/health` (excluded from the schema). The
+internal notification write is `x-docs-public: false`, so the exported public
+schema is one path smaller: 34 paths / 49 operations.
 
 Workspace *deletion* has no route here. It is `DROP WORKSPACE`, a SQL
 statement against opteryx-core, and the soft-delete lifecycle it replaced
 (`DELETE /v1/workspaces/{name}`, `POST /v1/workspaces/{name}/restore`) is
 gone from this surface.
+
+The notification feed moved here from `authenticate.opteryx` because a bell
+feed authenticates nothing: it is account-scoped state about what happened to
+you, and three of its five kinds (`account.created`, `grant.added`,
+`grant.revoked`) are produced in this service. See `app/notifications.py`.
 
 Not here, deliberately:
 
