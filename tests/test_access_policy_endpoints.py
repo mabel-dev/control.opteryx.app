@@ -55,6 +55,62 @@ def audit_events(monkeypatch):
     return captured
 
 
+# --- authority is decided by opteryx_access ------------------------------------
+
+
+def test_authority_matches_case_insensitively_as_the_engine_does(firestores, as_identity):
+    """Control ISSUES the grants the engine ENFORCES, so the two must agree about
+    what a pattern covers. They did not: this service matched with bare
+    `fnmatch`, which is case-sensitive on Linux, while the engine casefolds both
+    sides. A differently-cased grant was honoured at query time and ignored here.
+    Both now go through `opteryx_access`."""
+    catalogs, default_db = firestores["catalogs"], firestores["(default)"]
+    catalogs.seed(
+        "analytics/$policies/access/existing",
+        {"principal": "Alice", "role": "owner", "pattern": "Analytics.*"},
+    )
+    catalogs.seed(
+        "analytics/sales/datasets/revenue",
+        {"workspace": "analytics", "namespace": "sales", "name": "revenue"},
+    )
+    default_db.seed("auth_clients/bob", {"status": "active"})
+
+    as_identity("alice")
+    resp = client.post(
+        "/v1/access/workspace/analytics/policies",
+        json={
+            "principal": {"identity": "bob"},
+            "role": "reader",
+            "pattern": "analytics.sales.revenue",
+        },
+    )
+    assert resp.status_code == 201, resp.text
+
+
+def test_a_wildcard_principal_is_not_an_administrator(firestores, as_identity):
+    """A single `*`-principal owner grant would otherwise make EVERY
+    authenticated user an administrator of the workspace. The library refuses to
+    treat the wildcard as a grantor, which is stricter than the query it
+    replaced."""
+    catalogs, default_db = firestores["catalogs"], firestores["(default)"]
+    catalogs.seed(
+        "analytics/$policies/access/wild",
+        {"principal": "*", "role": "owner", "pattern": "analytics.*"},
+    )
+    default_db.seed("auth_clients/bob", {"status": "active"})
+
+    as_identity("mallory")
+    resp = client.post(
+        "/v1/access/workspace/analytics/policies",
+        json={
+            "principal": {"identity": "bob"},
+            "role": "reader",
+            "pattern": "analytics.sales.revenue",
+        },
+    )
+    assert resp.status_code == 403
+
+
 # --- create_policy -------------------------------------------------------------
 
 
@@ -323,6 +379,9 @@ def test_delete_policy_success(firestores, as_identity, audit_events):
 def test_genesis_success(firestores, as_identity, audit_events):
     catalogs = firestores["catalogs"]
     # nothing seeded under analytics/$policies/access -- brand-new workspace
+    # but the grantees must be real accounts, as they must be for any grant.
+    firestores["(default)"].seed("auth_clients/alice", {"status": "active"})
+    firestores["(default)"].seed("auth_clients/bob", {"status": "active"})
 
     as_identity("billing-service")
     resp = client.post(
@@ -330,7 +389,7 @@ def test_genesis_success(firestores, as_identity, audit_events):
         json={
             "grants": [
                 {"identity": "alice", "role": "owner"},
-                {"identity": "bob", "role": "admin"},
+                {"identity": "bob", "role": "writer"},
             ]
         },
     )
@@ -343,7 +402,7 @@ def test_genesis_success(firestores, as_identity, audit_events):
     by_principal = {doc["principal"]: doc for doc in created}
     assert by_principal["alice"]["role"] == "owner"
     assert by_principal["alice"]["pattern"] == "analytics.*"
-    assert by_principal["bob"]["role"] == "admin"
+    assert by_principal["bob"]["role"] == "writer"
     assert by_principal["bob"]["pattern"] == "analytics.*"
 
     # the caller (the trusted bootstrap service, e.g. billing.opteryx) need not be
@@ -364,12 +423,63 @@ def test_genesis_allows_caller_as_one_of_the_grantees(firestores, as_identity):
     # The whole point of this endpoint is that it's exempt from create_policy's
     # self-grant restriction -- the caller bootstrapping the workspace is very
     # often also meant to be one of the owners.
+    firestores["(default)"].seed("auth_clients/alice", {"status": "active"})
     as_identity("alice")
     resp = client.post(
         "/v1/access/workspace/analytics/genesis",
         json={"grants": [{"identity": "alice", "role": "owner"}]},
     )
     assert resp.status_code == 201
+
+
+def test_genesis_rejects_a_grantee_that_does_not_exist(firestores, as_identity):
+    """A workspace's FIRST owner is the one grant nobody else can fix afterwards,
+    so a typo'd or invented identity must not be written in as one. The ordinary
+    create path has always checked this; genesis skipped it."""
+    as_identity("billing-service")
+    resp = client.post(
+        "/v1/access/workspace/analytics/genesis",
+        json={"grants": [{"identity": "ghost", "role": "owner"}]},
+    )
+    assert resp.status_code == 400
+    assert "no user with that name was found" in resp.json()["detail"]
+    # nothing bootstrapped
+    assert not any(
+        isinstance(doc, dict) and doc.get("principal") == "ghost"
+        for doc in firestores["catalogs"]._store.values()
+    )
+
+
+def test_genesis_rejects_a_blocked_grantee(firestores, as_identity):
+    firestores["(default)"].seed("auth_clients/frozen", {"status": "reserved"})
+    as_identity("billing-service")
+    resp = client.post(
+        "/v1/access/workspace/analytics/genesis",
+        json={"grants": [{"identity": "frozen", "role": "owner"}]},
+    )
+    assert resp.status_code == 400
+    assert "blocked from receiving new access" in resp.json()["detail"]
+
+
+def test_genesis_writes_nothing_when_a_later_grantee_is_bad(firestores, as_identity):
+    """Validation runs over the whole list before any write, so a bad identity
+    partway through cannot leave a half-bootstrapped workspace behind."""
+    firestores["(default)"].seed("auth_clients/alice", {"status": "active"})
+    as_identity("billing-service")
+    resp = client.post(
+        "/v1/access/workspace/analytics/genesis",
+        json={
+            "grants": [
+                {"identity": "alice", "role": "owner"},
+                {"identity": "ghost", "role": "writer"},
+            ]
+        },
+    )
+    assert resp.status_code == 400
+    assert not any(
+        isinstance(doc, dict) and doc.get("principal") in ("alice", "ghost")
+        for doc in firestores["catalogs"]._store.values()
+    )
 
 
 def test_genesis_rejects_invalid_role(firestores, as_identity):
@@ -633,6 +743,7 @@ def test_genesis_rejects_future_billing_eligible_at(firestores, as_identity):
 
 
 def test_genesis_allows_past_billing_eligible_at(firestores, as_identity):
+    firestores["(default)"].seed("auth_clients/alice", {"status": "active"})
     as_identity("billing-service", billing_eligible_at=_PAST_ELIGIBLE_AT)
     resp = client.post(
         "/v1/access/workspace/analytics/genesis",
@@ -642,6 +753,7 @@ def test_genesis_allows_past_billing_eligible_at(firestores, as_identity):
 
 
 def test_genesis_allows_null_billing_eligible_at(firestores, as_identity):
+    firestores["(default)"].seed("auth_clients/alice", {"status": "active"})
     as_identity("billing-service", billing_eligible_at=None)
     resp = client.post(
         "/v1/access/workspace/analytics/genesis",

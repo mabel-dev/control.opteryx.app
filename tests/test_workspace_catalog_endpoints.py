@@ -13,9 +13,12 @@ log-inspection test that a request body carrying a secret never reaches any
 log line.
 
 Phase 6's `POST .../catalog/sync` is covered at the bottom: the
-owner/admin/outsider matrix (owner-or-admin, because the request carries no
-secret), the 409 for an unbound workspace, and the unreachable-catalog paths,
-which must leave the stored listing untouched.
+owner/non-owner/outsider matrix, the 409 for an unbound workspace, and the
+unreachable-catalog paths, which must leave the stored listing untouched.
+
+These routes are owner-only, and a caller who is not an owner gets 404 rather
+than 403 -- a 403 would confirm the workspace exists to anyone holding a token.
+A non-owner member and a total stranger must therefore be indistinguishable.
 """
 
 import logging
@@ -148,10 +151,25 @@ def as_identity():
 def _seed_workspace(db, name=WS, members=None):
     members = members if members is not None else [
         {"identity": "olive", "role": "owner"},
-        {"identity": "adam", "role": "admin"},
+        {"identity": "adam", "role": "reader"},
         {"identity": "wren", "role": "writer"},
     ]
     db.seed(f"workspaces/{name}", {"billing_account": "acct-1", "members": members})
+
+    # These routes authorize from LIVE access grants, not from the `members`
+    # array above -- that array is a creation-time snapshot nothing updates (see
+    # `_is_workspace_owner`). It is still seeded because the unowned-workspace
+    # 409 is asked of the workspace record itself, so the two must be seeded to
+    # agree here or the fixture would be testing a state that cannot arise.
+    for member in members:
+        db.seed(
+            f"{name}/$policies/access/seed-{member['identity']}",
+            {
+                "principal": member["identity"],
+                "role": member["role"],
+                "pattern": f"{name}.*",
+            },
+        )
 
 
 ICEBERG_BODY = {
@@ -181,16 +199,51 @@ def test_put_as_owner_binds(db, binding_lib, as_identity):
 
 
 @pytest.mark.parametrize("identity", ["adam", "wren", "stranger"])
-def test_put_as_non_owner_is_403(db, binding_lib, as_identity, identity):
+def test_put_as_non_owner_is_404(db, binding_lib, as_identity, identity):
     _seed_workspace(db)
     as_identity(identity)
     response = client.put(f"/v1/workspaces/{WS}/catalog", json=ICEBERG_BODY)
-    assert response.status_code == 403
+    assert response.status_code == 404
+    assert binding_lib.bindings == {}
+
+
+def test_authority_follows_live_grants_not_the_creation_snapshot(db, binding_lib, as_identity):
+    """`members` is written once at creation and never updated, so it stops being
+    true the moment anyone is granted or revoked. A revoked owner kept the
+    ability to rebind the catalog and a newly granted one was refused it -- these
+    routes read the same live grants `/v1/access` issues."""
+    _seed_workspace(db)
+
+    # olive's owner grant is revoked; the stale `members` array still names her.
+    del db._store[f"{WS}/$policies/access/seed-olive"]
+    as_identity("olive")
+    assert client.put(f"/v1/workspaces/{WS}/catalog", json=ICEBERG_BODY).status_code == 404
+
+    # a newly granted owner, absent from `members`, is admitted.
+    db.seed(
+        f"{WS}/$policies/access/new-owner",
+        {"principal": "nadia", "role": "owner", "pattern": f"{WS}.*"},
+    )
+    as_identity("nadia")
+    assert client.put(f"/v1/workspaces/{WS}/catalog", json=ICEBERG_BODY).status_code == 200
+
+
+def test_owner_of_one_collection_cannot_rebind_the_workspace(db, binding_lib, as_identity):
+    """Rebinding redefines where EVERY dataset in the workspace comes from, so it
+    takes ownership of the whole workspace - not an owner grant on some corner
+    of it."""
+    _seed_workspace(db, members=[{"identity": "olive", "role": "owner"}])
+    db.seed(
+        f"{WS}/$policies/access/narrow",
+        {"principal": "pim", "role": "owner", "pattern": f"{WS}.billing.*"},
+    )
+    as_identity("pim")
+    assert client.put(f"/v1/workspaces/{WS}/catalog", json=ICEBERG_BODY).status_code == 404
     assert binding_lib.bindings == {}
 
 
 def test_put_on_unowned_workspace_is_409(db, binding_lib, as_identity):
-    _seed_workspace(db, members=[{"identity": "adam", "role": "admin"}])
+    _seed_workspace(db, members=[{"identity": "adam", "role": "reader"}])
     as_identity("adam")
     response = client.put(f"/v1/workspaces/{WS}/catalog", json=ICEBERG_BODY)
     assert response.status_code == 409
@@ -289,7 +342,7 @@ def test_ambient_with_secret_is_400(db, binding_lib, as_identity):
 
 def test_get_unbound_reports_native(db, binding_lib, as_identity):
     _seed_workspace(db)
-    as_identity("adam")  # owner-or-admin tier
+    as_identity("olive")  # owner
     response = client.get(f"/v1/workspaces/{WS}/catalog")
     assert response.status_code == 200
     assert response.json() == {"workspace": WS, "bound": False, "kind": "native"}
@@ -315,10 +368,10 @@ def test_get_bound_redacts_ciphertext(db, binding_lib, as_identity):
     assert payload["version"] == 3
 
 
-def test_get_as_plain_member_is_403(db, binding_lib, as_identity):
+def test_get_as_plain_member_is_404(db, binding_lib, as_identity):
     _seed_workspace(db)
     as_identity("wren")
-    assert client.get(f"/v1/workspaces/{WS}/catalog").status_code == 403
+    assert client.get(f"/v1/workspaces/{WS}/catalog").status_code == 404
 
 
 # ---------------------------------------------------------------------------
@@ -338,11 +391,11 @@ def test_delete_reverts_to_native(db, binding_lib, as_identity):
     assert client.delete(f"/v1/workspaces/{WS}/catalog").json()["removed"] is False
 
 
-def test_delete_as_non_owner_is_403(db, binding_lib, as_identity):
+def test_delete_as_non_owner_is_404(db, binding_lib, as_identity):
     _seed_workspace(db)
     binding_lib.bindings[WS] = FakeBindingRecord(kind="iceberg")
     as_identity("adam")
-    assert client.delete(f"/v1/workspaces/{WS}/catalog").status_code == 403
+    assert client.delete(f"/v1/workspaces/{WS}/catalog").status_code == 404
     assert WS in binding_lib.bindings
 
 
@@ -582,19 +635,19 @@ def test_sync_as_owner_returns_the_ui_shape(db, binding_lib, stub_lib, metastore
     assert isinstance(payload["duration_ms"], int)
 
 
-def test_sync_is_owner_or_admin_not_owner_only(db, binding_lib, stub_lib, metastore, as_identity):
+def test_sync_is_owner_only(db, binding_lib, stub_lib, metastore, as_identity):
     _seed_workspace(db)
     _bind(binding_lib)
-    as_identity("adam")  # admin: carries no secret, so it is allowed
+    as_identity("olive")  # owner
     assert client.post(f"/v1/workspaces/{WS}/catalog/sync").status_code == 200
 
 
 @pytest.mark.parametrize("identity", ["wren", "stranger"])
-def test_sync_as_outsider_is_403(db, binding_lib, stub_lib, metastore, as_identity, identity):
+def test_sync_as_outsider_is_404(db, binding_lib, stub_lib, metastore, as_identity, identity):
     _seed_workspace(db)
     _bind(binding_lib)
     as_identity(identity)
-    assert client.post(f"/v1/workspaces/{WS}/catalog/sync").status_code == 403
+    assert client.post(f"/v1/workspaces/{WS}/catalog/sync").status_code == 404
     assert stub_lib.calls == []
 
 
@@ -795,7 +848,7 @@ def test_sync_reports_a_failed_decrypt_without_material(
 def test_get_reports_listing_freshness(db, binding_lib, as_identity):
     _seed_workspace(db)
     _bind(binding_lib, listing_synced_at_ms=1_700_000_000_000, listing_count=24)
-    as_identity("adam")
+    as_identity("olive")
     payload = client.get(f"/v1/workspaces/{WS}/catalog").json()
     assert payload["listing_synced_at_ms"] == 1_700_000_000_000
     assert payload["listing_count"] == 24
@@ -804,7 +857,7 @@ def test_get_reports_listing_freshness(db, binding_lib, as_identity):
 def test_get_reports_never_refreshed_as_nulls(db, binding_lib, as_identity):
     _seed_workspace(db)
     _bind(binding_lib)
-    as_identity("adam")
+    as_identity("olive")
     payload = client.get(f"/v1/workspaces/{WS}/catalog").json()
     assert payload["listing_synced_at_ms"] is None
     assert payload["listing_count"] is None
@@ -815,7 +868,7 @@ def test_get_degrades_when_the_library_predates_the_stamp(db, binding_lib, as_id
     record = _bind(binding_lib)
     del record.listing_synced_at_ms
     del record.listing_count
-    as_identity("adam")
+    as_identity("olive")
     payload = client.get(f"/v1/workspaces/{WS}/catalog").json()
     assert payload["listing_synced_at_ms"] is None
     assert payload["listing_count"] is None
@@ -1031,12 +1084,15 @@ def test_the_rate_limit_is_per_caller(db, probe_result, as_identity):
 # --- the saved test ---------------------------------------------------------
 
 
-def test_saved_test_is_owner_or_admin(db, binding_lib, probe_result, as_identity):
+def test_saved_test_is_owner_only(db, binding_lib, probe_result, as_identity):
     _seed_workspace(db)
     _bind(binding_lib)
-    for identity in ("olive", "adam"):
-        as_identity(identity)
-        assert client.post(f"/v1/workspaces/{WS}/catalog/test").status_code == 200
+    as_identity("olive")
+    assert client.post(f"/v1/workspaces/{WS}/catalog/test").status_code == 200
+    # A non-owner member gets the same answer as a stranger -- 404 -- so neither
+    # can use these routes to learn that the workspace exists.
+    as_identity("adam")
+    assert client.post(f"/v1/workspaces/{WS}/catalog/test").status_code == 404
 
 
 @pytest.mark.parametrize("identity", ["wren", "stranger"])
@@ -1044,7 +1100,7 @@ def test_saved_test_refuses_an_outsider(db, binding_lib, probe_result, as_identi
     _seed_workspace(db)
     _bind(binding_lib)
     as_identity(identity)
-    assert client.post(f"/v1/workspaces/{WS}/catalog/test").status_code == 403
+    assert client.post(f"/v1/workspaces/{WS}/catalog/test").status_code == 404
     assert probe_result.seen == []
 
 
@@ -1068,7 +1124,7 @@ def test_saved_test_decrypts_the_stored_credential(
         kms_key=KMS_KEY,
         inject_as="token",
     )
-    as_identity("adam")
+    as_identity("olive")
     with caplog.at_level(logging.DEBUG):
         response = client.post(f"/v1/workspaces/{WS}/catalog/test")
     assert response.status_code == 200, response.text
@@ -1106,7 +1162,7 @@ def test_saved_test_carries_no_body_and_needs_none(db, binding_lib, probe_result
     """It tests what is SAVED, which is what makes it owner-or-admin."""
     _seed_workspace(db)
     _bind(binding_lib)
-    as_identity("adam")
+    as_identity("olive")
     assert client.post(f"/v1/workspaces/{WS}/catalog/test").status_code == 200
 
 
