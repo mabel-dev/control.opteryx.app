@@ -1,16 +1,14 @@
 """Policy models for the service."""
 
 import fnmatch
-from typing import Optional
 
 from pydantic import BaseModel
 from pydantic import Field
-from pydantic import model_validator
 
 # The grantable roles, highest privilege first. Single source of truth: the
-# routes validate against this, `_ROLE_RANK` orders by it, and it is published
-# in the OpenAPI schema so the docs site can list the values without anyone
-# restating them in prose on every field.
+# genesis route validates against this, and it is published in the OpenAPI
+# schema so the docs site can list the values without anyone restating them in
+# prose on every field.
 # These are DATA roles, and the list must match `opteryx_access.roles.ROLES` --
 # the library the engine actually enforces. There is deliberately no `admin`:
 # `admin` is a BILLING role, and was never a data role the engine could honour.
@@ -29,38 +27,6 @@ _ROLE_DOCS = (
     "See [Security & Permissions](/docs/core-concepts/access-and-permissions) "
     "for what each role can do."
 )
-
-
-class Principal(BaseModel):
-    """Represents a principal (user) in a policy."""
-
-    identity: str = Field(..., description="User identity (e.g., username, email, subject)")
-
-
-class PolicyInfo(BaseModel):
-    """Information about a single policy."""
-
-    identity: str = Field(..., description="User identity this policy applies to")
-    role: str = Field(..., description=f"Role granted. {_ROLE_DOCS}", json_schema_extra=_ROLE_SCHEMA)
-    pattern: str = Field(..., description="Resource pattern (e.g., 'analytics.*', 'analytics.sales.*')")
-    policy: str = Field(..., description="Policy document ID")
-
-
-class WorkspacePoliciesResponse(BaseModel):
-    """Response with all policies for a workspace."""
-
-    principals: list[PolicyInfo] = Field(..., description="List of policies")
-
-
-class PolicyDetail(BaseModel):
-    """Detailed information about a specific policy."""
-
-    principal: Principal = Field(..., description="User this policy applies to")
-    role: str = Field(..., description=f"Role granted. {_ROLE_DOCS}", json_schema_extra=_ROLE_SCHEMA)
-    pattern: str = Field(..., description="Resource pattern")
-    created_at: Optional[str] = Field(None, description="When the policy was created (ISO format)")
-    updated_at: Optional[str] = Field(None, description="When the policy was last updated (ISO format)")
-    updated_by: Optional[Principal] = Field(None, description="Who last updated the policy")
 
 
 # Principal matching any authenticated user.
@@ -144,39 +110,6 @@ def validate_pattern_does_not_target_reserved_resource(pattern: str) -> None:
         )
 
 
-class CreatePolicyRequest(BaseModel):
-    """Request to create a new policy."""
-
-    principal: Principal = Field(..., description="User to grant access to")
-    role: str = Field(..., description=f"Role to grant. {_ROLE_DOCS}", json_schema_extra=_ROLE_SCHEMA)
-    pattern: str = Field(..., description="Resource pattern (e.g., 'analytics.*')")
-
-    @model_validator(mode="after")
-    def _check_wildcard_rule(self):
-        validate_wildcard_rule(self.principal.identity, self.pattern)
-        validate_pattern_does_not_target_reserved_resource(self.pattern)
-        return self
-
-
-class UpdatePolicyRequest(BaseModel):
-    """Request to update an existing policy.
-
-    Note this carries no `principal`, so the wildcard rule cannot be enforced here —
-    an update could otherwise widen the pattern of an existing wildcard-principal
-    policy. The route checks it against the stored principal instead.
-    """
-
-    role: str = Field(..., description=f"Updated role. {_ROLE_DOCS}", json_schema_extra=_ROLE_SCHEMA)
-    pattern: str = Field(..., description="Updated resource pattern")
-
-
-class CreatePolicyResponse(BaseModel):
-    """Response after creating a policy."""
-
-    policy: str = Field(..., description="ID of the created policy")
-    message: str = Field(..., description="Success message")
-
-
 class GenesisGrant(BaseModel):
     """One identity/role pair to grant when bootstrapping a brand-new workspace."""
 
@@ -187,7 +120,7 @@ class GenesisGrant(BaseModel):
 class GenesisGrantRequest(BaseModel):
     """Request to create the initial set of policies for a brand-new workspace.
 
-    Unlike `CreatePolicyRequest`, there's no single `pattern` on the request --
+    There is no single `pattern` on the request --
     every grant is scoped to the whole workspace (`{workspace}.*`) by the route
     itself, since this is about establishing who owns/administers the workspace
     as a whole at creation time, not granting access to one resource within it.

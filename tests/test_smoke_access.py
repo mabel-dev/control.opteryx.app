@@ -1,4 +1,4 @@
-"""Simple smoke tests for the policy service endpoints."""
+"""Simple smoke tests for the service endpoints."""
 
 import pytest
 from fastapi.testclient import TestClient
@@ -26,43 +26,12 @@ def test_liveness_endpoint_touches_nothing():
     assert response.json() == {"status": "ok"}
 
 
-def test_list_policies_requires_auth():
-    """Test that the list policies endpoint requires authentication."""
-    response = client.get("/v1/access/workspace/test-workspace")
-    assert response.status_code == 401
-
-
-def test_get_policy_requires_auth():
-    """Test that the get policy endpoint requires authentication."""
-    response = client.get("/v1/access/workspace/test-workspace/policies/test-policy")
-    assert response.status_code == 401
-
-
-def test_create_policy_requires_auth():
-    """Test that the create policy endpoint requires authentication."""
+def test_genesis_requires_auth():
+    """Genesis is the only policy route left here -- CRUD is SQL now."""
     response = client.post(
-        "/v1/access/workspace/test-workspace/policies",
-        json={
-            "principal": {"identity": "alice"},
-            "role": "reader",
-            "pattern": "analytics.*",
-        },
+        "/v1/access/workspace/test-workspace/genesis",
+        json={"grants": [{"identity": "alice", "role": "owner"}]},
     )
-    assert response.status_code == 401
-
-
-def test_update_policy_requires_auth():
-    """Test that the update policy endpoint requires authentication."""
-    response = client.put(
-        "/v1/access/workspace/test-workspace/policies/alice",
-        json={"role": "writer", "pattern": "analytics.sales.*"},
-    )
-    assert response.status_code == 401
-
-
-def test_delete_policy_requires_auth():
-    """Test that the delete policy endpoint requires authentication."""
-    response = client.delete("/v1/access/workspace/test-workspace/policies/alice")
     assert response.status_code == 401
 
 

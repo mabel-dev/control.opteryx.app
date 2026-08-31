@@ -24,7 +24,7 @@ moved, and the cutover plan.
 | `/v1/invoices` | Invoices | billing.opteryx |
 | `/v1/workspaces/{name}` | Workspace creation | billing.opteryx |
 | `/v1/workspaces/{name}/properties` | Workspace guard flags | billing.opteryx |
-| `/v1/access/workspace/{ws}/...` | Access grants | policy.opteryx |
+| `/v1/access/workspace/{ws}/genesis` | A new workspace's first access grants | policy.opteryx |
 | `/v1/notifications` | The bell feed in the Studio status bar | authenticate.opteryx |
 | `/v1/notifications/read-all` | Mark the whole feed read | authenticate.opteryx |
 | `/v1/notifications/{id}/read` | Mark one notification read | authenticate.opteryx |
@@ -32,9 +32,14 @@ moved, and the cutover plan.
 | `/v1/internal/notifications` | Service-to-service write into one feed | authenticate.opteryx |
 | `/health` | Health check | policy.opteryx |
 
-35 paths / 50 operations, plus `/health` (excluded from the schema). The
+31 paths / 44 operations, plus `/health` (excluded from the schema). The
 internal notification write is `x-docs-public: false`, so the exported public
-schema is one path smaller: 34 paths / 49 operations.
+schema is one path smaller: 30 paths / 43 operations.
+
+Access *administration* has no route here either, beyond the genesis
+bootstrap. It is `GRANT`/`REVOKE`/`SHOW GRANTS ON`, SQL statements against
+opteryx-core applied by `opteryx_access` -- the same library this service
+already defers to for who may administer what.
 
 Workspace *deletion* has no route here. It is `DROP WORKSPACE`, a SQL
 statement against opteryx-core, and the soft-delete lifecycle it replaced
@@ -72,8 +77,10 @@ pytest
 Note that "policy" now means two distinct things in the product, and the
 customer-facing terms are deliberately different:
 
-- **access policies** - `[role, pattern]` grants over workspaces and datasets
-  (`/v1/access`)
+- **access policies** - `[role, pattern]` grants over workspaces and datasets.
+  Administered in SQL (`GRANT`/`REVOKE`/`SHOW GRANTS ON`); the only endpoint
+  here is `/v1/access/workspace/{ws}/genesis`, the bootstrap that gives a
+  brand-new workspace its first owners.
 - **sign-in requirements** - which identity providers an account accepts
   (`/v1/accounts/{id}/idp-policy`)
 

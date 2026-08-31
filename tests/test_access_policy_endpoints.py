@@ -1,6 +1,10 @@
-"""End-to-end tests for the create/update/delete policy endpoints, with
-authentication and Firestore both faked out (see tests/fakes.py) so these run
-without any live credentials or network access.
+"""End-to-end tests for the genesis endpoint, with authentication and Firestore
+both faked out (see tests/fakes.py) so these run without any live credentials or
+network access.
+
+Genesis is the only policy route this service still exposes; create/update/
+delete/list are SQL (`GRANT`/`REVOKE`/`SHOW GRANTS ON`), applied by the same
+`opteryx_access` library this module already defers to for authority.
 """
 
 import pytest
@@ -8,6 +12,7 @@ from fastapi.testclient import TestClient
 
 from app.auth.deps import require_bearer_token
 from app.main import service
+from app.routes.v1.access import _check_workspace_access
 from tests.fakes_access import FakeFirestore
 
 client = TestClient(service)
@@ -56,321 +61,40 @@ def audit_events(monkeypatch):
 
 
 # --- authority is decided by opteryx_access ------------------------------------
+#
+# These cover `_check_workspace_access`, the one authority helper left in this
+# module now that GRANT/REVOKE are SQL. It still gates workspace visibility
+# (see workspaces.py's properties route), so the two properties the library
+# gave it are asserted directly rather than through a policy endpoint.
 
 
-def test_authority_matches_case_insensitively_as_the_engine_does(firestores, as_identity):
+def test_authority_matches_case_insensitively_as_the_engine_does(firestores):
     """Control ISSUES the grants the engine ENFORCES, so the two must agree about
     what a pattern covers. They did not: this service matched with bare
     `fnmatch`, which is case-sensitive on Linux, while the engine casefolds both
     sides. A differently-cased grant was honoured at query time and ignored here.
     Both now go through `opteryx_access`."""
-    catalogs, default_db = firestores["catalogs"], firestores["(default)"]
+    catalogs = firestores["catalogs"]
     catalogs.seed(
         "analytics/$policies/access/existing",
         {"principal": "Alice", "role": "owner", "pattern": "Analytics.*"},
     )
-    catalogs.seed(
-        "analytics/sales/datasets/revenue",
-        {"workspace": "analytics", "namespace": "sales", "name": "revenue"},
-    )
-    default_db.seed("auth_clients/bob", {"status": "active"})
 
-    as_identity("alice")
-    resp = client.post(
-        "/v1/access/workspace/analytics/policies",
-        json={
-            "principal": {"identity": "bob"},
-            "role": "reader",
-            "pattern": "analytics.sales.revenue",
-        },
-    )
-    assert resp.status_code == 201, resp.text
+    assert _check_workspace_access(catalogs, "analytics", "alice") is True
 
 
-def test_a_wildcard_principal_is_not_an_administrator(firestores, as_identity):
+def test_a_wildcard_principal_is_not_an_administrator(firestores):
     """A single `*`-principal owner grant would otherwise make EVERY
     authenticated user an administrator of the workspace. The library refuses to
     treat the wildcard as a grantor, which is stricter than the query it
     replaced."""
-    catalogs, default_db = firestores["catalogs"], firestores["(default)"]
+    catalogs = firestores["catalogs"]
     catalogs.seed(
         "analytics/$policies/access/wild",
         {"principal": "*", "role": "owner", "pattern": "analytics.*"},
     )
-    default_db.seed("auth_clients/bob", {"status": "active"})
 
-    as_identity("mallory")
-    resp = client.post(
-        "/v1/access/workspace/analytics/policies",
-        json={
-            "principal": {"identity": "bob"},
-            "role": "reader",
-            "pattern": "analytics.sales.revenue",
-        },
-    )
-    assert resp.status_code == 403
-
-
-# --- create_policy -------------------------------------------------------------
-
-
-def test_create_policy_success(firestores, as_identity, audit_events):
-    catalogs, default_db = firestores["catalogs"], firestores["(default)"]
-
-    # alice already owns the whole "analytics" workspace
-    catalogs.seed(
-        "analytics/$policies/access/existing",
-        {"principal": "alice", "role": "owner", "pattern": "analytics.*"},
-    )
-    # the dataset alice wants to grant reader access to actually exists
-    catalogs.seed(
-        "analytics/sales/datasets/revenue",
-        {"workspace": "analytics", "namespace": "sales", "name": "revenue"},
-    )
-    # bob is a real, active user
-    default_db.seed("auth_clients/bob", {"status": "active"})
-
-    as_identity("alice")
-    resp = client.post(
-        "/v1/access/workspace/analytics/policies",
-        json={"principal": {"identity": "bob"}, "role": "reader", "pattern": "analytics.sales.revenue"},
-    )
-
-    assert resp.status_code == 201
-    body = resp.json()
-    created = catalogs._store[f"analytics/$policies/access/{body['policy']}"]
-    assert created["principal"] == "bob"
-    assert created["role"] == "reader"
-    assert created["pattern"] == "analytics.sales.revenue"
-
-    assert len(audit_events) == 1
-    event = audit_events[0]
-    assert event["event"] == "policy.created"
-    assert event["actor"] == "alice"
-    assert event["workspace"] == "analytics"
-    assert event["policy_id"] == body["policy"]
-    assert event["principal"] == "bob"
-    assert event["role"] == "reader"
-    assert event["pattern"] == "analytics.sales.revenue"
-    assert "timestamp" in event
-
-
-def test_create_policy_rejects_self_grant(firestores, as_identity):
-    as_identity("alice")
-    resp = client.post(
-        "/v1/access/workspace/analytics/policies",
-        json={"principal": {"identity": "alice"}, "role": "reader", "pattern": "analytics.sales.revenue"},
-    )
-    assert resp.status_code == 403
-    assert "yourself" in resp.json()["detail"]
-
-
-def test_create_policy_rejects_insufficient_authority(firestores, as_identity):
-    firestores["(default)"].seed("auth_clients/bob", {"status": "active"})
-    # alice holds no policy at all in this workspace
-
-    as_identity("alice")
-    resp = client.post(
-        "/v1/access/workspace/analytics/policies",
-        json={"principal": {"identity": "bob"}, "role": "reader", "pattern": "analytics.sales.revenue"},
-    )
-    assert resp.status_code == 403
-
-
-def test_create_policy_rejects_nonexistent_user(firestores, as_identity):
-    catalogs = firestores["catalogs"]
-    catalogs.seed(
-        "analytics/$policies/access/existing",
-        {"principal": "alice", "role": "owner", "pattern": "analytics.*"},
-    )
-    catalogs.seed(
-        "analytics/sales/datasets/revenue",
-        {"workspace": "analytics", "namespace": "sales", "name": "revenue"},
-    )
-    # no user record seeded for "ghost"
-
-    as_identity("alice")
-    resp = client.post(
-        "/v1/access/workspace/analytics/policies",
-        json={"principal": {"identity": "ghost"}, "role": "reader", "pattern": "analytics.sales.revenue"},
-    )
-    assert resp.status_code == 400
-    assert resp.json()["detail"] == "no user with that name was found"
-
-
-def test_create_policy_rejects_blocked_user(firestores, as_identity):
-    catalogs, default_db = firestores["catalogs"], firestores["(default)"]
-    catalogs.seed(
-        "analytics/$policies/access/existing",
-        {"principal": "alice", "role": "owner", "pattern": "analytics.*"},
-    )
-    catalogs.seed(
-        "analytics/sales/datasets/revenue",
-        {"workspace": "analytics", "namespace": "sales", "name": "revenue"},
-    )
-    default_db.seed("auth_clients/admin", {"status": "reserved"})
-
-    as_identity("alice")
-    resp = client.post(
-        "/v1/access/workspace/analytics/policies",
-        json={"principal": {"identity": "admin"}, "role": "reader", "pattern": "analytics.sales.revenue"},
-    )
-    assert resp.status_code == 400
-    assert resp.json()["detail"] == "user is currently blocked from receiving new access"
-
-
-def test_create_policy_rejects_nonexistent_resource(firestores, as_identity):
-    catalogs, default_db = firestores["catalogs"], firestores["(default)"]
-    catalogs.seed(
-        "analytics/$policies/access/existing",
-        {"principal": "alice", "role": "owner", "pattern": "analytics.*"},
-    )
-    default_db.seed("auth_clients/bob", {"status": "active"})
-    # no dataset seeded anywhere
-
-    as_identity("alice")
-    resp = client.post(
-        "/v1/access/workspace/analytics/policies",
-        json={"principal": {"identity": "bob"}, "role": "reader", "pattern": "analytics.sales.revenue"},
-    )
-    assert resp.status_code == 400
-    assert "does not reference an existing" in resp.json()["detail"]
-
-
-def test_create_policy_rejects_redundant_grant(firestores, as_identity):
-    catalogs, default_db = firestores["catalogs"], firestores["(default)"]
-    catalogs.seed(
-        "analytics/$policies/access/existing",
-        {"principal": "alice", "role": "owner", "pattern": "analytics.*"},
-    )
-    catalogs.seed(
-        "analytics/sales/datasets/revenue",
-        {"workspace": "analytics", "namespace": "sales", "name": "revenue"},
-    )
-    default_db.seed("auth_clients/bob", {"status": "active"})
-    # bob is already OWNER of the whole workspace via a separate grant -- this is
-    # the exact scenario from the reported bug: a redundant explicit reader grant
-    # on top of a broader owner grant should be blocked.
-    catalogs.seed(
-        "analytics/$policies/access/bob_owner",
-        {"principal": "bob", "role": "owner", "pattern": "analytics.*"},
-    )
-
-    as_identity("alice")
-    resp = client.post(
-        "/v1/access/workspace/analytics/policies",
-        json={"principal": {"identity": "bob"}, "role": "reader", "pattern": "analytics.sales.revenue"},
-    )
-    assert resp.status_code == 400
-    assert "already has" in resp.json()["detail"]
-
-
-def test_create_policy_rejects_reserved_pattern(firestores, as_identity):
-    as_identity("alice")
-    resp = client.post(
-        "/v1/access/workspace/public/policies",
-        json={"principal": {"identity": "bob"}, "role": "reader", "pattern": "public.*"},
-    )
-    assert resp.status_code == 422
-
-
-# --- update_policy ---------------------------------------------------------------
-
-
-def test_update_policy_rejects_self_modify(firestores, as_identity):
-    catalogs = firestores["catalogs"]
-    catalogs.seed(
-        "analytics/$policies/access/p1",
-        {"principal": "alice", "role": "reader", "pattern": "analytics.sales.revenue"},
-    )
-
-    as_identity("alice")
-    resp = client.put(
-        "/v1/access/workspace/analytics/policies/p1",
-        json={"role": "owner", "pattern": "analytics.sales.revenue"},
-    )
-    assert resp.status_code == 403
-    assert "own access" in resp.json()["detail"]
-
-
-def test_update_policy_success(firestores, as_identity, audit_events):
-    catalogs = firestores["catalogs"]
-    catalogs.seed(
-        "analytics/$policies/access/existing",
-        {"principal": "alice", "role": "owner", "pattern": "analytics.*"},
-    )
-    catalogs.seed(
-        "analytics/$policies/access/p1",
-        {"principal": "bob", "role": "reader", "pattern": "analytics.sales.revenue"},
-    )
-
-    as_identity("alice")
-    resp = client.put(
-        "/v1/access/workspace/analytics/policies/p1",
-        json={"role": "writer", "pattern": "analytics.sales.revenue"},
-    )
-
-    assert resp.status_code == 200
-    updated = catalogs._store["analytics/$policies/access/p1"]
-    assert updated["role"] == "writer"
-
-    assert len(audit_events) == 1
-    event = audit_events[0]
-    assert event["event"] == "policy.updated"
-    assert event["actor"] == "alice"
-    assert event["workspace"] == "analytics"
-    assert event["policy_id"] == "p1"
-    assert event["principal"] == "bob"
-    assert event["role"] == "writer"
-    assert event["pattern"] == "analytics.sales.revenue"
-    assert event["previous_role"] == "reader"
-    assert event["previous_pattern"] == "analytics.sales.revenue"
-    assert "timestamp" in event
-
-
-# --- delete_policy ---------------------------------------------------------------
-
-
-def test_delete_policy_rejects_self_revoke(firestores, as_identity):
-    catalogs = firestores["catalogs"]
-    catalogs.seed(
-        "analytics/$policies/access/p1",
-        {"principal": "alice", "role": "reader", "pattern": "analytics.sales.revenue"},
-    )
-
-    as_identity("alice")
-    resp = client.delete("/v1/access/workspace/analytics/policies/p1")
-    assert resp.status_code == 403
-    assert "own access" in resp.json()["detail"]
-
-
-def test_delete_policy_success(firestores, as_identity, audit_events):
-    catalogs = firestores["catalogs"]
-    catalogs.seed(
-        "analytics/$policies/access/existing",
-        {"principal": "alice", "role": "owner", "pattern": "analytics.*"},
-    )
-    catalogs.seed(
-        "analytics/$policies/access/p1",
-        {"principal": "bob", "role": "reader", "pattern": "analytics.sales.revenue"},
-    )
-
-    as_identity("alice")
-    resp = client.delete("/v1/access/workspace/analytics/policies/p1")
-
-    assert resp.status_code == 200
-    assert "analytics/$policies/access/p1" not in catalogs._store
-
-    assert len(audit_events) == 1
-    event = audit_events[0]
-    assert event["event"] == "policy.deleted"
-    assert event["actor"] == "alice"
-    assert event["workspace"] == "analytics"
-    assert event["policy_id"] == "p1"
-    assert event["principal"] == "bob"
-    assert event["previous_role"] == "reader"
-    assert event["previous_pattern"] == "analytics.sales.revenue"
-    assert "timestamp" in event
+    assert _check_workspace_access(catalogs, "analytics", "mallory") is False
 
 
 # --- create_genesis_policies -----------------------------------------------------
@@ -563,169 +287,6 @@ def test_genesis_no_writes_on_invalid_role_partway_through_list(firestores, as_i
 
 _FUTURE_ELIGIBLE_AT = 9_999_999_999_999  # epoch ms, comfortably in the future
 _PAST_ELIGIBLE_AT = 1  # epoch ms, 1970 -- comfortably in the past
-
-
-def test_create_policy_rejects_future_billing_eligible_at(firestores, as_identity):
-    catalogs, default_db = firestores["catalogs"], firestores["(default)"]
-    catalogs.seed(
-        "analytics/$policies/access/existing",
-        {"principal": "alice", "role": "owner", "pattern": "analytics.*"},
-    )
-    catalogs.seed(
-        "analytics/sales/datasets/revenue",
-        {"workspace": "analytics", "namespace": "sales", "name": "revenue"},
-    )
-    default_db.seed("auth_clients/bob", {"status": "active"})
-
-    as_identity("alice", billing_eligible_at=_FUTURE_ELIGIBLE_AT)
-    resp = client.post(
-        "/v1/access/workspace/analytics/policies",
-        json={"principal": {"identity": "bob"}, "role": "reader", "pattern": "analytics.sales.revenue"},
-    )
-    assert resp.status_code == 400
-    assert "billing account membership" in resp.json()["detail"]
-    # nothing written
-    assert "analytics/$policies/access/bob" not in catalogs._store
-
-
-def test_create_policy_allows_past_billing_eligible_at(firestores, as_identity):
-    catalogs, default_db = firestores["catalogs"], firestores["(default)"]
-    catalogs.seed(
-        "analytics/$policies/access/existing",
-        {"principal": "alice", "role": "owner", "pattern": "analytics.*"},
-    )
-    catalogs.seed(
-        "analytics/sales/datasets/revenue",
-        {"workspace": "analytics", "namespace": "sales", "name": "revenue"},
-    )
-    default_db.seed("auth_clients/bob", {"status": "active"})
-
-    as_identity("alice", billing_eligible_at=_PAST_ELIGIBLE_AT)
-    resp = client.post(
-        "/v1/access/workspace/analytics/policies",
-        json={"principal": {"identity": "bob"}, "role": "reader", "pattern": "analytics.sales.revenue"},
-    )
-    assert resp.status_code == 201
-
-
-def test_create_policy_allows_null_billing_eligible_at(firestores, as_identity):
-    """`billing_eligible_at: null` means no billing-account membership at all (free
-    plan) -- this is NOT the age gate and must not be rejected by this check."""
-    catalogs, default_db = firestores["catalogs"], firestores["(default)"]
-    catalogs.seed(
-        "analytics/$policies/access/existing",
-        {"principal": "alice", "role": "owner", "pattern": "analytics.*"},
-    )
-    catalogs.seed(
-        "analytics/sales/datasets/revenue",
-        {"workspace": "analytics", "namespace": "sales", "name": "revenue"},
-    )
-    default_db.seed("auth_clients/bob", {"status": "active"})
-
-    as_identity("alice", billing_eligible_at=None)
-    resp = client.post(
-        "/v1/access/workspace/analytics/policies",
-        json={"principal": {"identity": "bob"}, "role": "reader", "pattern": "analytics.sales.revenue"},
-    )
-    assert resp.status_code == 201
-
-
-def test_create_policy_allows_missing_billing_eligible_at_claim(firestores, as_identity):
-    """An older/different token shape with no `billing_eligible_at` claim at all
-    must behave the same as `null`, not as a rejection."""
-    catalogs, default_db = firestores["catalogs"], firestores["(default)"]
-    catalogs.seed(
-        "analytics/$policies/access/existing",
-        {"principal": "alice", "role": "owner", "pattern": "analytics.*"},
-    )
-    catalogs.seed(
-        "analytics/sales/datasets/revenue",
-        {"workspace": "analytics", "namespace": "sales", "name": "revenue"},
-    )
-    default_db.seed("auth_clients/bob", {"status": "active"})
-
-    as_identity("alice")  # no billing_eligible_at kwarg at all
-    resp = client.post(
-        "/v1/access/workspace/analytics/policies",
-        json={"principal": {"identity": "bob"}, "role": "reader", "pattern": "analytics.sales.revenue"},
-    )
-    assert resp.status_code == 201
-
-
-def test_update_policy_rejects_future_billing_eligible_at(firestores, as_identity):
-    catalogs = firestores["catalogs"]
-    catalogs.seed(
-        "analytics/$policies/access/existing",
-        {"principal": "alice", "role": "owner", "pattern": "analytics.*"},
-    )
-    catalogs.seed(
-        "analytics/$policies/access/p1",
-        {"principal": "bob", "role": "reader", "pattern": "analytics.sales.revenue"},
-    )
-
-    as_identity("alice", billing_eligible_at=_FUTURE_ELIGIBLE_AT)
-    resp = client.put(
-        "/v1/access/workspace/analytics/policies/p1",
-        json={"role": "writer", "pattern": "analytics.sales.revenue"},
-    )
-    assert resp.status_code == 400
-    assert "billing account membership" in resp.json()["detail"]
-    # nothing changed
-    assert catalogs._store["analytics/$policies/access/p1"]["role"] == "reader"
-
-
-def test_update_policy_allows_past_billing_eligible_at(firestores, as_identity):
-    catalogs = firestores["catalogs"]
-    catalogs.seed(
-        "analytics/$policies/access/existing",
-        {"principal": "alice", "role": "owner", "pattern": "analytics.*"},
-    )
-    catalogs.seed(
-        "analytics/$policies/access/p1",
-        {"principal": "bob", "role": "reader", "pattern": "analytics.sales.revenue"},
-    )
-
-    as_identity("alice", billing_eligible_at=_PAST_ELIGIBLE_AT)
-    resp = client.put(
-        "/v1/access/workspace/analytics/policies/p1",
-        json={"role": "writer", "pattern": "analytics.sales.revenue"},
-    )
-    assert resp.status_code == 200
-
-
-def test_delete_policy_rejects_future_billing_eligible_at(firestores, as_identity):
-    catalogs = firestores["catalogs"]
-    catalogs.seed(
-        "analytics/$policies/access/existing",
-        {"principal": "alice", "role": "owner", "pattern": "analytics.*"},
-    )
-    catalogs.seed(
-        "analytics/$policies/access/p1",
-        {"principal": "bob", "role": "reader", "pattern": "analytics.sales.revenue"},
-    )
-
-    as_identity("alice", billing_eligible_at=_FUTURE_ELIGIBLE_AT)
-    resp = client.delete("/v1/access/workspace/analytics/policies/p1")
-    assert resp.status_code == 400
-    assert "billing account membership" in resp.json()["detail"]
-    # nothing deleted
-    assert "analytics/$policies/access/p1" in catalogs._store
-
-
-def test_delete_policy_allows_past_billing_eligible_at(firestores, as_identity):
-    catalogs = firestores["catalogs"]
-    catalogs.seed(
-        "analytics/$policies/access/existing",
-        {"principal": "alice", "role": "owner", "pattern": "analytics.*"},
-    )
-    catalogs.seed(
-        "analytics/$policies/access/p1",
-        {"principal": "bob", "role": "reader", "pattern": "analytics.sales.revenue"},
-    )
-
-    as_identity("alice", billing_eligible_at=_PAST_ELIGIBLE_AT)
-    resp = client.delete("/v1/access/workspace/analytics/policies/p1")
-    assert resp.status_code == 200
 
 
 def test_genesis_rejects_future_billing_eligible_at(firestores, as_identity):
