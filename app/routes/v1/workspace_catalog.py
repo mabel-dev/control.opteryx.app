@@ -228,24 +228,51 @@ def _require_workspace_has_owner(ws: dict) -> None:
         )
 
 
-def _require_workspace_owner(ws: dict, identity: str) -> None:
-    if identity not in _owners(ws):
+# One answer for "no such workspace" and "not yours", so the two cannot be told
+# apart. `_get_workspace_or_404` already returns exactly this for a name that does
+# not exist; a 403 here would confirm a workspace IS real to anyone holding any
+# token, turning these routes into a workspace-name oracle. This follows the
+# convention already set out on the workspace-properties route.
+_NOT_FOUND_OR_NOT_VISIBLE = "workspace not found, or not visible to this user"
+
+
+def _is_workspace_owner(name: str, identity: str) -> bool:
+    """Whether `identity` holds a LIVE owner grant on workspace `name`.
+
+    Read from `{workspace}/$policies/access` -- the same grants `/v1/access`
+    issues and revokes, and the same ones the engine enforces with -- rather than
+    from the `members` array on the workspace document.
+
+    That array is written ONCE, when the workspace is created, and no route
+    updates it. So it drifts from reality the moment anybody is granted or
+    revoked afterwards: a revoked owner kept the ability to rebind this
+    workspace's catalog, and a newly granted owner was refused it. Two sources of
+    truth for one question, one of which stopped being true immediately.
+
+    The grant must cover the WHOLE workspace (`{name}.*`), not merely exist
+    somewhere inside it. Rebinding a catalog redefines where every dataset in the
+    workspace comes from, so it is the workspace owner's to do; an owner scoped
+    to one collection must not inherit it by holding owner on a narrower pattern.
+    That is what `members` meant, and it is what this keeps meaning.
+    """
+    from app.routes.v1.access import _check_pattern_access
+
+    return _check_pattern_access(_catalogs_db(), name, identity, f"{name}.*")
+
+
+def _require_workspace_owner(ws: dict, identity: str, name: str) -> None:
+    if not _is_workspace_owner(name, identity):
         raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Caller is not an owner of this workspace",
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=_NOT_FOUND_OR_NOT_VISIBLE,
         )
 
 
-def _require_owner_or_admin(ws: dict, identity: str) -> None:
-    allowed = any(
-        m.get("identity") == identity and m.get("role") in ("owner", "admin")
-        for m in (ws.get("members") or [])
-    )
-    if not allowed:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Caller is not an owner or admin of this workspace",
-        )
+def _require_owner_or_admin(ws: dict, identity: str, name: str) -> None:
+    # `admin` is a billing role, never a workspace one -- `VALID_WORKSPACE_ROLES`
+    # has always refused to write it, so matching it here was a dead branch that
+    # only made this rule look wider than it is. Owner, same as the rest.
+    _require_workspace_owner(ws, identity, name)
 
 
 def _catalogs_db():
@@ -915,7 +942,7 @@ def get_catalog_binding(
     """The workspace's binding, ciphertext redacted; kind "native" if unbound."""
     identity, _ = extract_identity_and_scopes_from_claims(claims)
     ws = _get_workspace_or_404(_get_firestore_client(), name)
-    _require_owner_or_admin(ws, identity)
+    _require_owner_or_admin(ws, identity, name)
 
     binding = _binding_lib().read_catalog_binding(_catalogs_db(), name)
     if binding is None:
@@ -959,7 +986,7 @@ def put_catalog_binding(
 
     ws = _get_workspace_or_404(_get_firestore_client(), name)
     _require_workspace_has_owner(ws)
-    _require_workspace_owner(ws, identity)
+    _require_workspace_owner(ws, identity, name)
 
     if body.kind not in KNOWN_CATALOG_KINDS:
         raise HTTPException(
@@ -1038,7 +1065,7 @@ def delete_catalog_binding(
     identity, _ = extract_identity_and_scopes_from_claims(claims)
 
     ws = _get_workspace_or_404(_get_firestore_client(), name)
-    _require_workspace_owner(ws, identity)
+    _require_workspace_owner(ws, identity, name)
 
     try:
         removed = _binding_lib().clear_catalog_binding(_catalogs_db(), name)
@@ -1087,7 +1114,7 @@ def sync_catalog_dataset_list(
     """
     identity, _ = extract_identity_and_scopes_from_claims(claims)
     ws = _get_workspace_or_404(_get_firestore_client(), name)
-    _require_owner_or_admin(ws, identity)
+    _require_owner_or_admin(ws, identity, name)
 
     catalogs_db = _catalogs_db()
     binding = _binding_lib().read_catalog_binding(catalogs_db, name)
@@ -1231,7 +1258,7 @@ def test_saved_catalog_connection(
     """
     identity, _ = extract_identity_and_scopes_from_claims(claims)
     ws = _get_workspace_or_404(_get_firestore_client(), name)
-    _require_owner_or_admin(ws, identity)
+    _require_owner_or_admin(ws, identity, name)
     _check_rate_limit(identity)
 
     binding = _binding_lib().read_catalog_binding(_catalogs_db(), name)

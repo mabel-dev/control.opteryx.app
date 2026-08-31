@@ -10,6 +10,8 @@ from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Path, Response, status
 from google.cloud.firestore_v1.base_query import FieldFilter
 
+from opteryx_access import resource_matches
+
 from app.auth.deps import extract_identity_and_scopes_from_claims, require_bearer_token
 from app.core import _get_firestore_client
 from app.docs import docs_metadata
@@ -120,82 +122,105 @@ def _check_age_gate(claims: dict) -> None:
         )
 
 
-def _check_workspace_access(db, workspace: str, identity: str) -> bool:
-    """Check if user has owner/admin access to the workspace.
+def _workspace_policies(db, workspace: str) -> list:
+    """Every stored policy in `workspace`, as `opteryx_access.Policy` objects.
 
-    Access policy documents use a random doc ID; the identity lives in the
-    `principal` field, so this must query by field rather than by doc ID.
+    Read WHOLE rather than filtered to the caller by a Firestore `where`, because
+    the library matches principals by NORMALIZED value: a policy stored before
+    principals were casefolded belongs to the identity it was written for, and an
+    equality query would silently miss it. Workspaces hold a handful of policies,
+    so reading them all costs nothing worth the divergence.
     """
-    try:
-        access_query = (
-            db.collection(workspace)
-            .document("$policies")
-            .collection("access")
-            .where(filter=FieldFilter("principal", "in", [identity, WILDCARD_PRINCIPAL]))
+    from opteryx_access import Policy
+
+    coll = db.collection(workspace).document("$policies").collection("access")
+    policies = []
+    for doc in coll.stream():
+        data = doc.to_dict() or {}
+        policies.append(
+            Policy(
+                principal=data.get("principal", doc.id),
+                role=data.get("role", "reader"),
+                pattern=data.get("pattern", f"{workspace}.*"),
+                policy_id=doc.id,
+                workspace=workspace,
+            )
         )
-        for doc in access_query.stream():
-            role = doc.get("role")
-            if role in ("owner", "admin"):
-                return True
+    return policies
+
+
+def _check_workspace_access(db, workspace: str, identity: str) -> bool:
+    """Whether `identity` may administer anything in this workspace.
+
+    DECIDED BY `opteryx_access`, not here. This service issues the grants the
+    engine enforces, so the two have to agree about which role may administer and
+    what a pattern covers; a second implementation in this file is how they come
+    apart. Three ways it had already drifted:
+
+    - matching was bare `fnmatch`, which is case-SENSITIVE on Linux, while the
+      engine's `resource_matches` casefolds both sides -- so a differently-cased
+      grant was honoured by one and ignored by the other;
+    - the grantable role was hardcoded `owner` rather than derived from
+      `ACTION_ROLES`, so a change to who may GRANT would have moved the engine
+      and left this behind;
+    - `$`-prefixed engine-private patterns were not refused at all.
+
+    Weaker than `_check_pattern_access`: it proves only that SOME administrable
+    grant exists, which is the right question for "may this caller reach the
+    policy endpoints" and the wrong one for "may they change this policy".
+    """
+    from opteryx_access import has_workspace_access
+
+    try:
+        return has_workspace_access(_workspace_policies(db, workspace), identity)
     except Exception as exc:
         logger.debug("Failed to check workspace access: %s %s", type(exc), exc)
-
-    return False
+        return False
 
 
 def _check_workspace_owner_access(db, workspace: str, identity: str) -> bool:
-    """Check if user holds *owner* (not just admin) access to the workspace.
+    """Whether `identity` may export this workspace's effective permissions.
 
-    The effective-permissions export lays out who can reach every dataset in the
-    workspace in a single document -- a bigger blast radius than any one policy
-    mutation, which owner *or* admin can already perform (`_check_workspace_access`).
-    Restricting the export to owner keeps that wider view to the smaller group who
-    already has full authority over the workspace.
+    The export lays out who can reach every dataset in the workspace in a single
+    document -- a wider view than any one policy mutation -- so it is restricted
+    to the group with full authority over the workspace: an administrable grant
+    covering `{workspace}.*` rather than any corner of it.
+
+    Kept distinct from `_check_workspace_access` on purpose. The two converged
+    when `admin` was removed as a data role, but they answer different questions
+    ("may see the policy list" vs "may see the whole access map"), and folding
+    them together would silently widen the export if the first is ever relaxed.
     """
-    try:
-        access_query = (
-            db.collection(workspace)
-            .document("$policies")
-            .collection("access")
-            .where(filter=FieldFilter("principal", "in", [identity, WILDCARD_PRINCIPAL]))
-        )
-        for doc in access_query.stream():
-            if doc.get("role") == "owner":
-                return True
-    except Exception as exc:
-        logger.debug("Failed to check workspace owner access: %s %s", type(exc), exc)
-
-    return False
+    return _check_pattern_access(db, workspace, identity, f"{workspace}.*")
 
 
 def _check_pattern_access(db, workspace: str, identity: str, pattern: str) -> bool:
-    """Check if the identity holds an owner/admin grant that covers `pattern`.
+    """Whether `identity` may grant and revoke access covering `pattern`.
 
-    `_check_workspace_access` only proves owner/admin *somewhere* in the workspace,
-    which lets a grantor who owns e.g. "billing.*" mint owner grants on a completely
-    unrelated pattern like "ops.*" that they have no authority over. Mutating a
-    policy must instead require that the caller's own owner/admin pattern covers
-    (fnmatches) the pattern being granted, updated, or deleted, so authority can't
-    escalate outside the scope the grantor was actually given.
+    DECIDED BY `opteryx_access.can_administer_pattern` -- see
+    `_check_workspace_access` for why the decision does not live here.
+
+    `_check_workspace_access` only proves an administrable grant exists
+    *somewhere* in the workspace, which would let a grantor who owns e.g.
+    "billing.*" mint grants on an unrelated pattern like "ops.*" they have no
+    authority over. Mutating a policy instead requires that the caller's own
+    pattern covers the one being granted, updated, or deleted, so authority
+    cannot escalate outside the scope the grantor was actually given.
+
+    Note the library does NOT treat a wildcard `*` principal as an administrator.
+    That is deliberate, and stricter than the query this replaced: one
+    `*`-principal owner grant would otherwise have made every authenticated user
+    an administrator of the workspace. No such policy exists in production.
     """
     if not pattern:
         return False
+    from opteryx_access import can_administer_pattern
+
     try:
-        access_query = (
-            db.collection(workspace)
-            .document("$policies")
-            .collection("access")
-            .where(filter=FieldFilter("principal", "in", [identity, WILDCARD_PRINCIPAL]))
-        )
-        for doc in access_query.stream():
-            role = doc.get("role")
-            granted_pattern = doc.get("pattern")
-            if role in ("owner", "admin") and granted_pattern and fnmatch.fnmatch(pattern, granted_pattern):
-                return True
+        return can_administer_pattern(_workspace_policies(db, workspace), identity, pattern)
     except Exception as exc:
         logger.debug("Failed to check pattern access: %s %s", type(exc), exc)
-
-    return False
+        return False
 
 
 # Privilege order, highest first -- derived from ROLES so the ranking cannot
@@ -475,16 +500,28 @@ def list_workspace_policies(
         )
     
     # Query access policies stored under $policies/access
+    #
+    # SCOPED TO WHAT THE CALLER ADMINISTERS, matching the mutation paths. Holding
+    # owner *somewhere* in a workspace is enough to reach this endpoint, but it is
+    # not enough to see all of it: an owner of `ws.billing.*` could otherwise
+    # enumerate every grant in `ws` -- principals, roles and patterns for
+    # collections they have no authority over -- while `_check_pattern_access`
+    # correctly refuses to let them CHANGE any of it. Read and write now answer
+    # the same question, so the listing shows exactly the grants this caller could
+    # act on.
     policies = []
     try:
         coll = db.collection(workspace).document("$policies").collection("access")
         for doc in coll.stream():
             data = doc.to_dict() or {}
+            pattern = data.get("pattern", f"{workspace}.*")
+            if not _check_pattern_access(db, workspace, identity, pattern):
+                continue
             policies.append(
                 PolicyInfo(
                     identity=data.get("principal", doc.id),
                     role=data.get("role", "reader"),
-                    pattern=data.get("pattern", f"{workspace}.*"),
+                    pattern=pattern,
                     policy=doc.id,
                 )
             )
@@ -571,7 +608,12 @@ def export_effective_permissions(
         for doc in policy_docs:
             data = doc.to_dict() or {}
             pattern = data.get("pattern")
-            if not pattern or not fnmatch.fnmatch(resource, pattern):
+            # `resource_matches`, not bare fnmatch: this export claims to say who
+            # can reach each dataset, so it has to answer with the SAME matcher
+            # the engine enforces with. Raw fnmatch is case-sensitive on Linux,
+            # so a differently-cased grant would have been honoured at query time
+            # and omitted from the very report used to audit it.
+            if not pattern or not resource_matches(resource, pattern):
                 continue
             writer.writerow(
                 [
@@ -644,11 +686,22 @@ def get_policy(
             )
 
         data = policy_doc.to_dict() or {}
+        pattern = data.get("pattern", f"{workspace}.*")
+
+        # Scoped as the listing above is, and for the same reason. 404 rather than
+        # 403: to a caller with no authority over this pattern, a policy they may
+        # not read is indistinguishable from one that does not exist -- answering
+        # 403 would confirm the grant exists and let the endpoint be walked by id.
+        if not _check_pattern_access(db, workspace, identity, pattern):
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="policy not found",
+            )
 
         return PolicyDetail(
             principal=Principal(identity=data.get("principal", policy_id)),
             role=data.get("role", "reader"),
-            pattern=data.get("pattern", f"{workspace}.*"),
+            pattern=pattern,
             created_at=_format_timestamp(data.get("created_at")),
             updated_at=_format_timestamp(data.get("updated_at")),
             updated_by=Principal(identity=data.get("updated_by", identity)) if data.get("updated_by") else None,
@@ -879,6 +932,7 @@ def create_genesis_policies(
         except ValueError as exc:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
+
     access_coll = db.collection(workspace).document("$policies").collection("access")
 
     # Guard against this being called on a workspace that already has policies --
@@ -901,6 +955,32 @@ def create_genesis_policies(
             status_code=status.HTTP_409_CONFLICT,
             detail="workspace already has access policies; genesis can only bootstrap a brand-new workspace",
         )
+
+    # Every GRANTEE must exist and be usable, exactly as the ordinary create path
+    # requires. Genesis skipped this, so a typo'd, deleted or invented identity
+    # could be written in as a workspace OWNER -- a grant nobody can ever
+    # authenticate as, and (because a trigger's runs-as is not checked for
+    # existence either) a ready-made pin for standing work that resolves to no
+    # policies at all. The wildcard is exempt: it names every user, not an account.
+    #
+    # Deliberately AFTER the 409 above, and before any write: a caller who may
+    # not bootstrap this workspace should not be able to use the grantee check as
+    # an oracle for which usernames exist, and a bad identity partway through the
+    # list must not leave a half-bootstrapped workspace behind.
+    for grant in request.grants:
+        if grant.identity == WILDCARD_PRINCIPAL:
+            continue
+        user_record = _lookup_user_record(grant.identity)
+        if user_record is None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"no user with that name was found: {grant.identity!r}",
+            )
+        if user_record.get("status", "active") != "active":
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"user is currently blocked from receiving new access: {grant.identity!r}",
+            )
 
     # No self-grant check and no _find_policy_conflict call here, unlike
     # create_policy -- both exist to stop a peer who already holds some authority

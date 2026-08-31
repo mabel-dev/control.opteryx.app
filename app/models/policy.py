@@ -11,7 +11,14 @@ from pydantic import model_validator
 # routes validate against this, `_ROLE_RANK` orders by it, and it is published
 # in the OpenAPI schema so the docs site can list the values without anyone
 # restating them in prose on every field.
-ROLES = ("owner", "admin", "writer", "reader")
+# These are DATA roles, and the list must match `opteryx_access.roles.ROLES` --
+# the library the engine actually enforces. There is deliberately no `admin`:
+# `admin` is a BILLING role, and was never a data role the engine could honour.
+# Storing it here made it grantable and token-embeddable while `ACTION_ROLES`
+# had no entry for it, so an `admin` grant conferred nothing at the data plane
+# -- not even READ -- while control still treated it as owner-equivalent for
+# administering policy. One grant, two answers, depending which surface asked.
+ROLES = ("owner", "writer", "reader")
 
 # Schema metadata only -- the fields stay `str`, so an invalid role is still
 # rejected by the routes with a 400 naming the valid values, rather than by

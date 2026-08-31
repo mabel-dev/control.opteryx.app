@@ -46,11 +46,26 @@ def _matches(data, field_path, op_string, value):
     raise NotImplementedError(f"fake Firestore does not support op {op_string!r}")
 
 
+def _unpack_where(field_path, op_string, value, filter):
+    """Accept BOTH `where` call styles the real client supports.
+
+    Positional `(field_path, op_string, value)` is the legacy form; the modern
+    one is `where(filter=FieldFilter(path, op, value))`. Production code uses
+    both -- the access routes moved to `FieldFilter` while these routes did not
+    -- so a fake that understood only one silently failed every query written in
+    the other style, and did it by returning nothing rather than by raising.
+    """
+    if filter is not None:
+        return filter.field_path, filter.op_string, filter.value
+    return field_path, op_string, value
+
+
 class FakeQuery:
     def __init__(self, docs):
         self._docs = list(docs)
 
-    def where(self, field_path, op_string, value):
+    def where(self, field_path=None, op_string=None, value=None, filter=None):
+        field_path, op_string, value = _unpack_where(field_path, op_string, value, filter)
         return FakeQuery(
             [d for d in self._docs if _matches(d._data or {}, field_path, op_string, value)]
         )
@@ -142,7 +157,8 @@ class FakeCollectionRef:
                 docs.append(FakeDocSnapshot(doc_id, data, FakeDocumentRef(self._store, full_path)))
         return docs
 
-    def where(self, field_path, op_string, value):
+    def where(self, field_path=None, op_string=None, value=None, filter=None):
+        field_path, op_string, value = _unpack_where(field_path, op_string, value, filter)
         return FakeQuery(self._direct_children()).where(field_path, op_string, value)
 
     def order_by(self, field_path, direction="ASCENDING"):
