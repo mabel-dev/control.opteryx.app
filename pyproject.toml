@@ -21,8 +21,8 @@ dependencies = [
     # pattern covers and which role may administer it - deciding that here in
     # parallel is how they drift.
     "opteryx-access>=0.2.8",
-    "opteryx-catalog[kms]>=0.4.138,<0.5",
-    "opteryx-core>=0.9.97,<0.10",
+    "opteryx-catalog[kms]>=0.4.139,<0.5",
+    "opteryx-core>=0.9.98,<0.10",
     "opteryx-iceberg>=0.1.2,<0.2",
     "python-jose[cryptography]==3.5.0",
     "python-multipart==0.0.32",
