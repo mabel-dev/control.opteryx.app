@@ -138,22 +138,54 @@ def new_notification_doc(
     }
 
 
-def create(client_id: str, **fields: Any) -> Dict[str, Any]:
+def create(
+    client_id: str, notification_id: Optional[str] = None, **fields: Any
+) -> Dict[str, Any]:
     """Write one notification for `client_id` and return it with its id.
 
     In-process callers (a grant change, an account creation) should reach this
     function rather than the HTTP route: the route exists for the services that
     are not this one.
-    """
-    doc = new_notification_doc(**fields)
-    notification_id = uuid.uuid4().hex
 
+    `notification_id` is the IDEMPOTENCY KEY, and it is what makes this route
+    safe to retry. Producers reach it through Cloud Tasks, which retries any
+    non-2xx - so a request that lands, writes the document, and then loses its
+    response is sent again, and with a server-generated id that put a second
+    identical bell in the feed. Supplying the id makes the retry address the
+    document it already wrote.
+
+    A repeat is a NO-OP, not an overwrite: the stored document is returned
+    untouched. Overwriting would resurrect a notification the reader had already
+    read or dismissed between the two attempts, which is the same defect from
+    the other end. `created` in the result says which happened.
+
+    Read-then-write rather than a transaction. The window is between a producer's
+    own retries, which Cloud Tasks serialises per queue, and the cost of losing
+    that race is the duplicate this exists to avoid rather than anything worse.
+
+    Distinct from `dedupe_key`, which is still unused: that is for collapsing one
+    event addressed to many recipients (design doc §9). This identifies ONE
+    document in ONE feed.
+    """
     db = _get_firestore_client()
+
+    if notification_id is not None:
+        existing = notification_ref(db, client_id, notification_id).get()
+        if existing.exists:
+            logger.info(
+                f"notification already present, not rewritten - "
+                f"client_id={client_id} id={notification_id}"
+            )
+            return {"id": notification_id, "created": False, **(existing.to_dict() or {})}
+    else:
+        notification_id = uuid.uuid4().hex
+
+    doc = new_notification_doc(**fields)
     notification_ref(db, client_id, notification_id).set(doc)
     _prune(db, client_id)
 
     logger.info(f"notification created - client_id={client_id} kind={doc['kind']}")
-    return {"id": notification_id, **doc}
+    return {"id": notification_id, "created": True, **doc}
 
 
 def list_for(client_id: str, limit: int = 50) -> Dict[str, Any]:

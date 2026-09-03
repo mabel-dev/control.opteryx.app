@@ -123,6 +123,67 @@ def test_transient_kinds_expire_sooner_than_account_events():
 # ------------------------------------------------------------------- write
 
 
+def test_a_retried_create_does_not_add_a_second_bell(db):
+    """The reason the idempotency key exists. Producers reach this route through
+    Cloud Tasks, which retries any non-2xx - so a request that lands, writes, and
+    loses its response is sent again with the same body."""
+    first = _create(ALICE, id="a1b2c3d4e5f60718", title="Task rollup failed")
+    second = _create(ALICE, id="a1b2c3d4e5f60718", title="Task rollup failed")
+
+    assert first.status_code == 201
+    assert second.status_code == 201
+    assert first.json()["id"] == second.json()["id"]
+    assert first.json()["status"] == "created"
+    assert second.json()["status"] == "duplicate"
+    assert len(_feed(db, ALICE)) == 1
+
+
+def test_a_retry_does_not_resurrect_a_notification_already_read(db):
+    """A no-op, not an overwrite. Rewriting the document would clear `read_at`
+    for a bell the reader had already dealt with between the two attempts -
+    the same defect from the other end."""
+    _create(ALICE, id="a1b2c3d4e5f60718")
+    notification_id = next(iter(_feed(db, ALICE)))
+    _feed(db, ALICE)[notification_id]["read_at"] = 12345
+
+    _create(ALICE, id="a1b2c3d4e5f60718")
+
+    assert _feed(db, ALICE)[notification_id]["read_at"] == 12345
+
+
+def test_two_different_ids_are_two_notifications(db):
+    _create(ALICE, id="a1b2c3d4e5f60718")
+    _create(ALICE, id="ffffffffffffffff")
+
+    assert len(_feed(db, ALICE)) == 2
+
+
+def test_the_same_id_in_another_feed_is_a_different_notification(db):
+    """The key identifies one document in ONE feed - the path is still the
+    authorization model."""
+    _create(ALICE, id="a1b2c3d4e5f60718")
+    _create(BOB, id="a1b2c3d4e5f60718")
+
+    assert len(_feed(db, ALICE)) == 1
+    assert len(_feed(db, BOB)) == 1
+
+
+def test_without_an_id_every_create_is_a_new_notification(db):
+    """Unchanged behaviour for a producer that does not retry."""
+    _create(ALICE)
+    _create(ALICE)
+
+    assert len(_feed(db, ALICE)) == 2
+
+
+@pytest.mark.parametrize("bad", ["short", "has/slash", "..", "x" * 65, ""])
+def test_a_malformed_idempotency_key_is_refused(db, bad):
+    """Rejected rather than sanitised: an id this service quietly rewrote would
+    no longer be the one the producer retries with."""
+    assert _create(ALICE, id=bad).status_code == 422
+    assert _feed(db, ALICE) == {}
+
+
 def test_create_requires_admin_token(db):
     response = client.post(
         "/v1/internal/notifications",

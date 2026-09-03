@@ -51,6 +51,13 @@ _MAX_LIMIT = 100
 # malformed recipient gets the field named back at it.
 _CLIENT_ID_PATTERN = r"^[a-zA-Z][a-zA-Z0-9_-]{3,31}$"
 
+# The optional idempotency key a producer supplies as the notification's id.
+# Constrained to what is safe as a Firestore document id and long enough not to
+# collide by accident - a uuid4 hex is 32. Rejected rather than sanitised: an id
+# this service quietly rewrote would no longer be the one the producer retries
+# with, which defeats the whole point of accepting one.
+_NOTIFICATION_ID_PATTERN = r"^[A-Za-z0-9_-]{8,64}$"
+
 
 class NotificationCreate(BaseModel):
     """One notification, addressed to one principal.
@@ -63,6 +70,11 @@ class NotificationCreate(BaseModel):
     """
 
     client_id: str = Field(..., pattern=_CLIENT_ID_PATTERN)
+    # The idempotency key. Optional: a producer that posts once and does not
+    # retry needs none, and omitting it keeps the previous behaviour exactly.
+    # Supplying it makes a retry address the document the first attempt wrote,
+    # instead of adding a second identical bell to someone's feed.
+    id: Optional[str] = Field(None, pattern=_NOTIFICATION_ID_PATTERN)
     kind: str = Field(..., min_length=1, max_length=64)
     title: str = Field(..., min_length=1, max_length=200)
     body: str = Field("", max_length=2000)
@@ -139,13 +151,17 @@ def dismiss_notification(
     **docs_metadata(
         public=False,
         summary="Create a notification",
-        description="Service-to-service. Writes one notification into one principal's feed.",
+        description=(
+            "Service-to-service. Writes one notification into one principal's feed. "
+            "Send `id` as an idempotency key to make retries safe."
+        ),
     ),
 )
 def create_notification(payload: NotificationCreate):
     try:
         created = notifications.create(
             payload.client_id,
+            notification_id=payload.id,
             kind=payload.kind,
             title=payload.title,
             body=payload.body,
@@ -158,4 +174,10 @@ def create_notification(payload: NotificationCreate):
         # to fix, so say which field rather than returning a generic 400.
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
 
-    return {"id": created["id"], "status": "created"}
+    # 201 either way: a retry that finds its own earlier write is a success, and
+    # anything else would have Cloud Tasks retry a request that already landed.
+    # The body says which, for a producer that wants to know.
+    return {
+        "id": created["id"],
+        "status": "created" if created.get("created", True) else "duplicate",
+    }
