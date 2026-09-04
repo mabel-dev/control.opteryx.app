@@ -194,7 +194,7 @@ def invite_member(
     if not invitee_email:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="email required")
 
-    db = _get_firestore_client()
+    db = _get_firestore_client(database=get_config("ACCOUNTS_FIRESTORE_DATABASE", "(default)"))
     account = _get_account(db, account_id)
     _require_billing_admin(db, account_id, caller_identity)
 
@@ -258,7 +258,7 @@ def list_members(
     """
     caller_identity, _ = extract_identity_and_scopes_from_claims(claims)
 
-    db = _get_firestore_client()
+    db = _get_firestore_client(database=get_config("ACCOUNTS_FIRESTORE_DATABASE", "(default)"))
     _get_account(db, account_id)
     _require_active_member(db, account_id, caller_identity)
 
@@ -299,7 +299,7 @@ def accept_invite(
             status_code=status.HTTP_403_FORBIDDEN, detail="can only accept your own invitation"
         )
 
-    db = _get_firestore_client()
+    db = _get_firestore_client(database=get_config("ACCOUNTS_FIRESTORE_DATABASE", "(default)"))
     account = _get_account(db, account_id)
 
     member = _get_membership(db, account_id, identity)
@@ -399,7 +399,7 @@ def remove_member(
     """
     caller_identity, _ = extract_identity_and_scopes_from_claims(claims)
 
-    db = _get_firestore_client()
+    db = _get_firestore_client(database=get_config("ACCOUNTS_FIRESTORE_DATABASE", "(default)"))
     _get_account(db, account_id)
 
     target = _get_membership(db, account_id, identity)
@@ -467,7 +467,7 @@ def update_member_role(
             detail=f"role must be one of {sorted(VALID_ROLES)}",
         )
 
-    db = _get_firestore_client()
+    db = _get_firestore_client(database=get_config("ACCOUNTS_FIRESTORE_DATABASE", "(default)"))
     _get_account(db, account_id)
     _require_billing_admin(db, account_id, caller_identity)
 

@@ -39,6 +39,7 @@ from app.billing_accounts import member_is_person
 from app.billing_accounts import new_account_doc
 from app.billing_accounts import new_genesis_member_doc
 from app.core import _get_firestore_client
+from opteryx_shared_services.config import get_config
 from app.workspaces import WORKSPACES_COLLECTION
 
 router = APIRouter(tags=["Accounts"])
@@ -100,7 +101,7 @@ def create_account(
     `new_genesis_member_doc`'s docstring for why.
     """
     identity, _ = extract_identity_and_scopes_from_claims(claims)
-    db = _get_firestore_client()
+    db = _get_firestore_client(database=get_config("ACCOUNTS_FIRESTORE_DATABASE", "(default)"))
 
     # Membership is exclusive (api-v2.md: "a user belongs to at most one
     # billing account"). Since the creator becomes an active member of the
@@ -131,7 +132,7 @@ def list_accounts(claims: Dict[str, Any] = Depends(require_bearer_token)) -> Lis
     collapsed to a single object.
     """
     identity, _ = extract_identity_and_scopes_from_claims(claims)
-    db = _get_firestore_client()
+    db = _get_firestore_client(database=get_config("ACCOUNTS_FIRESTORE_DATABASE", "(default)"))
 
     query = (
         db.collection_group(MEMBERS_SUBCOLLECTION)
@@ -162,7 +163,7 @@ def get_account(account_id: str, claims: Dict[str, Any] = Depends(require_bearer
     happens to know or guess an account id.
     """
     identity, _ = extract_identity_and_scopes_from_claims(claims)
-    db = _get_firestore_client()
+    db = _get_firestore_client(database=get_config("ACCOUNTS_FIRESTORE_DATABASE", "(default)"))
     snap = _account_ref(db, account_id).get()
     if not snap.exists:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Account not found")
@@ -180,7 +181,7 @@ def update_account(
     billing_admins of the account may update it.
     """
     identity, _ = extract_identity_and_scopes_from_claims(claims)
-    db = _get_firestore_client()
+    db = _get_firestore_client(database=get_config("ACCOUNTS_FIRESTORE_DATABASE", "(default)"))
 
     account_ref = _account_ref(db, account_id)
     snap = account_ref.get()
@@ -206,7 +207,7 @@ def delete_account(account_id: str, claims: Dict[str, Any] = Depends(require_bea
     members" state should exist afterward.
     """
     identity, _ = extract_identity_and_scopes_from_claims(claims)
-    db = _get_firestore_client()
+    db = _get_firestore_client(database=get_config("ACCOUNTS_FIRESTORE_DATABASE", "(default)"))
 
     account_ref = _account_ref(db, account_id)
     snap = account_ref.get()
@@ -215,8 +216,12 @@ def delete_account(account_id: str, claims: Dict[str, Any] = Depends(require_bea
 
     _require_billing_admin(db, account_id, identity)
 
+    # `workspaces` is a different service's collection and stays on the
+    # default database even once `accounts` (billing_accounts/clients) moves
+    # off it - a separate client, not `db` above, answers this check.
     referencing = (
-        db.collection(WORKSPACES_COLLECTION)
+        _get_firestore_client()
+        .collection(WORKSPACES_COLLECTION)
         .where("billing_account", "==", account_id)
         .limit(1)
     )

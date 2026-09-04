@@ -61,18 +61,10 @@ ITEMS = "items"
 # first, so an unread backlog survives a burst of read noise.
 MAX_PER_USER = 200
 
-# Default lifetimes. Account and access events are worth keeping around long
-# enough to answer "when did I get this?"; a finished-query notice is stale
-# within the week. A Firestore TTL policy on `expires_at` does the deleting,
-# so nothing here has to run a cleanup job.
-_DEFAULT_TTL_MS = {
-    "account.created": 90 * 24 * 60 * 60 * 1000,
-    "grant.added": 90 * 24 * 60 * 60 * 1000,
-    "grant.revoked": 90 * 24 * 60 * 60 * 1000,
-    "export.finished": 7 * 24 * 60 * 60 * 1000,
-    "query.finished": 7 * 24 * 60 * 60 * 1000,
-}
-_FALLBACK_TTL_MS = 30 * 24 * 60 * 60 * 1000
+# Every notification lives for a week regardless of kind. A Firestore TTL
+# policy on `expires_at` does the deleting, so nothing here has to run a
+# cleanup job - see `gcloud firestore fields ttls update` in the deploy notes.
+_TTL_MS = 7 * 24 * 60 * 60 * 1000
 
 SEVERITIES = ("info", "action")
 
@@ -119,7 +111,6 @@ def new_notification_doc(
         raise ValueError(f"severity must be one of {SEVERITIES}, got {severity!r}")
 
     created = now_ms if now_ms is not None else _now_ms()
-    ttl = _DEFAULT_TTL_MS.get(kind, _FALLBACK_TTL_MS)
 
     return {
         "kind": kind,
@@ -132,7 +123,7 @@ def new_notification_doc(
         "created_at": created,
         "read_at": None,
         "dismissed_at": None,
-        "expires_at": expires_at if expires_at is not None else created + ttl,
+        "expires_at": expires_at if expires_at is not None else created + _TTL_MS,
         # Reserved for group fan-out; see the module docstring.
         "dedupe_key": dedupe_key,
     }

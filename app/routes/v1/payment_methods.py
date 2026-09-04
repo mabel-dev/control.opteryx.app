@@ -71,6 +71,7 @@ from app.billing_accounts import _member_ref
 from app.billing_accounts import member_is_person
 from app.billing_accounts import new_payment_method
 from app.core import _get_firestore_client
+from opteryx_shared_services.config import get_config
 from opteryx_shared_services.logging import get_logger
 
 logger = get_logger()
@@ -154,7 +155,7 @@ def attach_payment_method(
     Stripe's side so it isn't left orphaned there.
     """
     identity, _ = extract_identity_and_scopes_from_claims(claims)
-    db = _get_firestore_client()
+    db = _get_firestore_client(database=get_config("ACCOUNTS_FIRESTORE_DATABASE", "(default)"))
     account = _get_account_or_404(db, account_id)
     _require_active_member(db, account_id, identity)
 
@@ -205,7 +206,7 @@ def get_payment_method(
     free-tier state elsewhere in this design.
     """
     identity, _ = extract_identity_and_scopes_from_claims(claims)
-    db = _get_firestore_client()
+    db = _get_firestore_client(database=get_config("ACCOUNTS_FIRESTORE_DATABASE", "(default)"))
     account = _get_account_or_404(db, account_id)
     _require_active_member(db, account_id, identity)
     return account.get("payment_method")
@@ -219,7 +220,7 @@ def detach_payment_method(
     """Detach the account's payment method, if any. Idempotent - detaching
     when nothing is attached is a no-op 204, not an error."""
     identity, _ = extract_identity_and_scopes_from_claims(claims)
-    db = _get_firestore_client()
+    db = _get_firestore_client(database=get_config("ACCOUNTS_FIRESTORE_DATABASE", "(default)"))
     account = _get_account_or_404(db, account_id)
     _require_active_member(db, account_id, identity)
 
@@ -253,7 +254,7 @@ def create_payment(
     successful response; a Stripe failure surfaces as 402.
     """
     identity, _ = extract_identity_and_scopes_from_claims(claims)
-    db = _get_firestore_client()
+    db = _get_firestore_client(database=get_config("ACCOUNTS_FIRESTORE_DATABASE", "(default)"))
     account = _get_account_or_404(db, account_id)
     _require_active_member(db, account_id, identity)
 

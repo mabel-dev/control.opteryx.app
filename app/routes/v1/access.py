@@ -31,6 +31,7 @@ from google.cloud.firestore_v1.base_query import FieldFilter
 
 from app.auth.deps import extract_identity_and_scopes_from_claims, require_bearer_token
 from app.core import _get_firestore_client
+from opteryx_shared_services.config import get_config
 from opteryx_shared_services.logging import get_logger
 from app.models.policy import (
     ROLES,
@@ -231,7 +232,12 @@ def _lookup_user_record(identity: str) -> Optional[dict]:
 
     Returns the record's fields as a dict, or None if no match exists.
     """
-    db = _get_firestore_client(database="(default)")
+    # `ACCOUNTS_FIRESTORE_DATABASE` (default `"(default)"`, today's database)
+    # is where authenticate.opteryx's `clients` root - and this collection's
+    # legacy `auth_clients`/`identities` fallbacks - actually live. Reading it
+    # here rather than hard-coding "(default)" means a future move of that
+    # collection to its own database is a config flip, not a code change.
+    db = _get_firestore_client(database=get_config("ACCOUNTS_FIRESTORE_DATABASE", "(default)"))
 
     doc = db.collection("clients").document(identity).get()
     if doc.exists:

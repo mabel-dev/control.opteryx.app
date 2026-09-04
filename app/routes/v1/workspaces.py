@@ -51,6 +51,7 @@ from app.billing_accounts import _account_ref
 from app.billing_accounts import _member_ref
 from app.billing_accounts import member_is_person
 from app.core import _get_firestore_client
+from opteryx_shared_services.config import get_config
 from opteryx_shared_services.logging import get_logger
 from app.models.policy import GenesisGrant
 from app.models.policy import GenesisGrantRequest
@@ -358,14 +359,19 @@ def create_workspace(
     # forward and nothing left to guard: `require_bearer_token` has already
     # established the caller's identity by this point.
 
-    db = _get_firestore_client()
-    account_snap = _account_ref(db, body.billing_account).get()
+    accounts_db = _get_firestore_client(database=get_config("ACCOUNTS_FIRESTORE_DATABASE", "(default)"))
+    account_snap = _account_ref(accounts_db, body.billing_account).get()
     if not account_snap.exists:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="billing account not found"
         )
-    _require_billing_admin(db, body.billing_account, identity)
+    _require_billing_admin(accounts_db, body.billing_account, identity)
 
+    # `workspaces/{name}` is this service's own record (see the docstring
+    # above) and stays on the default database even once `accounts`
+    # (billing_accounts/clients) moves off it - the rollback helper below
+    # only ever touches this same collection, so `db` covers it too.
+    db = _get_firestore_client()
     ws_ref = _workspace_ref(db, name)
     existing_snap = ws_ref.get()
     existing = existing_snap.to_dict() if existing_snap.exists else None
@@ -626,14 +632,17 @@ def list_account_workspaces(
     """
     identity, _ = extract_identity_and_scopes_from_claims(claims)
 
-    db = _get_firestore_client()
-    account_snap = _account_ref(db, account_id).get()
+    accounts_db = _get_firestore_client(database=get_config("ACCOUNTS_FIRESTORE_DATABASE", "(default)"))
+    account_snap = _account_ref(accounts_db, account_id).get()
     if not account_snap.exists:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="billing account not found"
         )
-    _require_active_account_member(db, account_id, identity)
+    _require_active_account_member(accounts_db, account_id, identity)
 
+    # `workspaces/{name}` is this service's own record and stays on the
+    # default database even once `accounts` (billing_accounts/clients) moves.
+    db = _get_firestore_client()
     results: List[dict] = []
     query = _workspaces_collection(db).where("billing_account", "==", account_id)
     for snap in query.stream():

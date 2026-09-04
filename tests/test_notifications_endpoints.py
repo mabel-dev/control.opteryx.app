@@ -112,12 +112,12 @@ def test_document_rejects_unknown_severity():
         notifications.new_notification_doc(kind="k", title="t", severity="loud")
 
 
-def test_transient_kinds_expire_sooner_than_account_events():
+def test_all_kinds_share_the_same_ttl():
     from app import notifications
 
     account = notifications.new_notification_doc(kind="account.created", title="t", now_ms=0)
     transient = notifications.new_notification_doc(kind="query.finished", title="t", now_ms=0)
-    assert transient["expires_at"] < account["expires_at"]
+    assert transient["expires_at"] == account["expires_at"] == notifications._TTL_MS
 
 
 # ------------------------------------------------------------------- write

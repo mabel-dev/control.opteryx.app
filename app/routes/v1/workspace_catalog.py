@@ -1213,7 +1213,10 @@ def test_draft_catalog_connection(
     came from us or from them.
     """
     identity, _ = extract_identity_and_scopes_from_claims(claims)
-    _require_active_account_member_anywhere(_get_firestore_client(), identity)
+    _require_active_account_member_anywhere(
+        _get_firestore_client(database=get_config("ACCOUNTS_FIRESTORE_DATABASE", "(default)")),
+        identity,
+    )
     _check_rate_limit(identity)
 
     if body.auth.mode not in AUTH_MODES:

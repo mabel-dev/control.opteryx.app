@@ -40,6 +40,7 @@ from app.billing_accounts import find_existing_membership
 from app.billing_accounts import new_service_account_member_doc
 from app.billing_accounts import service_account_limit
 from app.core import _get_firestore_client
+from opteryx_shared_services.config import get_config
 from opteryx_shared_services.logging import get_logger
 from app.routes.v1.members import _get_account
 from app.routes.v1.members import _get_membership
@@ -77,7 +78,7 @@ def list_service_accounts(
     """
     caller_identity, _ = extract_identity_and_scopes_from_claims(claims)
 
-    db = _get_firestore_client()
+    db = _get_firestore_client(database=get_config("ACCOUNTS_FIRESTORE_DATABASE", "(default)"))
     account = _get_account(db, account_id)
     _require_active_member(db, account_id, caller_identity)
 
@@ -117,7 +118,7 @@ def add_service_account(
     if not identity:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="identity required")
 
-    db = _get_firestore_client()
+    db = _get_firestore_client(database=get_config("ACCOUNTS_FIRESTORE_DATABASE", "(default)"))
     account = _get_account(db, account_id)
     _require_active_member(db, account_id, caller_identity)
 
@@ -180,7 +181,7 @@ def remove_service_account(
     """
     caller_identity, _ = extract_identity_and_scopes_from_claims(claims)
 
-    db = _get_firestore_client()
+    db = _get_firestore_client(database=get_config("ACCOUNTS_FIRESTORE_DATABASE", "(default)"))
     account = _get_account(db, account_id)
     _require_active_member(db, account_id, caller_identity)
 

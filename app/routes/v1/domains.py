@@ -39,6 +39,7 @@ from app.billing_accounts import _account_ref
 from app.billing_accounts import _member_ref
 from app.core import _get_firestore_client
 from app.idp_policy import DOMAINS_SUBCOLLECTION
+from opteryx_shared_services.config import get_config
 from opteryx_shared_services.logging import get_logger
 
 logger = get_logger()
@@ -190,7 +191,7 @@ def list_domains(
 ) -> dict:
     """List claimed domains and their verification state."""
     identity, _ = extract_identity_and_scopes_from_claims(claims)
-    db = _get_firestore_client()
+    db = _get_firestore_client(database=get_config("ACCOUNTS_FIRESTORE_DATABASE", "(default)"))
     _get_account_or_404(db, account_id)
     _require_billing_admin(db, account_id, identity)
 
@@ -215,7 +216,7 @@ def claim_domain(
     """
     identity, _ = extract_identity_and_scopes_from_claims(claims)
     domain = _normalize_domain(body.domain)
-    db = _get_firestore_client()
+    db = _get_firestore_client(database=get_config("ACCOUNTS_FIRESTORE_DATABASE", "(default)"))
     _get_account_or_404(db, account_id)
     _require_billing_admin(db, account_id, identity)
 
@@ -266,7 +267,7 @@ def verify_domain(
     """
     identity, _ = extract_identity_and_scopes_from_claims(claims)
     domain = _normalize_domain(domain)
-    db = _get_firestore_client()
+    db = _get_firestore_client(database=get_config("ACCOUNTS_FIRESTORE_DATABASE", "(default)"))
     _get_account_or_404(db, account_id)
     _require_billing_admin(db, account_id, identity)
 
@@ -349,7 +350,7 @@ def release_domain(
     """
     identity, _ = extract_identity_and_scopes_from_claims(claims)
     domain = _normalize_domain(domain)
-    db = _get_firestore_client()
+    db = _get_firestore_client(database=get_config("ACCOUNTS_FIRESTORE_DATABASE", "(default)"))
     _get_account_or_404(db, account_id)
     _require_billing_admin(db, account_id, identity)
 
