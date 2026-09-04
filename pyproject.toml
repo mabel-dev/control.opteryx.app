@@ -12,18 +12,13 @@ dependencies = [
     "cryptography==50.0.0",
     "dnspython==2.8.0",
     "fastapi==0.141.1",
-    # config, logging, preflight and audit.
-    "opteryx-shared-services[web,secrets]>=0.2.2",
     "google-cloud-firestore==2.28.1",
     "google-cloud-secret-manager==2.30.0",
-    # The one implementation of "may this identity do this here". This service
-    # ISSUES the grants the engine enforces, so the two must agree about what a
-    # pattern covers and which role may administer it - deciding that here in
-    # parallel is how they drift.
-    "opteryx-access>=0.2.8",
-    "opteryx-catalog[kms]>=0.4.139,<0.5",
-    "opteryx-core>=0.9.98,<0.10",
-    "opteryx-iceberg>=0.1.2,<0.2",
+    "opteryx-catalog[kms]>=0.4.141",
+    "opteryx-shared-services[web,storage,secrets]>=0.2.2",
+    "opteryx-core>=0.9.99",
+    "opteryx-access>=0.2.12",
+    "opteryx-iceberg>=0.1.9",
     "python-jose[cryptography]==3.5.0",
     "python-multipart==0.0.32",
     "requests==2.34.2",
