@@ -214,6 +214,15 @@ CATALOG_KINDS = [
 # Derived, never written twice. `workspace_catalog.py` imports this.
 KNOWN_CATALOG_KINDS = tuple(entry["kind"] for entry in CATALOG_KINDS)
 
+# Also derived: the auth modes each kind actually offers. A binding request is
+# validated against THIS, not the global list of modes that exist somewhere.
+# Iceberg offers both, so the distinction never mattered until postgres - which
+# has no ambient form - arrived: an ambient postgres binding would pass a global
+# check, be written with no password, and fail at query time in the worker.
+AUTH_MODES_BY_KIND = {
+    entry["kind"]: tuple(mode["mode"] for mode in entry["auth_modes"]) for entry in CATALOG_KINDS
+}
+
 
 # ---------------------------------------------------------------------------
 # Capability probes. Each answers False rather than raising - see the module

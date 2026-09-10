@@ -1626,3 +1626,26 @@ def test_postgres_probe_lists_schemas_and_is_conclusive(monkeypatch):
     assert seen["connection"]["user"] == "reader"
     assert seen["connection"]["sslmode"] == "require"
     assert "pg_namespace" in seen["sql"]
+
+
+def test_auth_mode_must_be_one_the_kind_offers():
+    """AUTH_MODES lists every mode that exists; AUTH_MODES_BY_KIND lists what
+    each kind OFFERS. Postgres has no ambient form (it authenticates with a
+    password), so an ambient postgres binding is refused here - not written
+    without a credential to fail in the worker at the first query."""
+    from fastapi import HTTPException
+
+    from app.routes.v1.catalog_kinds import AUTH_MODES_BY_KIND
+
+    assert AUTH_MODES_BY_KIND["iceberg"] == ("ambient", "stored")
+    assert AUTH_MODES_BY_KIND["postgres"] == ("stored",)
+
+    body = route_module.CatalogBindingRequest(
+        kind="postgres",
+        config={"host": "db.example.com", "dbname": "app", "user": "reader"},
+        auth=route_module.CatalogAuthRequest(mode="ambient"),
+    )
+    with pytest.raises(HTTPException) as caught:
+        route_module.validate_and_write_binding("ws", body, "justin")
+    assert caught.value.status_code == 400
+    assert "does not support auth mode 'ambient'" in caught.value.detail

@@ -93,6 +93,7 @@ from app.catalog_probe import probe
 from app.core import _get_firestore_client
 from opteryx_shared_services.config import get_config
 from opteryx_shared_services.logging import get_logger
+from app.routes.v1.catalog_kinds import AUTH_MODES_BY_KIND
 from app.routes.v1.catalog_kinds import KNOWN_CATALOG_KINDS
 from app.workspaces import _catalog_database
 from app.workspaces import _workspace_ref
@@ -978,6 +979,20 @@ def validate_and_write_binding(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"unknown auth mode {body.auth.mode!r}, must be one of {sorted(AUTH_MODES)}",
         )
+    # The mode must be one THIS kind offers, not merely one that exists. A kind
+    # with no ambient form (postgres authenticates with a password) would
+    # otherwise be written with no credential and fail later, in the worker,
+    # at the first query - far from the request that caused it.
+    # `.get`: an unknown kind is not this check's to refuse. The binding writers
+    # have already rejected it above; the unsaved-connection test route reports
+    # it as an `unsupported` RESULT, and must still reach that line.
+    offered_modes = AUTH_MODES_BY_KIND.get(body.kind)
+    if offered_modes is not None and body.auth.mode not in offered_modes:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"catalog kind {body.kind!r} does not support auth mode "
+            f"{body.auth.mode!r}; it offers {sorted(offered_modes)}",
+        )
 
     ciphertext = None
     kms_key = None
@@ -1085,6 +1100,20 @@ def put_catalog_binding(
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"unknown auth mode {body.auth.mode!r}, must be one of {sorted(AUTH_MODES)}",
+        )
+    # The mode must be one THIS kind offers, not merely one that exists. A kind
+    # with no ambient form (postgres authenticates with a password) would
+    # otherwise be written with no credential and fail later, in the worker,
+    # at the first query - far from the request that caused it.
+    # `.get`: an unknown kind is not this check's to refuse. The binding writers
+    # have already rejected it above; the unsaved-connection test route reports
+    # it as an `unsupported` RESULT, and must still reach that line.
+    offered_modes = AUTH_MODES_BY_KIND.get(body.kind)
+    if offered_modes is not None and body.auth.mode not in offered_modes:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"catalog kind {body.kind!r} does not support auth mode "
+            f"{body.auth.mode!r}; it offers {sorted(offered_modes)}",
         )
 
     ciphertext = None
@@ -1310,6 +1339,20 @@ def test_draft_catalog_connection(
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"unknown auth mode {body.auth.mode!r}, must be one of {sorted(AUTH_MODES)}",
+        )
+    # The mode must be one THIS kind offers, not merely one that exists. A kind
+    # with no ambient form (postgres authenticates with a password) would
+    # otherwise be written with no credential and fail later, in the worker,
+    # at the first query - far from the request that caused it.
+    # `.get`: an unknown kind is not this check's to refuse. The binding writers
+    # have already rejected it above; the unsaved-connection test route reports
+    # it as an `unsupported` RESULT, and must still reach that line.
+    offered_modes = AUTH_MODES_BY_KIND.get(body.kind)
+    if offered_modes is not None and body.auth.mode not in offered_modes:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"catalog kind {body.kind!r} does not support auth mode "
+            f"{body.auth.mode!r}; it offers {sorted(offered_modes)}",
         )
 
     config = dict(body.config)
