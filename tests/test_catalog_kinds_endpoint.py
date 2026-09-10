@@ -147,3 +147,42 @@ def test_the_etag_changes_when_a_capability_changes(deployment):
     deployment(kms_key=False)
     after = client.get("/v1/catalog-kinds").headers["ETag"]
     assert before != after
+
+
+def test_descriptor_offers_postgres_with_a_stored_password_only(deployment):
+    """PostgreSQL is a real, selectable kind. Its credential is always stored
+    and always injected at `password` - the connector authenticates with one, so
+    there is no ambient form of this binding to offer and no other keyword the
+    secret could reach."""
+    body = client.get("/v1/catalog-kinds").json()
+    kinds = {entry["kind"]: entry for entry in body["kinds"]}
+    assert "postgres" in kinds
+    postgres = kinds["postgres"]
+    assert postgres["label"] == "PostgreSQL"
+
+    paths = [field["path"] for field in postgres["fields"]]
+    assert paths == ["host", "port", "dbname", "user", "sslmode", "schema"]
+
+    modes = {mode["mode"] for mode in postgres["auth_modes"]}
+    assert modes == {"stored"}, "an ambient postgres binding has no password to connect with"
+
+    stored = postgres["auth_modes"][0]
+    assert stored["inject_as_default"] == "password"
+    assert stored["inject_as_custom"] is False
+    assert [option["path"] for option in stored["inject_as_options"]] == ["password"]
+
+
+def test_postgres_field_paths_match_the_connector_keywords(deployment):
+    """Every field is a PostgresConnector constructor keyword. The connector
+    rejects an unknown one outright, so a typo here is a binding that cannot be
+    resolved at query time - and that failure would land on the customer, far
+    from this table."""
+    body = client.get("/v1/catalog-kinds").json()
+    postgres = next(e for e in body["kinds"] if e["kind"] == "postgres")
+    # The connector's own signature, mirrored: opteryx/connectors/postgres_connector.py
+    connector_keywords = {
+        "host", "dbname", "user", "password", "port", "sslmode", "schema",
+        "timeout_s", "preserve_sql_case",
+    }
+    for field in postgres["fields"]:
+        assert field["path"] in connector_keywords, field["path"]

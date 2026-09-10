@@ -88,6 +88,7 @@ from app.auth.deps import extract_identity_and_scopes_from_claims
 from app.auth.deps import require_bearer_token
 from app.billing_accounts import member_is_person
 from app.catalog_probe import PROBE_TIMEOUT_SECONDS
+from app.catalog_probe import assert_safe_host
 from app.catalog_probe import probe
 from app.core import _get_firestore_client
 from opteryx_shared_services.config import get_config
@@ -324,13 +325,29 @@ def _metastore_for(binding, workspace: str):
 
     The name -> code step, kept local to this repo exactly as
     KNOWN_CATALOG_KINDS is; the worker holds its own copy for the query path.
-    One entry today - revisit sharing if kinds multiply.
+
+    ONLY kinds with a metastore reach the construction below. Membership of
+    KNOWN_CATALOG_KINDS is not sufficient and must never be treated as such:
+    that tuple is derived from the UI descriptor, so every kind offered in the
+    form is in it, and the last line here builds an ICEBERG metastore. A kind
+    that is not Iceberg-shaped has to be refused above it, or it is handed
+    another catalog's constructor and whatever its config happens to contain.
     """
     if binding.kind not in KNOWN_CATALOG_KINDS:
         raise HTTPException(
             status_code=status.HTTP_501_NOT_IMPLEMENTED,
             detail=f"this deployment cannot refresh the dataset list for a "
             f"{binding.kind!r} catalog",
+        )
+    if binding.kind == "postgres":
+        # Not a missing feature: there is no list to refresh. A stub projection
+        # mirrors an external CATALOG's table list into this one; a PostgreSQL
+        # server's tables are read live from its own information_schema at query
+        # time, so a mirror would only ever be a staler copy of the truth.
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="a PostgreSQL-backed workspace has no dataset list to refresh - its "
+            "tables are read from the server as each query runs",
         )
 
     config = dict(binding.config)
@@ -786,6 +803,74 @@ def _require_active_account_member_anywhere(db, identity: str) -> None:
     )
 
 
+def _pg_client():
+    """opteryx-core's `pg_query_text_rows`, or None if this core predates it.
+
+    The same lazy-import indirection as `_iceberg_metastore_class` and
+    `_kms_lib`, and for the same reason: a deployment missing an optional piece
+    must still serve every other route. Returns None rather than raising because
+    its one caller turns absence into a probe RESULT, not an HTTP error.
+    """
+    try:
+        from opteryx.operators._operators import pg_query_text_rows
+    except Exception:
+        return None
+    return pg_query_text_rows
+
+
+def _probe_postgres(config: dict) -> dict:
+    """Open the customer's PostgreSQL server and list its schemas.
+
+    Always conclusive, unlike an ambient Iceberg probe: this connects with the
+    very credential the engine will use, so a pass here is a pass there.
+
+    `assert_safe_host` runs INSIDE the factory, before anything connects, and is
+    what `assert_safe_uri` does for an Iceberg catalog - the SSRF question is the
+    same when the address is a host and a port rather than a URL. It is inside
+    the factory so a refusal is classified by `probe` like any other failure
+    instead of escaping as a 500.
+
+    The client is opteryx-core's native one, resolved late through `_pg_client`:
+    a deployment whose core predates the PostgreSQL connector reports
+    `unsupported` rather than failing, matching `_has_postgres`'s capability
+    answer.
+    """
+    pg_query_text_rows = _pg_client()
+    if pg_query_text_rows is None:
+        return {
+            "ok": False,
+            "error_code": "unsupported",
+            "upstream_status": None,
+            "latency_ms": 0,
+            "conclusive": True,
+        }
+
+    connection = {
+        "host": config.get("host"),
+        "port": int(config.get("port") or 5432),
+        "dbname": config.get("dbname"),
+        "user": config.get("user"),
+        "password": config.get("password") or "",
+        "sslmode": config.get("sslmode") or "require",
+        "timeout_s": PROBE_TIMEOUT_SECONDS,
+    }
+
+    def _list():
+        assert_safe_host(
+            connection["host"],
+            "that address is not reachable from Opteryx - the server must be at a "
+            "public address",
+        )
+        rows = pg_query_text_rows(
+            connection,
+            "SELECT nspname FROM pg_catalog.pg_namespace ORDER BY 1",
+            [],
+        )
+        return [row[0] for row in rows]
+
+    return probe(_list, None, conclusive=True)
+
+
 def _probe_binding(kind: str, config: dict, auth_mode: str, workspace: str) -> dict:
     """Run one test against `config`, as the 2.4 result object.
 
@@ -801,6 +886,8 @@ def _probe_binding(kind: str, config: dict, auth_mode: str, workspace: str) -> d
             "latency_ms": 0,
             "conclusive": True,
         }
+    if kind == "postgres":
+        return _probe_postgres(config)
     metastore_class = _iceberg_metastore_class()
 
     probe_config = dict(config)

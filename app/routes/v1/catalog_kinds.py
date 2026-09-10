@@ -141,6 +141,74 @@ CATALOG_KINDS = [
             },
         ],
     },
+    {
+        "kind": "postgres",
+        "label": "PostgreSQL",
+        "sublabel": "Your own server",
+        "icon": "catalog-postgres",
+        "description": (
+            "A PostgreSQL server you run. Opteryx reads its tables directly; the server "
+            "stays in charge of the data."
+        ),
+        "docs_url": "https://opteryx.dev/",
+        "fields": [
+            {
+                "path": "host",
+                "label": "Host",
+                "type": "string",
+                "required": True,
+                "placeholder": "db.example.com",
+            },
+            {
+                "path": "port",
+                "label": "Port",
+                "type": "number",
+                "required": False,
+                "default": 5432,
+            },
+            {
+                "path": "dbname",
+                "label": "Database",
+                "type": "string",
+                "required": True,
+            },
+            {
+                "path": "user",
+                "label": "User",
+                "type": "string",
+                "required": True,
+            },
+            {
+                "path": "sslmode",
+                "label": "TLS",
+                "type": "enum",
+                "options": ["require", "verify-full", "disable"],
+                "default": "require",
+                "required": False,
+            },
+            {
+                "path": "schema",
+                "label": "Default schema",
+                "type": "string",
+                "required": False,
+                "default": "public",
+                "placeholder": "public",
+            },
+        ],
+        # No ambient mode: the connector authenticates with a password, so there
+        # is no "Opteryx's own identity" form of this binding to offer. The
+        # credential is always stored and always injected at `password`, which is
+        # the connector's own constructor keyword - nothing else would reach it.
+        "auth_modes": [
+            {
+                "mode": "stored",
+                "label": "Store the password",
+                "inject_as_options": [{"path": "password", "label": "Password"}],
+                "inject_as_default": "password",
+                "inject_as_custom": False,
+            },
+        ],
+    },
 ]
 
 # Derived, never written twice. `workspace_catalog.py` imports this.
@@ -180,6 +248,22 @@ def _has_stub_lib() -> bool:
 def _has_iceberg() -> bool:
     try:
         from opteryx_iceberg import IcebergMetastore  # noqa: F401
+    except Exception:
+        return False
+    return True
+
+
+def _has_postgres() -> bool:
+    """True when this deployment can open a PostgreSQL connection itself.
+
+    The client is opteryx-core's own native one - the same code the engine's
+    scan uses, so a connection this answers True for is a connection the query
+    path can make. It answers False on a core release predating that connector,
+    which is exactly when the connection test must report `no_catalog_client`
+    rather than fail.
+    """
+    try:
+        from opteryx.operators._operators import pg_query_text_rows  # noqa: F401
     except Exception:
         return False
     return True
@@ -234,11 +318,18 @@ def build_capabilities() -> dict:
         stored = _capability(True, None, None)
 
     iceberg_ok = _has_iceberg()
+    # Either client makes the button meaningful. The per-kind answer lives in
+    # `_probe_binding`, which reports `unsupported` for a kind it cannot open -
+    # this flag only says whether the deployment can test ANY of them.
     test_connection = _capability(
-        iceberg_ok,
+        iceberg_ok or _has_postgres(),
         "no_catalog_client",
         "Testing a connection is not available on this deployment.",
     )
+    # Iceberg only, and not an oversight: a dataset list is a STUB PROJECTION of
+    # a catalog's tables, and a PostgreSQL-backed workspace has none to refresh -
+    # its tables are the server's own, read live at query time. `_metastore_for`
+    # refuses that kind for the same reason.
     dataset_list_sync = _capability(
         iceberg_ok and _has_stub_lib(),
         "no_catalog_client",

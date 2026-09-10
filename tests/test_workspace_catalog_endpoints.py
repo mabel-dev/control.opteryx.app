@@ -1509,3 +1509,120 @@ def test_no_config_value_reaches_a_log_line(
     # own error text can echo configuration straight back
     assert "SENTINEL-WAREHOUSE" not in caplog.text
     assert "catalog sync: dataset could not be opened (RuntimeError)" in caplog.text
+
+
+# ---------------------------------------------------------------------------
+# Kind dispatch. `KNOWN_CATALOG_KINDS` is derived from the UI descriptor, so
+# every offered kind is in it - and both call sites below build an ICEBERG
+# metastore. These assert that a postgres binding never reaches one.
+# ---------------------------------------------------------------------------
+
+
+class _Binding:
+    def __init__(self, kind, config=None, auth_mode="ambient"):
+        self.kind = kind
+        self.config = dict(config or {})
+        self.auth_mode = auth_mode
+        self.ciphertext = None
+        self.kms_key = None
+        self.inject_as = None
+
+
+def test_metastore_for_refuses_postgres_instead_of_building_an_iceberg_one(monkeypatch):
+    """A PostgreSQL-backed workspace has no dataset list to refresh; its tables
+    are read live from the server. Refused with a 409, and - the point of the
+    test - the Iceberg class is never constructed."""
+    def _never(*args, **kwargs):
+        raise AssertionError("postgres config reached the Iceberg metastore")
+
+    monkeypatch.setattr(route_module, "_iceberg_metastore_class", _never)
+
+    from fastapi import HTTPException
+
+    binding = _Binding("postgres", {"host": "db.example.com", "dbname": "app"})
+    with pytest.raises(HTTPException) as caught:
+        route_module._metastore_for(binding, "ws")
+    assert caught.value.status_code == 409
+    assert "no dataset list to refresh" in caught.value.detail
+
+
+def test_probe_binding_routes_postgres_away_from_iceberg(monkeypatch):
+    def _never(*args, **kwargs):
+        raise AssertionError("postgres config reached the Iceberg metastore")
+
+    monkeypatch.setattr(route_module, "_iceberg_metastore_class", _never)
+    monkeypatch.setattr(
+        route_module, "_probe_postgres", lambda config: {"ok": True, "marker": "pg"}
+    )
+
+    result = route_module._probe_binding(
+        "postgres", {"host": "db.example.com"}, "stored", "ws"
+    )
+    assert result["marker"] == "pg"
+
+
+def test_probe_binding_still_rejects_a_kind_that_is_not_offered():
+    result = route_module._probe_binding("mysql", {}, "stored", "ws")
+    assert result == {
+        "ok": False,
+        "error_code": "unsupported",
+        "upstream_status": None,
+        "latency_ms": 0,
+        "conclusive": True,
+    }
+
+
+def test_postgres_probe_reports_unsupported_without_the_core_client(monkeypatch):
+    """A deployment whose opteryx-core predates the PostgreSQL connector says so,
+    rather than raising - the same answer `_has_postgres` gives the capability
+    descriptor."""
+    monkeypatch.setattr(route_module, "_pg_client", lambda: None)
+    result = route_module._probe_postgres({"host": "db.example.com", "dbname": "app"})
+    assert result["error_code"] == "unsupported"
+    assert result["conclusive"] is True
+
+
+def test_postgres_probe_refuses_a_private_address(monkeypatch):
+    """The SSRF pre-flight an Iceberg catalog gets from `assert_safe_uri`, for an
+    address that is a host and a port rather than a URL. It must run BEFORE any
+    connection is opened - so the client below asserts if it is ever reached."""
+    def _never(*args, **kwargs):
+        raise AssertionError("connected to a private address")
+
+    monkeypatch.setattr(route_module, "_pg_client", lambda: _never)
+    result = route_module._probe_postgres(
+        {"host": "127.0.0.1", "port": 5432, "dbname": "app", "user": "u", "password": "p"}
+    )
+    assert result["ok"] is False
+    assert result["error_code"] == "blocked_host"
+
+
+def test_postgres_probe_lists_schemas_and_is_conclusive(monkeypatch):
+    """A pass here is a pass at query time: the probe connects with the very
+    credential the engine will use, unlike an ambient Iceberg probe."""
+    seen = {}
+
+    def _rows(connection, sql, params):
+        seen["connection"] = connection
+        seen["sql"] = sql
+        return [["public"], ["app"]]
+
+    monkeypatch.setattr(route_module, "_pg_client", lambda: _rows)
+    # The address check has its own test above; stubbed here so this one does not
+    # depend on DNS resolving a documentation hostname.
+    monkeypatch.setattr(route_module, "assert_safe_host", lambda *a, **k: None)
+    result = route_module._probe_postgres(
+        {
+            "host": "db.example.com",
+            "port": 5432,
+            "dbname": "app",
+            "user": "reader",
+            "password": "s3cret",
+            "sslmode": "require",
+        }
+    )
+    assert result["ok"] is True
+    assert result["conclusive"] is True
+    assert seen["connection"]["user"] == "reader"
+    assert seen["connection"]["sslmode"] == "require"
+    assert "pg_namespace" in seen["sql"]

@@ -104,6 +104,36 @@ def _is_public(address) -> bool:
     )
 
 
+PUBLIC_CATALOG_MESSAGE = (
+    "that address is not reachable from Opteryx - catalogs must be at a "
+    "public https address"
+)
+
+
+def assert_safe_host(hostname: str, message: str = PUBLIC_CATALOG_MESSAGE) -> None:
+    """Refuse a host this service must not open a connection to.
+
+    The address half of `assert_safe_uri`, split out because not every catalog
+    kind is addressed by an https URL - a PostgreSQL server is a host and a
+    port - while the SSRF question is identical for all of them: a customer
+    supplies the address and this service connects to it. Raises `BlockedHost`,
+    or `LookupError` for a name that does not resolve.
+    """
+    if not hostname:
+        raise BlockedHost("the address has no host")
+
+    # A bare IP literal is checked directly; a name is resolved first.
+    try:
+        literal = ipaddress.ip_address(hostname)
+    except ValueError:
+        literal = None
+    addresses = [literal] if literal is not None else _addresses(hostname)
+
+    for address in addresses:
+        if not _is_public(address):
+            raise BlockedHost(message)
+
+
 def assert_safe_uri(uri: str) -> None:
     """Refuse anything this service must not connect to.
 
@@ -121,20 +151,7 @@ def assert_safe_uri(uri: str) -> None:
         )
     if not parts.hostname:
         raise BlockedHost("the catalog address has no host")
-
-    # A bare IP literal is checked directly; a name is resolved first.
-    try:
-        literal = ipaddress.ip_address(parts.hostname)
-    except ValueError:
-        literal = None
-    addresses = [literal] if literal is not None else _addresses(parts.hostname)
-
-    for address in addresses:
-        if not _is_public(address):
-            raise BlockedHost(
-                "that address is not reachable from Opteryx - catalogs must be at a "
-                "public https address"
-            )
+    assert_safe_host(parts.hostname)
 
 
 def classify(exc: BaseException) -> tuple:
