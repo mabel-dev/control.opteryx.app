@@ -440,14 +440,22 @@ def _postgres_projection(binding, stub_lib) -> tuple:
     gateway = connector_class(preserve_sql_case=binding.preserve_sql_case, **config)
 
     placeholders = ", ".join(f"${index}" for index in range(1, len(_POSTGRES_SYSTEM_SCHEMAS) + 1))
+    system_schemas = list(_POSTGRES_SYSTEM_SCHEMAS)
     rows = pg_query_text_rows(
         gateway.connection_config,
         "SELECT table_schema, table_name FROM information_schema.tables "
         f"WHERE table_schema NOT IN ({placeholders}) "
         "AND table_type IN ('BASE TABLE', 'VIEW', 'FOREIGN') "
         "ORDER BY table_schema, table_name",
-        list(_POSTGRES_SYSTEM_SCHEMAS),
+        system_schemas,
     )
+
+    # Two whole-database lookups rather than one per table. Both are facts the
+    # wire protocol cannot carry: a `RowDescription` has a name, an OID and a
+    # typmod and nothing else, so nullability has to be asked for; and a byte
+    # size is never part of a result at all.
+    nullability = _postgres_nullability(pg_query_text_rows, gateway, placeholders, system_schemas)
+    sizes = _postgres_table_sizes(pg_query_text_rows, gateway)
 
     entries = []
     notes = {"listed": 0, "unreadable": 0}
@@ -468,15 +476,71 @@ def _postgres_projection(binding, stub_lib) -> tuple:
             entries.append((schema_name, table_name, {stub_lib.RETAIN_DETAIL: True}))
             continue
 
-        detail: dict = {"schema": _postgres_columns(relation)}
+        detail: dict = {
+            "schema": _postgres_columns(relation, nullability.get((schema_name, table_name), {}))
+        }
+        statistics = {}
         if relation.row_count_estimate:
-            detail["statistics"] = {"row-count": int(relation.row_count_estimate)}
+            statistics["row-count"] = int(relation.row_count_estimate)
+        size = sizes.get((schema_name, table_name))
+        if size:
+            statistics["total-file-size-bytes"] = size
+        if statistics:
+            detail["statistics"] = statistics
         entries.append((schema_name, table_name, detail))
 
     return entries, notes
 
 
-def _postgres_columns(relation_schema) -> list:
+def _postgres_nullability(pg_query_text_rows, gateway, placeholders, system_schemas) -> dict:
+    """`{(schema, table): {column: nullable}}` for the whole database.
+
+    The engine's own schema cannot answer this. A binding describes a statement
+    over the wire, and PostgreSQL's `RowDescription` carries no nullability, so
+    the connector leaves every column nullable - the permissive direction, where
+    the cost is a lost optimisation rather than a wrong answer. Asking per bind
+    would put a round trip on every query; asking once per refresh puts it
+    nowhere near the hot path, which is why this lives here and not in the
+    connector.
+    """
+    rows = pg_query_text_rows(
+        gateway.connection_config,
+        "SELECT table_schema, table_name, column_name, is_nullable "
+        "FROM information_schema.columns "
+        f"WHERE table_schema NOT IN ({placeholders})",
+        system_schemas,
+    )
+    nullability: dict = {}
+    for schema_name, table_name, column_name, is_nullable in rows:
+        nullability.setdefault((schema_name, table_name), {})[column_name] = is_nullable == "YES"
+    return nullability
+
+
+def _postgres_table_sizes(pg_query_text_rows, gateway) -> dict:
+    """`{(schema, table): bytes}` - the table plus its indexes and TOAST.
+
+    Keyed off `pg_class.oid` rather than a name built into `pg_total_relation_size`,
+    so a schema or table whose name needs quoting cannot change what is measured.
+    Views are absent by relkind: they have no storage of their own, and reporting
+    zero for one would read as an empty table rather than as "not applicable".
+    """
+    rows = pg_query_text_rows(
+        gateway.connection_config,
+        "SELECT n.nspname, c.relname, pg_total_relation_size(c.oid)::text "
+        "FROM pg_catalog.pg_class c "
+        "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+        "WHERE c.relkind IN ('r', 'p', 'm', 'f')",
+        [],
+    )
+    sizes: dict = {}
+    for schema_name, table_name, size in rows:
+        if size is None:
+            continue
+        sizes[(schema_name, table_name)] = int(size)
+    return sizes
+
+
+def _postgres_columns(relation_schema, nullability: dict) -> list:
     """A bound PostgreSQL relation's columns in the catalog's stored spelling.
 
     `str(ColumnType)` IS the canonical display spelling (draken owns it), so a
@@ -484,6 +548,10 @@ def _postgres_columns(relation_schema) -> list:
     DECIMAL additionally carries precision and scale as fields, which is what
     `_stored_type_display` reads back; the string already includes them, the
     fields are for readers that key on the numbers.
+
+    A column missing from `nullability` - the catalog lookup failed, or the
+    relation gained a column between the two queries - stays nullable, which is
+    the permissive answer rather than an invented constraint.
     """
     columns = []
     for position, column in enumerate(relation_schema.columns, start=1):
@@ -492,7 +560,7 @@ def _postgres_columns(relation_schema) -> list:
             "id": position,
             "name": column.name,
             "type": str(column_type),
-            "nullable": True,
+            "nullable": nullability.get(column.name, True),
         }
         logical = column_type.logical
         if logical is not None and logical.kind.name == "DECIMAL":

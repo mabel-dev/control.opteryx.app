@@ -1706,11 +1706,24 @@ class _FakeGateway:
         return type(self).tables[name]
 
 
-def _postgres_fixture(monkeypatch, listing_rows, tables):
+def _postgres_fixture(monkeypatch, listing_rows, tables, nullability_rows=(), size_rows=()):
+    """The projection asks three whole-database questions: the table list, the
+    column nullability, and the table sizes. The double answers each by the
+    relation it names, so a test states only the rows it cares about."""
     _FakeGateway.tables = tables
     _FakeGateway.constructed = []
+
+    def _rows(config, sql, params):
+        if "information_schema.tables" in sql:
+            return listing_rows
+        if "information_schema.columns" in sql:
+            return [list(row) for row in nullability_rows]
+        if "pg_total_relation_size" in sql:
+            return [list(row) for row in size_rows]
+        raise AssertionError(f"unexpected projection query: {sql}")
+
     monkeypatch.setattr(route_module, "_pg_connector_class", lambda: _FakeGateway)
-    monkeypatch.setattr(route_module, "_pg_client", lambda: lambda config, sql, params: listing_rows)
+    monkeypatch.setattr(route_module, "_pg_client", lambda: _rows)
     monkeypatch.setattr(route_module, "assert_safe_host", lambda *a, **k: None)
     monkeypatch.setattr(route_module, "_binding_config", lambda binding: dict(binding.config, password="pw"))
 
@@ -1728,6 +1741,11 @@ def test_postgres_projection_lists_schema_dot_table_with_columns_and_row_count(m
         monkeypatch,
         [["public", "planets"], ["pg_toast", "pg_toast_1"]],
         {"public.planets": _FakeTable(relation)},
+        nullability_rows=[
+            ["public", "planets", "id", "NO"],
+            ["public", "planets", "mass", "YES"],
+        ],
+        size_rows=[["public", "planets", "40960"]],
     )
     binding = _Binding("postgres", {"host": "db.example.com", "dbname": "app", "user": "r"}, "stored")
     binding.preserve_sql_case = False
@@ -1739,9 +1757,14 @@ def test_postgres_projection_lists_schema_dot_table_with_columns_and_row_count(m
     assert len(entries) == 1
     collection, name, detail = entries[0]
     assert (collection, name) == ("public", "planets")
-    assert detail["statistics"] == {"row-count": 9}
+    assert detail["statistics"] == {"row-count": 9, "total-file-size-bytes": 40960}
+    # NOT NULL is reported as such; a column absent from the lookup stays
+    # nullable rather than inventing a constraint.
+    assert detail["schema"][0]["nullable"] is False
+    assert detail["schema"][1]["nullable"] is True
+    assert detail["schema"][2]["nullable"] is True
     assert [c["name"] for c in detail["schema"]] == ["id", "mass", "seen"]
-    assert detail["schema"][0] == {"id": 1, "name": "id", "type": "INT32", "nullable": True}
+    assert detail["schema"][0] == {"id": 1, "name": "id", "type": "INT32", "nullable": False}
     assert detail["schema"][1]["type"] == "DECIMAL(6, 1)"
     assert detail["schema"][1]["precision"] == 6 and detail["schema"][1]["scale"] == 1
     assert "precision" not in detail["schema"][2]
@@ -1798,3 +1821,40 @@ def test_postgres_projection_needs_the_core_connector(monkeypatch):
     with pytest.raises(HTTPException) as caught:
         route_module._postgres_projection(_Binding("postgres", {"host": "h"}), FakeStubLib())
     assert caught.value.status_code == 501
+
+
+def test_postgres_projection_leaves_a_column_nullable_when_the_lookup_is_silent(monkeypatch):
+    """A column the catalog query did not answer for - it failed, or the table
+    gained a column between the two queries - stays nullable. The permissive
+    direction: a lost optimisation, never an invented NOT NULL."""
+    relation = _FakeRelation([("a", _FakeColumnType("INT64")), ("b", _FakeColumnType("INT64"))])
+    _postgres_fixture(
+        monkeypatch,
+        [["public", "t"]],
+        {"public.t": _FakeTable(relation)},
+        nullability_rows=[["public", "t", "a", "NO"]],
+    )
+    binding = _Binding("postgres", {"host": "db.example.com"}, "stored")
+    binding.preserve_sql_case = False
+
+    entries, _ = route_module._postgres_projection(binding, FakeStubLib())
+    columns = {c["name"]: c["nullable"] for c in entries[0][2]["schema"]}
+    assert columns == {"a": False, "b": True}
+
+
+def test_postgres_projection_omits_a_size_a_view_has_no_answer_for(monkeypatch):
+    """A view has no storage of its own and is absent from the size query by
+    relkind. No `total-file-size-bytes` rather than a zero, which would read as
+    an empty table instead of as not-applicable."""
+    relation = _FakeRelation([("a", _FakeColumnType("INT64"))], row_count_estimate=5)
+    _postgres_fixture(
+        monkeypatch,
+        [["public", "a_view"]],
+        {"public.a_view": _FakeTable(relation)},
+        size_rows=[["public", "some_table", "8192"]],
+    )
+    binding = _Binding("postgres", {"host": "db.example.com"}, "stored")
+    binding.preserve_sql_case = False
+
+    entries, _ = route_module._postgres_projection(binding, FakeStubLib())
+    assert entries[0][2]["statistics"] == {"row-count": 5}
