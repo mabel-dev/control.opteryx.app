@@ -1722,7 +1722,9 @@ class _FakeGateway:
         return type(self).tables[name]
 
 
-def _postgres_fixture(monkeypatch, listing_rows, tables, nullability_rows=(), size_rows=(), stats_rows=(), written=None):
+def _postgres_fixture(monkeypatch, listing_rows, tables, nullability_rows=(), size_rows=(),
+                      stats_rows=(), written=None, reltuples_rows=(), exact_counts=None,
+                      analyzed=None):
     """The projection asks three whole-database questions: the table list, the
     column nullability, and the table sizes. The double answers each by the
     relation it names, so a test states only the rows it cares about."""
@@ -1730,6 +1732,10 @@ def _postgres_fixture(monkeypatch, listing_rows, tables, nullability_rows=(), si
     _FakeGateway.constructed = []
     if written is None:
         written = []
+    if exact_counts is None:
+        exact_counts = {}
+    if analyzed is None:
+        analyzed = []
 
     def _rows(config, sql, params):
         if "information_schema.tables" in sql:
@@ -1740,6 +1746,13 @@ def _postgres_fixture(monkeypatch, listing_rows, tables, nullability_rows=(), si
             return [list(row) for row in size_rows]
         if "pg_catalog.pg_stats" in sql:
             return [list(row) for row in stats_rows]
+        if "c.reltuples" in sql:
+            return [list(row) for row in reltuples_rows]
+        if sql.startswith("SELECT count(*)"):
+            return [[str(exact_counts.get(sql, 0))]]
+        if sql.startswith("ANALYZE "):
+            analyzed.append(sql)
+            return []
         raise AssertionError(f"unexpected projection query: {sql}")
 
     monkeypatch.setattr(route_module, "_pg_connector_class", lambda: _FakeGateway)
@@ -1783,7 +1796,12 @@ def test_postgres_projection_lists_schema_dot_table_with_columns_and_row_count(m
     entries, notes = route_module._postgres_projection(binding, FakeStubLib(), "ws")
 
     # pg_toast is server internals, never listed
-    assert notes == {"listed": 1, "unreadable": 0}
+    assert notes["listed"] == 1 and notes["unreadable"] == 0
+    # This table has no `pg_stats` rows, which is the state a never-ANALYZEd
+    # source is in - reported so the caller can act on it rather than wondering
+    # why a successful refresh produced no statistics.
+    assert notes["unanalyzed"] == 1
+    assert notes["analyzed"] == 0  # not requested
     assert len(entries) == 1
     collection, name, detail = entries[0]
     assert (collection, name) == ("public", "planets")
@@ -1819,7 +1837,7 @@ def test_postgres_projection_names_a_table_the_engine_cannot_bind(monkeypatch):
     binding.preserve_sql_case = False
 
     entries, notes = route_module._postgres_projection(binding, FakeStubLib(), "ws")
-    assert notes == {"listed": 2, "unreadable": 1}
+    assert notes["listed"] == 2 and notes["unreadable"] == 1
     assert entries[1] == ("public", "weird", {"retain-detail": True})
     assert "statistics" not in entries[0][2]  # no estimate -> no block, never a zero
 
@@ -1906,9 +1924,10 @@ def test_postgres_projection_writes_a_stats_manifest_per_relation(monkeypatch):
         {"public.planets": _FakeTable(relation)},
         size_rows=[["public", "planets", "40960"]],
         stats_rows=[
-            ["public", "planets", "id", "0.0", "-1"],
-            ["public", "planets", "name", "0.25", "12"],
+            ["public", "planets", "id", "0.0", "-1", "8", "1", "9"],
+            ["public", "planets", "name", "0.25", "12", "10", "Earth", "Venus"],
         ],
+        reltuples_rows=[["public", "planets", "1000"]],
         written=written,
     )
     binding = _Binding("postgres", {"host": "db.example.com"}, "stored")
@@ -1920,7 +1939,10 @@ def test_postgres_projection_writes_a_stats_manifest_per_relation(monkeypatch):
     workspace, schema_name, table_name, row_count, stats = written[0]
     assert (workspace, schema_name, table_name) == ("aiven", "public", "planets")
     assert row_count == 1000
-    assert stats == {"id": (0.0, -1.0), "name": (0.25, 12.0)}
+    assert set(stats) == {"id", "name"}
+    assert stats["id"].null_frac == 0.0 and stats["id"].n_distinct == -1.0
+    assert stats["id"].avg_width == 8
+    assert (stats["id"].low, stats["id"].high) == ("1", "9")
 
 
 @pytest.mark.skipif(
@@ -1938,8 +1960,15 @@ def test_postgres_stats_entry_reads_the_n_distinct_convention():
         [("id", _FakeColumnType("INT64")), ("kind", _FakeColumnType("VARCHAR"))],
         name="t",
     )
+    CS = route_module._ColumnStats
     entry = route_module._postgres_stats_file_entry(
-        relation, 1000, 40960, {"id": (0.0, -1.0), "kind": (0.5, 4.0)}
+        relation,
+        1000,
+        40960,
+        {
+            "id": CS(null_frac=0.0, n_distinct=-1.0, avg_width=8, low="1", high="1000"),
+            "kind": CS(null_frac=0.5, n_distinct=4.0, avg_width=6, low="a", high="z"),
+        },
     )
     # A relation, not a file - the scheme says so wherever a manifest is rendered.
     assert entry.file_path.startswith("postgres://")
@@ -1997,3 +2026,80 @@ def test_the_writer_treats_a_bucketless_store_as_a_broken_invariant():
         route_module._write_postgres_stats_manifest(
             ("file-io", None), "ws", "public", "t", _FakeRelation([], name="t"), 1, 1, {}
         )
+
+
+def test_postgres_projection_counts_a_relation_the_planner_has_no_estimate_for(monkeypatch):
+    """`reltuples` is -1 for a relation nobody has ANALYZEd or VACUUMed, which is
+    NOT "empty" - this workspace had two tables holding rows reporting -1.
+    Reading that as unknown left them with no manifest at all."""
+    relation = _FakeRelation([("a", _FakeColumnType("INT64"))], name="iceberg_tables")
+    written = []
+    _postgres_fixture(
+        monkeypatch,
+        [["public", "iceberg_tables"]],
+        {"public.iceberg_tables": _FakeTable(relation)},
+        reltuples_rows=[["public", "iceberg_tables", "-1"]],
+        exact_counts={'SELECT count(*)::text FROM (SELECT 1 FROM "public"."iceberg_tables" LIMIT 100001) s': 2},
+        written=written,
+    )
+    binding = _Binding("postgres", {"host": "db.example.com"}, "stored")
+    binding.preserve_sql_case = False
+
+    entries, _ = route_module._postgres_projection(binding, FakeStubLib(), "ws")
+    assert entries[0][2]["statistics"]["row-count"] == 2
+    # and it now gets a manifest, where before it got none
+    assert written and written[0][3] == 2
+
+
+def test_postgres_projection_runs_analyze_only_when_asked(monkeypatch):
+    """The one statement this service issues against a customer's database that
+    is not a read. Never implicit."""
+    relation = _FakeRelation([("a", _FakeColumnType("INT64"))], name="t")
+    analyzed = []
+    _postgres_fixture(
+        monkeypatch,
+        [["public", "t"]],
+        {"public.t": _FakeTable(relation)},
+        analyzed=analyzed,
+    )
+    binding = _Binding("postgres", {"host": "db.example.com"}, "stored")
+    binding.preserve_sql_case = False
+
+    route_module._postgres_projection(binding, FakeStubLib(), "ws")
+    assert analyzed == [], "a refresh that did not ask must stay read-only"
+
+    _, notes = route_module._postgres_projection(binding, FakeStubLib(), "ws", analyze=True)
+    assert analyzed == ['ANALYZE "public"."t"']
+    assert notes["analyzed"] == 1
+
+
+def test_the_manifest_path_is_recorded_on_the_projected_document(monkeypatch):
+    """A manifest nothing can locate is one only the engine's own connector can
+    read. Recording the path as `manifest_list` is what lets
+    `Dataset.describe` find it - and through it OData's `Custom.Statistics.*`
+    annotations and the Studio."""
+    relation = _FakeRelation([("a", _FakeColumnType("INT64"))], row_count_estimate=5, name="t")
+    _postgres_fixture(monkeypatch, [["public", "t"]], {"public.t": _FakeTable(relation)})
+    monkeypatch.setattr(
+        route_module,
+        "_write_postgres_stats_manifest",
+        lambda *a: "gs://bucket/ws/public/t/metadata/manifest-t.parquet",
+    )
+    binding = _Binding("postgres", {"host": "db.example.com"}, "stored")
+    binding.preserve_sql_case = False
+
+    entries, _ = route_module._postgres_projection(binding, FakeStubLib(), "ws")
+    assert entries[0][2]["manifest_list"] == "gs://bucket/ws/public/t/metadata/manifest-t.parquet"
+
+
+def test_no_manifest_written_means_no_pointer_recorded(monkeypatch):
+    """A pointer to a file that was never written is worse than no pointer:
+    `describe` would resolve it and fail on the read."""
+    relation = _FakeRelation([("a", _FakeColumnType("INT64"))], name="t")
+    _postgres_fixture(monkeypatch, [["public", "t"]], {"public.t": _FakeTable(relation)})
+    monkeypatch.setattr(route_module, "_write_postgres_stats_manifest", lambda *a: None)
+    binding = _Binding("postgres", {"host": "db.example.com"}, "stored")
+    binding.preserve_sql_case = False
+
+    entries, _ = route_module._postgres_projection(binding, FakeStubLib(), "ws")
+    assert "manifest_list" not in entries[0][2]

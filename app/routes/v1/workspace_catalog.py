@@ -76,6 +76,7 @@ import time
 from collections import deque
 from typing import Any
 from typing import Dict
+from typing import NamedTuple
 from typing import Optional
 
 from fastapi import APIRouter
@@ -401,8 +402,14 @@ def _pg_connector_class():
 # customer's data, and information_schema views carry types the engine refuses.
 _POSTGRES_SYSTEM_SCHEMAS = ("pg_catalog", "information_schema")
 
+# A relation with no gathered statistics is counted exactly only below this many
+# rows. Above it the count stays unknown: a catalog refresh must not turn into a
+# full scan of a large table, and an estimate nobody asked for is worse than an
+# honest absence.
+_EXACT_COUNT_CAP = 100_000
 
-def _postgres_projection(binding, stub_lib, workspace: str) -> tuple:
+
+def _postgres_projection(binding, stub_lib, workspace: str, analyze: bool = False) -> tuple:
     """`(entries, notes)` for every table and view the PostgreSQL server lists.
 
     The PostgreSQL counterpart of `_external_projection`. A schema is the
@@ -461,13 +468,28 @@ def _postgres_projection(binding, stub_lib, workspace: str) -> tuple:
     # (never authoritative: the server moves under them), which is what lets a
     # PostgreSQL relation be costed for selectivity, join ordering and distinct
     # counts through the estimator's existing surface.
+    listed_tables = [
+        (schema_name, table_name)
+        for schema_name, table_name in rows
+        if not schema_name.startswith("pg_")
+    ]
+    # Before reading statistics, not after: ANALYZE is what MAKES them, so a
+    # refresh that ran it and then read the old numbers would report the state
+    # it just replaced.
+    analyzed = _run_source_analyze(pg_query_text_rows, gateway, listed_tables) if analyze else 0
+
     column_stats = _postgres_column_stats(
         pg_query_text_rows, gateway, placeholders, system_schemas
     )
+    row_counts = _postgres_row_counts(pg_query_text_rows, gateway, placeholders, system_schemas)
     store = _workspace_metadata_store(workspace)
 
     entries = []
-    notes = {"listed": 0, "unreadable": 0}
+    # `unanalyzed` is what the caller needs to be TOLD: a table with no
+    # per-column statistics plans on its row count alone, and one ANALYZE on the
+    # source is the whole fix. Silence about that is how a workspace sits with
+    # no statistics indefinitely while every refresh reports success.
+    notes = {"listed": 0, "unreadable": 0, "unanalyzed": 0, "analyzed": analyzed}
     for schema_name, table_name in rows:
         if schema_name.startswith("pg_"):
             continue  # pg_toast and friends: server internals, never data
@@ -488,56 +510,170 @@ def _postgres_projection(binding, stub_lib, workspace: str) -> tuple:
         detail: dict = {
             "schema": _postgres_columns(relation, nullability.get((schema_name, table_name), {}))
         }
+        table_stats = column_stats.get((schema_name, table_name), {})
+        if not table_stats:
+            notes["unanalyzed"] += 1
+        # The count this refresh established, which knows more than the
+        # connector's own bind-time estimate: that reads `reltuples` only, and
+        # `reltuples` is -1 for a relation nobody has ANALYZEd or VACUUMed.
+        row_count = row_counts.get((schema_name, table_name))
+        if row_count is None:
+            row_count = relation.row_count_estimate
         statistics = {}
-        if relation.row_count_estimate:
-            statistics["row-count"] = int(relation.row_count_estimate)
+        if row_count is not None:
+            statistics["row-count"] = int(row_count)
         size = sizes.get((schema_name, table_name))
         if size:
             statistics["total-file-size-bytes"] = size
         if statistics:
             detail["statistics"] = statistics
-        entries.append((schema_name, table_name, detail))
 
-        _write_postgres_stats_manifest(
+        manifest_path = _write_postgres_stats_manifest(
             store,
             workspace,
             schema_name,
             table_name,
             relation,
-            relation.row_count_estimate,
+            row_count,
             size,
-            column_stats.get((schema_name, table_name), {}),
+            table_stats,
         )
+        if manifest_path:
+            detail["manifest_list"] = manifest_path
+        entries.append((schema_name, table_name, detail))
 
     return entries, notes
 
 
-def _postgres_column_stats(pg_query_text_rows, gateway, placeholders, system_schemas) -> dict:
-    """`{(schema, table): {column: (null_frac, n_distinct)}}` from `pg_stats`.
+class _ColumnStats(NamedTuple):
+    """Everything `pg_stats` knows about one column.
 
-    One query for the whole database. PostgreSQL computed these during ANALYZE,
-    so they cost nothing to read - unlike the Iceberg path's per-column stats,
-    which need a manifest read per table.
+    `low`/`high` are the first and last HISTOGRAM BOUNDARY as text - which is
+    the smallest and largest value ANALYZE saw in its sample, so a range hint
+    and not a proven bound. That is exactly what a hint manifest is for; the
+    five consumers that would treat a bound as law are gated off it.
+    """
+
+    null_frac: float
+    n_distinct: float
+    avg_width: int
+    low: Optional[str]
+    high: Optional[str]
+
+
+def _postgres_column_stats(pg_query_text_rows, gateway, placeholders, system_schemas) -> dict:
+    """`{(schema, table): {column: _ColumnStats}}` from `pg_stats`.
+
+    One query for the whole database. PostgreSQL computed all of it during
+    ANALYZE, so it costs nothing to read - unlike the Iceberg path's per-column
+    statistics, which need a manifest read per table.
+
+    The histogram boundaries are extracted SERVER-SIDE rather than by parsing
+    `{a,b,c}` text here: `histogram_bounds` is an anyarray whose text form
+    quotes and escapes per element, so splitting it client-side is wrong for
+    any value containing a comma or a quote.
 
     A table nobody has ANALYZEd is simply absent, and so is a column: `pg_stats`
     has a row only where statistics exist. Absence means "not known", never zero.
     """
     rows = pg_query_text_rows(
         gateway.connection_config,
-        "SELECT schemaname, tablename, attname, null_frac::text, n_distinct::text "
+        "SELECT schemaname, tablename, attname, null_frac::text, n_distinct::text, "
+        "avg_width::text, "
+        "(histogram_bounds::text::text[])[1], "
+        "(histogram_bounds::text::text[])[array_length(histogram_bounds::text::text[], 1)] "
         "FROM pg_catalog.pg_stats "
         f"WHERE schemaname NOT IN ({placeholders})",
         system_schemas,
     )
     stats: dict = {}
-    for schema_name, table_name, column_name, null_frac, n_distinct in rows:
+    for schema_name, table_name, column_name, null_frac, n_distinct, avg_width, low, high in rows:
         if null_frac is None or n_distinct is None:
             continue
-        stats.setdefault((schema_name, table_name), {})[column_name] = (
-            float(null_frac),
-            float(n_distinct),
+        stats.setdefault((schema_name, table_name), {})[column_name] = _ColumnStats(
+            null_frac=float(null_frac),
+            n_distinct=float(n_distinct),
+            avg_width=int(avg_width) if avg_width is not None else 0,
+            low=low,
+            high=high,
         )
     return stats
+
+
+def _postgres_row_counts(pg_query_text_rows, gateway, placeholders, system_schemas) -> dict:
+    """`{(schema, table): rows}` - the count, not merely the planner's estimate.
+
+    `pg_class.reltuples` is the cheap answer but it is -1 for a relation that has
+    never been ANALYZEd or VACUUMed, which is NOT the same as empty: this
+    workspace had two tables holding rows reporting -1, and reading that as
+    "nothing known" left them with no manifest at all.
+
+    So a negative `reltuples` falls back to `count(*)`, guarded by a cheap probe
+    rather than by `relpages` - an unvacuumed relation reports zero pages while
+    holding rows, so a page test would wave through exactly the tables the
+    fallback exists for. The probe reads one row beyond the cap and counts only
+    when the relation is under it; anything larger keeps the unknown, because a
+    full scan of a large table is not a price a catalog refresh may pay.
+    """
+    counts: dict = {}
+    rows = pg_query_text_rows(
+        gateway.connection_config,
+        "SELECT n.nspname, c.relname, c.reltuples::bigint::text "
+        "FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+        f"WHERE n.nspname NOT IN ({placeholders}) AND c.relkind IN ('r', 'p', 'm', 'f')",
+        system_schemas,
+    )
+    for schema_name, table_name, reltuples in rows:
+        estimate = int(reltuples) if reltuples is not None else -1
+        if estimate >= 0:
+            counts[(schema_name, table_name)] = estimate
+            continue
+        quoted = f'{_quote_pg_identifier(schema_name)}.{_quote_pg_identifier(table_name)}'
+        try:
+            probe = pg_query_text_rows(
+                gateway.connection_config,
+                f"SELECT count(*)::text FROM (SELECT 1 FROM {quoted} LIMIT {_EXACT_COUNT_CAP + 1}) s",
+                [],
+            )
+            probed = int(probe[0][0])
+            if probed <= _EXACT_COUNT_CAP:
+                counts[(schema_name, table_name)] = probed
+        except Exception as exc:
+            logger.info(
+                "catalog sync: could not count %s (%s)", table_name, type(exc).__name__
+            )
+    return counts
+
+
+def _quote_pg_identifier(name: str) -> str:
+    """Double-quote a PostgreSQL identifier, escaping embedded quotes."""
+    return '"' + name.replace('"', '""') + '"'
+
+
+def _run_source_analyze(pg_query_text_rows, gateway, tables) -> int:
+    """`ANALYZE` each relation on the customer's server. Returns how many ran.
+
+    The ONLY statement this service issues against a customer's database that is
+    not a read. ANALYZE writes no data - it samples and updates the planner's own
+    statistics - but it does take a lock and cost IO there, so it is never
+    implicit: the caller asks for it, and a refresh that did not ask is
+    read-only exactly as before.
+
+    One failure does not stop the rest. A relation the credential may not analyze
+    is skipped and counted out, because the listing and whatever statistics DO
+    exist are still worth writing.
+    """
+    analyzed = 0
+    for schema_name, table_name in tables:
+        quoted = f'{_quote_pg_identifier(schema_name)}.{_quote_pg_identifier(table_name)}'
+        try:
+            pg_query_text_rows(gateway.connection_config, f"ANALYZE {quoted}", [])
+            analyzed += 1
+        except Exception as exc:
+            logger.info(
+                "catalog sync: ANALYZE skipped for %s (%s)", table_name, type(exc).__name__
+            )
+    return analyzed
 
 
 def _postgres_nullability(pg_query_text_rows, gateway, placeholders, system_schemas) -> dict:
@@ -609,18 +745,32 @@ def _postgres_stats_file_entry(relation_schema, row_count, size, column_stats: d
 
     null_counts = {}
     distinct_counts = {}
+    lower_bounds = {}
+    upper_bounds = {}
+    column_sizes = []
     for position, column in enumerate(relation_schema.columns, start=1):
         stats = column_stats.get(column.name)
         if stats is None:
+            column_sizes.append(0)
             continue
-        null_frac, n_distinct = stats
+        # avg_width is bytes per value; times the rows is the column's size, the
+        # same quantity a parquet manifest records as an uncompressed size.
+        column_sizes.append(int(stats.avg_width * row_count) if row_count else 0)
         if row_count:
-            null_counts[position] = int(round(null_frac * row_count))
-            if n_distinct < 0:
+            null_counts[position] = int(round(stats.null_frac * row_count))
+            if stats.n_distinct < 0:
                 # a ratio of the row count, per PostgreSQL's convention
-                distinct_counts[position] = (max(1, int(round(-n_distinct * row_count))), False)
-            elif n_distinct > 0:
-                distinct_counts[position] = (int(n_distinct), False)
+                distinct_counts[position] = (
+                    max(1, int(round(-stats.n_distinct * row_count))),
+                    False,
+                )
+            elif stats.n_distinct > 0:
+                distinct_counts[position] = (int(stats.n_distinct), False)
+        low = _coerce_bound(stats.low, column.column_type)
+        high = _coerce_bound(stats.high, column.column_type)
+        if low is not None and high is not None:
+            lower_bounds[position] = low
+            upper_bounds[position] = high
 
     return FileEntry(
         file_path=f"postgres://{relation_schema.name}",
@@ -629,7 +779,44 @@ def _postgres_stats_file_entry(relation_schema, row_count, size, column_stats: d
         file_size_in_bytes=size or 0,
         null_value_counts=null_counts or None,
         distinct_value_counts=distinct_counts or None,
+        lower_bounds=lower_bounds or None,
+        upper_bounds=upper_bounds or None,
+        column_uncompressed_sizes_in_bytes=column_sizes if any(column_sizes) else None,
     )
+
+
+def _coerce_bound(text, column_type):
+    """A histogram boundary, as the Python value the manifest compares.
+
+    `lower_bounds`/`upper_bounds` hold REAL decoded values on this path (the
+    catalog convention, `bounds_are_ordinal=False`), and `get_value_range`
+    orders them with `<`, so a bound must be the type the column is - a string
+    "10" would order before "9".
+
+    Returns None for anything that will not coerce cleanly, which costs a range
+    hint for that column and nothing else. Deliberately narrow: only the
+    categories whose text form is unambiguous.
+    """
+    if text is None:
+        return None
+    from opteryx.types.logical_type import LogicalCategory
+
+    category = getattr(column_type, "category", None)
+    try:
+        if category is LogicalCategory.INTEGER:
+            return int(text)
+        if category in (LogicalCategory.FLOAT, LogicalCategory.DECIMAL):
+            return float(text)
+        if category is LogicalCategory.VARCHAR:
+            return text
+        if category is LogicalCategory.BOOLEAN:
+            return text.lower() in ("t", "true", "1")
+    except (TypeError, ValueError):
+        return None
+    # DATE/TIMESTAMP deliberately absent: their text form depends on the
+    # server's DateStyle, so parsing one here would be a guess about a setting
+    # this service never saw.
+    return None
 
 
 class InvalidBucketError(RuntimeError):
@@ -717,18 +904,23 @@ def _write_postgres_stats_manifest(
         # for and which is already correct by this point.
         entry = _postgres_stats_file_entry(relation, row_count, size, column_stats)
         if entry is None:
-            return False
+            return None
         data = write_manifest_parquet([entry], relation)
         path = _stats_manifest_path(bucket, workspace, schema_name, table_name)
         output = file_io.new_output(path).create()
         output.write(data)
         output.close()
-        return True
+        # The PATH, not just success: the caller records it on the dataset
+        # document so `Dataset.describe` - and through it OData's
+        # `Custom.Statistics.*` and the Studio - can find these statistics. A
+        # manifest nothing can locate is one only the engine's own connector can
+        # read, which is where this started.
+        return path
     except Exception as exc:
         logger.info(
             "catalog sync: postgres statistics manifest not written (%s)", type(exc).__name__
         )
-        return False
+        return None
 
 
 def _postgres_columns(relation_schema, nullability: dict) -> list:
@@ -1597,6 +1789,7 @@ def delete_catalog_binding(
 @router.post("/v1/workspaces/{name}/catalog/sync")
 def sync_catalog_dataset_list(
     name: str,
+    analyze: bool = False,
     claims: Dict[str, Any] = Depends(require_bearer_token),
 ) -> dict:
     """Re-list the workspace's external catalog into stub dataset documents.
@@ -1643,7 +1836,7 @@ def sync_catalog_dataset_list(
         # `_metastore_for`: a PostgreSQL server has no metastore handle to return,
         # so the projection is a different function, not a different constructor.
         if binding.kind == "postgres":
-            listing, notes = _postgres_projection(binding, stub_lib, name)
+            listing, notes = _postgres_projection(binding, stub_lib, name, analyze=analyze)
         else:
             listing, notes = _external_projection(_metastore_for(binding, name), stub_lib)
     except HTTPException:
@@ -1689,6 +1882,8 @@ def sync_catalog_dataset_list(
             "updated": result.updated,
             "total": result.total,
             "unreadable": notes["unreadable"],
+            "unanalyzed": notes.get("unanalyzed", 0),
+            "analyzed": notes.get("analyzed", 0),
             "duration_ms": duration_ms,
         }
     )
@@ -1707,6 +1902,16 @@ def sync_catalog_dataset_list(
         # earlier run stored.
         "updated": result.updated,
         "unreadable": notes["unreadable"],
+        # How many listed relations the SOURCE holds no per-column statistics
+        # for, and how many this call ANALYZEd. A relation with none plans on its
+        # row count alone; `analyze=true` is the whole fix, and saying so here is
+        # what stops a workspace sitting un-analyzed while every refresh reports
+        # success. Absent for kinds that do not distinguish the two.
+        **(
+            {"unanalyzed": notes["unanalyzed"], "analyzed": notes["analyzed"]}
+            if "unanalyzed" in notes
+            else {}
+        ),
     }
 
 
