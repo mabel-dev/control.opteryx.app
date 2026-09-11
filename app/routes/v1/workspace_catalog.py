@@ -632,23 +632,45 @@ def _postgres_stats_file_entry(relation_schema, row_count, size, column_stats: d
     )
 
 
+class InvalidBucketError(RuntimeError):
+    """A metadata store reached the writer with no bucket - a broken invariant,
+    never a configuration state. `_workspace_metadata_store` raises a 501 for
+    the configuration case before a store is ever built."""
+
+
 def _workspace_metadata_store(workspace: str):
     """`(file_io, gcs_bucket)` for this workspace's own metadata storage.
 
-    The SAME handle `provision_catalog_namespace` builds. A workspace bound to
-    an external source still has its `$properties` document and its place in the
-    deployment's bucket - that is what makes its metadata storable at all - so
-    nothing new is configured here and no new credential is involved.
+    Nearly the handle `provision_catalog_namespace` builds, with one addition
+    that is the whole point: `gcs_bucket`. `OpteryxCatalog.__init__` defaults it
+    to None and stores it verbatim, and provisioning never needed it because it
+    only touches Firestore - so a handle built that way reports NO BUCKET, and
+    anything reading `catalog.gcs_bucket` gets None rather than the deployment's
+    storage. Every other caller that needs a location passes it in (the worker's
+    `_native_resolution`, odata's `_bucket_name`); this one does too.
+
+    Raises if the deployment has no bucket configured. That is not "no
+    statistics to store" - it is a deployment that cannot store a native
+    workspace's data either, and reporting it as a quiet no-op is precisely what
+    made an entire refresh look successful while writing nothing at all.
     """
     from opteryx_catalog import OpteryxCatalog
 
     from app.workspaces import _catalog_database
     from app.workspaces import _catalog_project
 
+    bucket = get_config("GCS_BUCKET")
+    if not bucket:
+        raise HTTPException(
+            status_code=status.HTTP_501_NOT_IMPLEMENTED,
+            detail="this deployment has no GCS_BUCKET configured, so workspace metadata "
+            "cannot be stored",
+        )
     catalog = OpteryxCatalog(
         workspace,
         firestore_project=_catalog_project(),
         firestore_database=_catalog_database(),
+        gcs_bucket=bucket,
     )
     return catalog.io, catalog.gcs_bucket
 
@@ -681,8 +703,10 @@ def _write_postgres_stats_manifest(
     and a storage failure must not cost the listing.
     """
     file_io, bucket = store
-    if not bucket:
-        return False
+    # `_workspace_metadata_store` refuses to return a store without one, so this
+    # is an invariant rather than a condition to tolerate.
+    if not bucket:  # pragma: no cover - see _workspace_metadata_store
+        raise InvalidBucketError("a metadata store was built with no bucket")
     try:
         from opteryx.models.manifest_io import write_manifest_parquet
 

@@ -22,6 +22,7 @@ A non-owner member and a total stranger must therefore be indistinguishable.
 """
 
 import logging
+import sys
 import types
 
 import pytest
@@ -1951,3 +1952,48 @@ def test_postgres_stats_entry_reads_the_n_distinct_convention():
 def test_postgres_stats_entry_is_none_without_anything_to_say():
     relation = _FakeRelation([("id", _FakeColumnType("INT64"))], name="t")
     assert route_module._postgres_stats_file_entry(relation, None, None, {}) is None
+
+
+def test_metadata_store_passes_the_configured_bucket_to_the_catalog(monkeypatch):
+    """`OpteryxCatalog` defaults `gcs_bucket` to None and stores it verbatim, so
+    a handle built without one reports NO BUCKET. That is what made a refresh
+    write four stub documents and zero manifests while reporting success."""
+    built = {}
+
+    class _FakeCatalog:
+        def __init__(self, workspace, **kwargs):
+            built.update(kwargs)
+            built["workspace"] = workspace
+            self.io = "file-io"
+            self.gcs_bucket = kwargs.get("gcs_bucket")
+
+    fake = types.ModuleType("opteryx_catalog")
+    fake.OpteryxCatalog = _FakeCatalog
+    monkeypatch.setitem(sys.modules, "opteryx_catalog", fake)
+    monkeypatch.setattr(route_module, "get_config", lambda key, default=None: "the-bucket")
+
+    file_io, bucket = route_module._workspace_metadata_store("aiven")
+    assert (file_io, bucket) == ("file-io", "the-bucket")
+    assert built["gcs_bucket"] == "the-bucket"
+    assert built["workspace"] == "aiven"
+
+
+def test_metadata_store_refuses_a_deployment_with_no_bucket(monkeypatch):
+    """Not "no statistics to store" - a deployment that cannot store a native
+    workspace's data either. Reporting it as a quiet no-op is what hid this."""
+    from fastapi import HTTPException
+
+    monkeypatch.setattr(route_module, "get_config", lambda key, default=None: None)
+    with pytest.raises(HTTPException) as caught:
+        route_module._workspace_metadata_store("aiven")
+    assert caught.value.status_code == 501
+    assert "GCS_BUCKET" in caught.value.detail
+
+
+def test_the_writer_treats_a_bucketless_store_as_a_broken_invariant():
+    """The configuration case is refused before a store exists, so reaching the
+    writer without one can only be a bug - and must not be swallowed."""
+    with pytest.raises(route_module.InvalidBucketError):
+        route_module._write_postgres_stats_manifest(
+            ("file-io", None), "ws", "public", "t", _FakeRelation([], name="t"), 1, 1, {}
+        )
