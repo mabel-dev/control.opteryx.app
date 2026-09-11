@@ -341,16 +341,25 @@ def _metastore_for(binding, workspace: str):
             f"{binding.kind!r} catalog",
         )
     if binding.kind == "postgres":
-        # Not a missing feature: there is no list to refresh. A stub projection
-        # mirrors an external CATALOG's table list into this one; a PostgreSQL
-        # server's tables are read live from its own information_schema at query
-        # time, so a mirror would only ever be a staler copy of the truth.
+        # A PostgreSQL server is not a metastore: there is nothing to hand the
+        # Iceberg constructor below. Its dataset list is projected by
+        # `_postgres_projection`, which the sync route dispatches to by kind.
         raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="a PostgreSQL-backed workspace has no dataset list to refresh - its "
-            "tables are read from the server as each query runs",
+            status_code=status.HTTP_501_NOT_IMPLEMENTED,
+            detail="a PostgreSQL-backed workspace has no metastore handle; its dataset "
+            "list is projected from the server's information_schema",
         )
 
+    return _iceberg_metastore_class()(workspace=workspace, **_binding_config(binding))
+
+
+def _binding_config(binding) -> dict:
+    """The binding's config with its stored credential decrypted and injected.
+
+    One copy of the material-free decrypt handling, shared by every path that
+    opens the customer's catalog from a SAVED binding. The plaintext exists in
+    the returned dict and nowhere else; nothing here logs or returns it.
+    """
     config = dict(binding.config)
     if binding.auth_mode == "stored":
         try:
@@ -366,8 +375,131 @@ def _metastore_for(binding, workspace: str):
                 "the dataset list is unchanged",
             ) from exc
         _inject(config, binding.inject_as, plaintext.decode("utf-8"))
+    return config
 
-    return _iceberg_metastore_class()(workspace=workspace, **config)
+
+def _pg_connector_class():
+    """opteryx-core's `PostgresConnector`, or a 501 saying which piece is missing.
+
+    The projection binds each table through the SAME connector the engine
+    queries with, so a column the engine would refuse at bind (an interval, an
+    array, an undeclared numeric) is exactly the column the listing reports as
+    unreadable - the stub never promises a table the query path cannot open.
+    """
+    try:
+        from opteryx.connectors.postgres_connector import PostgresConnector
+    except ImportError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_501_NOT_IMPLEMENTED,
+            detail="refreshing a PostgreSQL dataset list needs an opteryx-core release "
+            "with the PostgreSQL connector installed here",
+        ) from exc
+    return PostgresConnector
+
+
+# System schemas a listing never offers: they are the server's own, not the
+# customer's data, and information_schema views carry types the engine refuses.
+_POSTGRES_SYSTEM_SCHEMAS = ("pg_catalog", "information_schema")
+
+
+def _postgres_projection(binding, stub_lib) -> tuple:
+    """`(entries, notes)` for every table and view the PostgreSQL server lists.
+
+    The PostgreSQL counterpart of `_external_projection`. A schema is the
+    collection and a table is the dataset, so `public.planets` on the server is
+    dataset `planets` in collection `public` here - which is also exactly how
+    a query addresses it (`<workspace>.public.planets`), so the listing and the
+    query path agree by construction.
+
+    Per table this costs one Parse/Describe round trip (the engine's own bind:
+    exact OIDs and typmods, no data read) plus one `pg_class` row-count lookup;
+    the listing itself is one `information_schema.tables` query. A table the
+    engine cannot bind - a column type it refuses - is listed by name with
+    `RETAIN_DETAIL`, the same degradation `_external_projection` applies to a
+    table it can list but not open, and counted in `notes["unreadable"]`.
+
+    `assert_safe_host` runs before any connection is opened, for the same
+    reason `assert_safe_uri` gates an Iceberg refresh: the address came from a
+    customer and this service is about to connect to it.
+    """
+    connector_class = _pg_connector_class()
+    pg_query_text_rows = _pg_client()
+    if pg_query_text_rows is None:
+        raise HTTPException(
+            status_code=status.HTTP_501_NOT_IMPLEMENTED,
+            detail="refreshing a PostgreSQL dataset list needs an opteryx-core release "
+            "with the PostgreSQL connector installed here",
+        )
+
+    config = _binding_config(binding)
+    assert_safe_host(
+        config.get("host"),
+        "that address is not reachable from Opteryx - the server must be at a "
+        "public address",
+    )
+    gateway = connector_class(preserve_sql_case=binding.preserve_sql_case, **config)
+
+    placeholders = ", ".join(f"${index}" for index in range(1, len(_POSTGRES_SYSTEM_SCHEMAS) + 1))
+    rows = pg_query_text_rows(
+        gateway.connection_config,
+        "SELECT table_schema, table_name FROM information_schema.tables "
+        f"WHERE table_schema NOT IN ({placeholders}) "
+        "AND table_type IN ('BASE TABLE', 'VIEW', 'FOREIGN') "
+        "ORDER BY table_schema, table_name",
+        list(_POSTGRES_SYSTEM_SCHEMAS),
+    )
+
+    entries = []
+    notes = {"listed": 0, "unreadable": 0}
+    for schema_name, table_name in rows:
+        if schema_name.startswith("pg_"):
+            continue  # pg_toast and friends: server internals, never data
+        notes["listed"] += 1
+        try:
+            table = gateway.table_engine(f"{schema_name}.{table_name}", telemetry=None)
+            relation = table.get_dataset_schema()
+        except Exception as exc:
+            # The engine would refuse this table at bind for the same reason,
+            # so the listing must not promise it in full. Name only.
+            notes["unreadable"] += 1
+            logger.info(
+                "catalog sync: postgres table could not be bound (%s)", type(exc).__name__
+            )
+            entries.append((schema_name, table_name, {stub_lib.RETAIN_DETAIL: True}))
+            continue
+
+        detail: dict = {"schema": _postgres_columns(relation)}
+        if relation.row_count_estimate:
+            detail["statistics"] = {"row-count": int(relation.row_count_estimate)}
+        entries.append((schema_name, table_name, detail))
+
+    return entries, notes
+
+
+def _postgres_columns(relation_schema) -> list:
+    """A bound PostgreSQL relation's columns in the catalog's stored spelling.
+
+    `str(ColumnType)` IS the canonical display spelling (draken owns it), so a
+    projected column renders exactly as the engine renders it in SHOW COLUMNS.
+    DECIMAL additionally carries precision and scale as fields, which is what
+    `_stored_type_display` reads back; the string already includes them, the
+    fields are for readers that key on the numbers.
+    """
+    columns = []
+    for position, column in enumerate(relation_schema.columns, start=1):
+        column_type = column.column_type
+        entry = {
+            "id": position,
+            "name": column.name,
+            "type": str(column_type),
+            "nullable": True,
+        }
+        logical = column_type.logical
+        if logical is not None and logical.kind.name == "DECIMAL":
+            entry["precision"] = int(logical.precision)
+            entry["scale"] = int(logical.scale)
+        columns.append(entry)
+    return columns
 
 
 def _namespaces(metastore) -> list:
@@ -1248,7 +1380,13 @@ def sync_catalog_dataset_list(
 
     started = time.perf_counter()
     try:
-        listing, notes = _external_projection(_metastore_for(binding, name), stub_lib)
+        # Dispatch by kind HERE, at the one caller, rather than inside
+        # `_metastore_for`: a PostgreSQL server has no metastore handle to return,
+        # so the projection is a different function, not a different constructor.
+        if binding.kind == "postgres":
+            listing, notes = _postgres_projection(binding, stub_lib)
+        else:
+            listing, notes = _external_projection(_metastore_for(binding, name), stub_lib)
     except HTTPException:
         raise
     except Exception as exc:

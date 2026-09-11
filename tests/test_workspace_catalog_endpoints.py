@@ -1542,8 +1542,8 @@ def test_metastore_for_refuses_postgres_instead_of_building_an_iceberg_one(monke
     binding = _Binding("postgres", {"host": "db.example.com", "dbname": "app"})
     with pytest.raises(HTTPException) as caught:
         route_module._metastore_for(binding, "ws")
-    assert caught.value.status_code == 409
-    assert "no dataset list to refresh" in caught.value.detail
+    assert caught.value.status_code == 501
+    assert "no metastore handle" in caught.value.detail
 
 
 def test_probe_binding_routes_postgres_away_from_iceberg(monkeypatch):
@@ -1649,3 +1649,152 @@ def test_auth_mode_must_be_one_the_kind_offers():
         route_module.validate_and_write_binding("ws", body, "justin")
     assert caught.value.status_code == 400
     assert "does not support auth mode 'ambient'" in caught.value.detail
+
+
+# ---------------------------------------------------------------------------
+# PostgreSQL dataset-list projection: the sync route's counterpart of
+# `_external_projection`, binding each table through the engine's own connector.
+# ---------------------------------------------------------------------------
+
+
+class _FakeLogical:
+    def __init__(self, kind, precision=None, scale=None):
+        self.kind = types.SimpleNamespace(name=kind)
+        self.precision = precision
+        self.scale = scale
+
+
+class _FakeColumnType:
+    def __init__(self, spelling, logical=None):
+        self._spelling = spelling
+        self.logical = logical
+
+    def __str__(self):
+        return self._spelling
+
+
+class _FakeRelation:
+    def __init__(self, columns, row_count_estimate=None):
+        self.columns = [
+            types.SimpleNamespace(name=name, column_type=column_type) for name, column_type in columns
+        ]
+        self.row_count_estimate = row_count_estimate
+
+
+class _FakeTable:
+    def __init__(self, relation=None, error=None):
+        self._relation = relation
+        self._error = error
+
+    def get_dataset_schema(self):
+        if self._error is not None:
+            raise self._error
+        return self._relation
+
+
+class _FakeGateway:
+    """Attribute-shaped like opteryx.connectors.postgres_connector.PostgresConnector."""
+
+    tables = {}
+    constructed = []
+
+    def __init__(self, **config):
+        type(self).constructed.append(config)
+        self.connection_config = {k: v for k, v in config.items() if k != "preserve_sql_case"}
+
+    def table_engine(self, name, telemetry=None):
+        return type(self).tables[name]
+
+
+def _postgres_fixture(monkeypatch, listing_rows, tables):
+    _FakeGateway.tables = tables
+    _FakeGateway.constructed = []
+    monkeypatch.setattr(route_module, "_pg_connector_class", lambda: _FakeGateway)
+    monkeypatch.setattr(route_module, "_pg_client", lambda: lambda config, sql, params: listing_rows)
+    monkeypatch.setattr(route_module, "assert_safe_host", lambda *a, **k: None)
+    monkeypatch.setattr(route_module, "_binding_config", lambda binding: dict(binding.config, password="pw"))
+
+
+def test_postgres_projection_lists_schema_dot_table_with_columns_and_row_count(monkeypatch):
+    relation = _FakeRelation(
+        [
+            ("id", _FakeColumnType("INT32")),
+            ("mass", _FakeColumnType("DECIMAL(6, 1)", _FakeLogical("DECIMAL", 6, 1))),
+            ("seen", _FakeColumnType("TIMESTAMP[us]", _FakeLogical("TIMESTAMP"))),
+        ],
+        row_count_estimate=9,
+    )
+    _postgres_fixture(
+        monkeypatch,
+        [["public", "planets"], ["pg_toast", "pg_toast_1"]],
+        {"public.planets": _FakeTable(relation)},
+    )
+    binding = _Binding("postgres", {"host": "db.example.com", "dbname": "app", "user": "r"}, "stored")
+    binding.preserve_sql_case = False
+
+    entries, notes = route_module._postgres_projection(binding, FakeStubLib())
+
+    # pg_toast is server internals, never listed
+    assert notes == {"listed": 1, "unreadable": 0}
+    assert len(entries) == 1
+    collection, name, detail = entries[0]
+    assert (collection, name) == ("public", "planets")
+    assert detail["statistics"] == {"row-count": 9}
+    assert [c["name"] for c in detail["schema"]] == ["id", "mass", "seen"]
+    assert detail["schema"][0] == {"id": 1, "name": "id", "type": "INT32", "nullable": True}
+    assert detail["schema"][1]["type"] == "DECIMAL(6, 1)"
+    assert detail["schema"][1]["precision"] == 6 and detail["schema"][1]["scale"] == 1
+    assert "precision" not in detail["schema"][2]
+    # the credential reached the connector, and the binding's case rule went with it
+    assert _FakeGateway.constructed[0]["password"] == "pw"
+    assert _FakeGateway.constructed[0]["preserve_sql_case"] is False
+
+
+def test_postgres_projection_names_a_table_the_engine_cannot_bind(monkeypatch):
+    """A column type the engine refuses (interval, arrays, an undeclared
+    numeric) is exactly the table the listing must not promise in full: named
+    with RETAIN_DETAIL and counted, the same degradation Iceberg gets."""
+    _postgres_fixture(
+        monkeypatch,
+        [["public", "ok"], ["public", "weird"]],
+        {
+            "public.ok": _FakeTable(_FakeRelation([("a", _FakeColumnType("INT64"))])),
+            "public.weird": _FakeTable(error=ValueError("column 'gap' is interval")),
+        },
+    )
+    binding = _Binding("postgres", {"host": "db.example.com"}, "stored")
+    binding.preserve_sql_case = False
+
+    entries, notes = route_module._postgres_projection(binding, FakeStubLib())
+    assert notes == {"listed": 2, "unreadable": 1}
+    assert entries[1] == ("public", "weird", {"retain-detail": True})
+    assert "statistics" not in entries[0][2]  # no estimate -> no block, never a zero
+
+
+def test_postgres_projection_checks_the_host_before_connecting(monkeypatch):
+    seen = {}
+    monkeypatch.setattr(route_module, "_pg_connector_class", lambda: _FakeGateway)
+    monkeypatch.setattr(route_module, "_pg_client", lambda: lambda *a: (_ for _ in ()).throw(AssertionError("connected")))
+    monkeypatch.setattr(route_module, "_binding_config", lambda binding: dict(binding.config))
+
+    def _refuse(host, message=None):
+        seen["host"] = host
+        raise route_module.HTTPException(status_code=400, detail="blocked")
+
+    monkeypatch.setattr(route_module, "assert_safe_host", _refuse)
+    binding = _Binding("postgres", {"host": "10.0.0.5", "dbname": "app"})
+    with pytest.raises(route_module.HTTPException):
+        route_module._postgres_projection(binding, FakeStubLib())
+    assert seen["host"] == "10.0.0.5"
+
+
+def test_postgres_projection_needs_the_core_connector(monkeypatch):
+    from fastapi import HTTPException
+
+    def _missing():
+        raise HTTPException(status_code=501, detail="needs an opteryx-core release")
+
+    monkeypatch.setattr(route_module, "_pg_connector_class", _missing)
+    with pytest.raises(HTTPException) as caught:
+        route_module._postgres_projection(_Binding("postgres", {"host": "h"}), FakeStubLib())
+    assert caught.value.status_code == 501

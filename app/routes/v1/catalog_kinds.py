@@ -335,12 +335,11 @@ def build_capabilities() -> dict:
         "no_catalog_client",
         "Testing a connection is not available on this deployment.",
     )
-    # Iceberg only, and not an oversight: a dataset list is a STUB PROJECTION of
-    # a catalog's tables, and a PostgreSQL-backed workspace has none to refresh -
-    # its tables are the server's own, read live at query time. `_metastore_for`
-    # refuses that kind for the same reason.
+    # Either source can be projected into a stub listing: Iceberg through its
+    # metastore, PostgreSQL through the engine's own connector binding each
+    # table (`_postgres_projection`). The stub library is needed for both.
     dataset_list_sync = _capability(
-        iceberg_ok and _has_stub_lib(),
+        (iceberg_ok or _has_postgres()) and _has_stub_lib(),
         "no_catalog_client",
         "Refreshing the dataset list is not available on this deployment.",
     )
