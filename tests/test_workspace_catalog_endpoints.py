@@ -2109,3 +2109,39 @@ def test_no_manifest_written_means_no_pointer_recorded(monkeypatch):
 
     entries, _ = route_module._postgres_projection(binding, FakeStubLib(), "ws")
     assert "manifest_list" not in entries[0][2]
+
+
+def test_bounds_are_ordinals_because_one_array_holds_every_column():
+    """`min_values`/`max_values` is ONE draken ARRAY spanning every column of the
+    relation, and an ARRAY carries one child type - so a table's real bounds (an
+    int, a float, a str) cannot go in it. `ColumnType.ordinalize` maps them all
+    onto monotonic int64, which is what ANALYZE writes and `prune_files` reads."""
+    from opteryx.types import logical_type as lt
+
+    # an integer ordinalizes to itself, which is why `id` reads 1..9
+    assert route_module._ordinal_bounds("1", "9", lt.INT64) == (1, 9)
+    # a type ordinalize refuses gives up BOTH ends - a half-range is worse than none
+    assert route_module._ordinal_bounds("2024-01-01", "2024-12-31", lt.DATE) == (None, None)
+    # so does a value that will not coerce
+    assert route_module._ordinal_bounds("not-a-number", "9", lt.INT64) == (None, None)
+    # and a missing end
+    assert route_module._ordinal_bounds(None, "9", lt.INT64) == (None, None)
+
+
+def test_a_column_with_no_bounds_still_holds_its_position():
+    """The bound lists are positional and parallel to the schema; a gap would
+    shift every later column's statistics onto the wrong column."""
+    from opteryx.types import logical_type as lt
+
+    # real ColumnTypes: `_ordinal_bounds` reads `.category`, which the display
+    # double does not carry
+    relation = _FakeRelation([("a", lt.INT64), ("b", lt.INT64)], name="t")
+    CS = route_module._ColumnStats
+    entry = route_module._postgres_stats_file_entry(
+        relation,
+        10,
+        4096,
+        {"b": CS(null_frac=0.0, n_distinct=2.0, avg_width=8, low="5", high="7")},
+    )
+    assert len(entry.min_values) == 2
+    assert entry.min_values[0] is None  # 'a' had no statistics

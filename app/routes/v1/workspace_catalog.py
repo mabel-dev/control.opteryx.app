@@ -834,6 +834,40 @@ def _write_postgres_stats_manifest(
         return None
 
 
+def _ordinal_bounds(low, high, column_type):
+    """A column's `pg_stats` histogram ends as monotonic int64 ordinals.
+
+    `ordinalize` takes the column's own value type, and what `pg_stats` hands
+    over is TEXT, so each bound is coerced to the column's Python type first.
+    Either end failing gives up BOTH: a min without its max is not a range, and
+    a half-range is worse than none.
+
+    Types `ordinalize` refuses (DATE and TIMESTAMP want a bind-normalised
+    integer, ARRAY and DECIMAL128 are unsupported outright) simply get no
+    bounds. That costs a range hint for those columns and nothing else.
+    """
+    if low is None or high is None or column_type is None:
+        return None, None
+    from opteryx.types.logical_type import LogicalCategory
+
+    category = getattr(column_type, "category", None)
+    try:
+        if category is LogicalCategory.INTEGER:
+            low_value, high_value = int(low), int(high)
+        elif category in (LogicalCategory.FLOAT, LogicalCategory.DECIMAL):
+            low_value, high_value = float(low), float(high)
+        elif category in (LogicalCategory.VARCHAR, LogicalCategory.NVARCHAR):
+            low_value, high_value = low, high
+        elif category is LogicalCategory.BOOLEAN:
+            low_value = low.lower() in ("t", "true", "1")
+            high_value = high.lower() in ("t", "true", "1")
+        else:
+            return None, None
+        return column_type.ordinalize(low_value), column_type.ordinalize(high_value)
+    except Exception:
+        return None, None
+
+
 def _postgres_stats_file_entry(relation_schema, row_count, size, column_stats: dict):
     """One `FileEntry` carrying a relation's statistics, or None if there are none.
 
@@ -861,6 +895,8 @@ def _postgres_stats_file_entry(relation_schema, row_count, size, column_stats: d
     # which is what makes position and field id the same number here.
     null_counts = []
     column_sizes = []
+    min_values = []
+    max_values = []
     # ZERO-BASED, and that is not a detail. These columns carry no
     # catalog-assigned field id, so `Manifest._resolve_field_id` falls back to
     # the column's POSITION in the load-time schema (`enumerate(schema.columns)`,
@@ -874,17 +910,24 @@ def _postgres_stats_file_entry(relation_schema, row_count, size, column_stats: d
             # statistics onto the wrong column.
             column_sizes.append(0)
             null_counts.append(None)
+            min_values.append(None)
+            max_values.append(None)
             continue
         # avg_width is bytes per value; times the rows is the column's size, the
         # same quantity a parquet manifest records as an uncompressed size.
         column_sizes.append(int(stats.avg_width * row_count) if row_count else 0)
         null_counts.append(int(round(stats.null_frac * row_count)) if row_count else None)
+        low, high = _ordinal_bounds(stats.low, stats.high, column.column_type)
+        min_values.append(low)
+        max_values.append(high)
     return FileEntry(
         file_path=f"postgres://{relation_schema.name}",
         file_format="POSTGRES",
         record_count=row_count,
         file_size_in_bytes=size or 0,
         null_counts=null_counts if any(c is not None for c in null_counts) else None,
+        min_values=min_values if any(v is not None for v in min_values) else None,
+        max_values=max_values if any(v is not None for v in max_values) else None,
         column_uncompressed_sizes_in_bytes=column_sizes if any(column_sizes) else None,
     )
     # DISTINCT COUNTS ARE ABSENT TOO, and for a harder reason than the bounds:
@@ -896,18 +939,20 @@ def _postgres_stats_file_entry(relation_schema, row_count, size, column_stats: d
     # here wrote a value that was dropped on the way to storage and read back as
     # None, which is the same silent-drop this function has now hit twice.
     #
-    # VALUE BOUNDS ARE DELIBERATELY ABSENT. `pg_stats` has them (the first and
-    # last histogram boundary) and they would sharpen selectivity, but the
-    # manifest carries min/max in ONE array column across every column of the
-    # relation, so a table mixing INT32, DECIMAL and VARCHAR hands
-    # `vector_from_sequence` a heterogeneous list and it raises `std::bad_cast`
-    # - which is exactly how this was found: the only table with statistics for
-    # all 20 of its columns was the only one whose manifest failed to write.
+    # BOUNDS ARE ORDINALS, because they have to be. `min_values`/`max_values` is
+    # ONE draken ARRAY column spanning every column of the relation, and an ARRAY
+    # carries one child type for the whole column - the first non-null element
+    # fixes the leaf and a later element of another type is a hard error. Passing
+    # a table's real bounds (an int for INT32, a float for DECIMAL, a str for
+    # VARCHAR) raises `std::bad_cast`, which is exactly how this was found: the
+    # only table with statistics for all 20 of its columns was the only one whose
+    # manifest failed to write.
     #
-    # The representation that does work is the ordinal encoding ANALYZE uses
-    # (`Vector.ordinalize`, paired with `Manifest(bounds_are_ordinal=True)`),
-    # and adopting it changes how `prune_files` reads every bound. That is a
-    # deliberate piece of work, not something to bolt on here.
+    # `ColumnType.ordinalize` maps every type onto a monotonic int64, which is
+    # the encoding ANALYZE writes and `prune_files` already knows how to read -
+    # PAIRED WITH `Manifest(bounds_are_ordinal=True)` at the reader, without
+    # which a predicate literal is compared against an ordinal and matches
+    # nothing.
 
 
 def _postgres_columns(relation_schema, nullability: dict) -> list:
