@@ -1657,6 +1657,20 @@ def test_auth_mode_must_be_one_the_kind_offers():
 # ---------------------------------------------------------------------------
 
 
+def _core_carries_distinct_counts() -> bool:
+    """Whether the opteryx-core THIS SERVICE resolves can hold a per-column NDV.
+
+    The manifest format belongs to opteryx-core and both the writer (here) and
+    the reader (the engine) must agree on it, so what this service can project
+    is bounded by the core it runs against - not by the version in the tree.
+    """
+    import dataclasses
+
+    from opteryx.models.file_entry import FileEntry
+
+    return any(f.name == "distinct_value_counts" for f in dataclasses.fields(FileEntry))
+
+
 class _FakeLogical:
     def __init__(self, kind, precision=None, scale=None):
         self.kind = types.SimpleNamespace(name=kind)
@@ -1674,7 +1688,8 @@ class _FakeColumnType:
 
 
 class _FakeRelation:
-    def __init__(self, columns, row_count_estimate=None):
+    def __init__(self, columns, row_count_estimate=None, name="t"):
+        self.name = name
         self.columns = [
             types.SimpleNamespace(name=name, column_type=column_type) for name, column_type in columns
         ]
@@ -1706,12 +1721,14 @@ class _FakeGateway:
         return type(self).tables[name]
 
 
-def _postgres_fixture(monkeypatch, listing_rows, tables, nullability_rows=(), size_rows=()):
+def _postgres_fixture(monkeypatch, listing_rows, tables, nullability_rows=(), size_rows=(), stats_rows=(), written=None):
     """The projection asks three whole-database questions: the table list, the
     column nullability, and the table sizes. The double answers each by the
     relation it names, so a test states only the rows it cares about."""
     _FakeGateway.tables = tables
     _FakeGateway.constructed = []
+    if written is None:
+        written = []
 
     def _rows(config, sql, params):
         if "information_schema.tables" in sql:
@@ -1720,12 +1737,24 @@ def _postgres_fixture(monkeypatch, listing_rows, tables, nullability_rows=(), si
             return [list(row) for row in nullability_rows]
         if "pg_total_relation_size" in sql:
             return [list(row) for row in size_rows]
+        if "pg_catalog.pg_stats" in sql:
+            return [list(row) for row in stats_rows]
         raise AssertionError(f"unexpected projection query: {sql}")
 
     monkeypatch.setattr(route_module, "_pg_connector_class", lambda: _FakeGateway)
     monkeypatch.setattr(route_module, "_pg_client", lambda: _rows)
     monkeypatch.setattr(route_module, "assert_safe_host", lambda *a, **k: None)
     monkeypatch.setattr(route_module, "_binding_config", lambda binding: dict(binding.config, password="pw"))
+    # The metadata store is the workspace's own; `written` records what a refresh
+    # would have put in it so a test can assert the manifest without any storage.
+    monkeypatch.setattr(route_module, "_workspace_metadata_store", lambda ws: (None, "the-bucket"))
+    monkeypatch.setattr(
+        route_module,
+        "_write_postgres_stats_manifest",
+        lambda store, ws, schema, table, relation, row_count, size, stats: written.append(
+            (ws, schema, table, row_count, stats)
+        ),
+    )
 
 
 def test_postgres_projection_lists_schema_dot_table_with_columns_and_row_count(monkeypatch):
@@ -1750,7 +1779,7 @@ def test_postgres_projection_lists_schema_dot_table_with_columns_and_row_count(m
     binding = _Binding("postgres", {"host": "db.example.com", "dbname": "app", "user": "r"}, "stored")
     binding.preserve_sql_case = False
 
-    entries, notes = route_module._postgres_projection(binding, FakeStubLib())
+    entries, notes = route_module._postgres_projection(binding, FakeStubLib(), "ws")
 
     # pg_toast is server internals, never listed
     assert notes == {"listed": 1, "unreadable": 0}
@@ -1788,7 +1817,7 @@ def test_postgres_projection_names_a_table_the_engine_cannot_bind(monkeypatch):
     binding = _Binding("postgres", {"host": "db.example.com"}, "stored")
     binding.preserve_sql_case = False
 
-    entries, notes = route_module._postgres_projection(binding, FakeStubLib())
+    entries, notes = route_module._postgres_projection(binding, FakeStubLib(), "ws")
     assert notes == {"listed": 2, "unreadable": 1}
     assert entries[1] == ("public", "weird", {"retain-detail": True})
     assert "statistics" not in entries[0][2]  # no estimate -> no block, never a zero
@@ -1807,7 +1836,7 @@ def test_postgres_projection_checks_the_host_before_connecting(monkeypatch):
     monkeypatch.setattr(route_module, "assert_safe_host", _refuse)
     binding = _Binding("postgres", {"host": "10.0.0.5", "dbname": "app"})
     with pytest.raises(route_module.HTTPException):
-        route_module._postgres_projection(binding, FakeStubLib())
+        route_module._postgres_projection(binding, FakeStubLib(), "ws")
     assert seen["host"] == "10.0.0.5"
 
 
@@ -1819,7 +1848,7 @@ def test_postgres_projection_needs_the_core_connector(monkeypatch):
 
     monkeypatch.setattr(route_module, "_pg_connector_class", _missing)
     with pytest.raises(HTTPException) as caught:
-        route_module._postgres_projection(_Binding("postgres", {"host": "h"}), FakeStubLib())
+        route_module._postgres_projection(_Binding("postgres", {"host": "h"}), FakeStubLib(), "ws")
     assert caught.value.status_code == 501
 
 
@@ -1837,7 +1866,7 @@ def test_postgres_projection_leaves_a_column_nullable_when_the_lookup_is_silent(
     binding = _Binding("postgres", {"host": "db.example.com"}, "stored")
     binding.preserve_sql_case = False
 
-    entries, _ = route_module._postgres_projection(binding, FakeStubLib())
+    entries, _ = route_module._postgres_projection(binding, FakeStubLib(), "ws")
     columns = {c["name"]: c["nullable"] for c in entries[0][2]["schema"]}
     assert columns == {"a": False, "b": True}
 
@@ -1856,5 +1885,69 @@ def test_postgres_projection_omits_a_size_a_view_has_no_answer_for(monkeypatch):
     binding = _Binding("postgres", {"host": "db.example.com"}, "stored")
     binding.preserve_sql_case = False
 
-    entries, _ = route_module._postgres_projection(binding, FakeStubLib())
+    entries, _ = route_module._postgres_projection(binding, FakeStubLib(), "ws")
     assert entries[0][2]["statistics"] == {"row-count": 5}
+
+
+def test_postgres_projection_writes_a_stats_manifest_per_relation(monkeypatch):
+    """`pg_stats` reaches the planner as a HINT manifest, one file per relation,
+    rewritten by each refresh. The listing and the manifest are built from the
+    same pass, so they cannot disagree about which tables exist."""
+    written = []
+    relation = _FakeRelation(
+        [("id", _FakeColumnType("INT64")), ("name", _FakeColumnType("VARCHAR"))],
+        row_count_estimate=1000,
+        name="planets",
+    )
+    _postgres_fixture(
+        monkeypatch,
+        [["public", "planets"]],
+        {"public.planets": _FakeTable(relation)},
+        size_rows=[["public", "planets", "40960"]],
+        stats_rows=[
+            ["public", "planets", "id", "0.0", "-1"],
+            ["public", "planets", "name", "0.25", "12"],
+        ],
+        written=written,
+    )
+    binding = _Binding("postgres", {"host": "db.example.com"}, "stored")
+    binding.preserve_sql_case = False
+
+    route_module._postgres_projection(binding, FakeStubLib(), "aiven")
+
+    assert len(written) == 1
+    workspace, schema_name, table_name, row_count, stats = written[0]
+    assert (workspace, schema_name, table_name) == ("aiven", "public", "planets")
+    assert row_count == 1000
+    assert stats == {"id": (0.0, -1.0), "name": (0.25, 12.0)}
+
+
+@pytest.mark.skipif(
+    not _core_carries_distinct_counts(),
+    reason="this deployment's opteryx-core predates FileEntry.distinct_value_counts; "
+    "the refresh degrades to no statistics manifest (logged), which "
+    "_write_postgres_stats_manifest already handles",
+)
+def test_postgres_stats_entry_reads_the_n_distinct_convention():
+    """PostgreSQL states `n_distinct` as a COUNT when positive and as a RATIO of
+    the row count when negative (-1 being "distinct in every row", its way of
+    describing a key without knowing the table's size). Both are ANALYZE
+    estimates, so both are stored `is_exact=False`."""
+    relation = _FakeRelation(
+        [("id", _FakeColumnType("INT64")), ("kind", _FakeColumnType("VARCHAR"))],
+        name="t",
+    )
+    entry = route_module._postgres_stats_file_entry(
+        relation, 1000, 40960, {"id": (0.0, -1.0), "kind": (0.5, 4.0)}
+    )
+    # A relation, not a file - the scheme says so wherever a manifest is rendered.
+    assert entry.file_path.startswith("postgres://")
+    assert entry.record_count == 1000
+    assert entry.distinct_value_counts[1] == (1000, False)  # -1 ratio * 1000 rows
+    assert entry.distinct_value_counts[2] == (4, False)  # a plain count
+    assert entry.null_value_counts[2] == 500  # 0.5 of 1000
+
+
+def test_postgres_stats_entry_is_none_without_anything_to_say():
+    relation = _FakeRelation([("id", _FakeColumnType("INT64"))], name="t")
+    assert route_module._postgres_stats_file_entry(relation, None, None, {}) is None

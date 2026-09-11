@@ -16,7 +16,7 @@ dependencies = [
     "google-cloud-secret-manager==2.30.0",
     "opteryx-catalog[kms]>=0.4.141",
     "opteryx-shared-services[web,storage,secrets]>=0.2.2",
-    "opteryx-core>=0.9.99",
+    "opteryx-core>=0.9.110",
     "opteryx-access>=0.2.12",
     "opteryx-iceberg>=0.1.9",
     "python-jose[cryptography]==3.5.0",

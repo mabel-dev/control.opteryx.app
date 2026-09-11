@@ -402,7 +402,7 @@ def _pg_connector_class():
 _POSTGRES_SYSTEM_SCHEMAS = ("pg_catalog", "information_schema")
 
 
-def _postgres_projection(binding, stub_lib) -> tuple:
+def _postgres_projection(binding, stub_lib, workspace: str) -> tuple:
     """`(entries, notes)` for every table and view the PostgreSQL server lists.
 
     The PostgreSQL counterpart of `_external_projection`. A schema is the
@@ -456,6 +456,15 @@ def _postgres_projection(binding, stub_lib) -> tuple:
     # size is never part of a result at all.
     nullability = _postgres_nullability(pg_query_text_rows, gateway, placeholders, system_schemas)
     sizes = _postgres_table_sizes(pg_query_text_rows, gateway)
+    # `pg_stats` is ANALYZE's own output - null fractions and distinct counts the
+    # server has already computed. They reach the planner as a HINT manifest
+    # (never authoritative: the server moves under them), which is what lets a
+    # PostgreSQL relation be costed for selectivity, join ordering and distinct
+    # counts through the estimator's existing surface.
+    column_stats = _postgres_column_stats(
+        pg_query_text_rows, gateway, placeholders, system_schemas
+    )
+    store = _workspace_metadata_store(workspace)
 
     entries = []
     notes = {"listed": 0, "unreadable": 0}
@@ -489,7 +498,46 @@ def _postgres_projection(binding, stub_lib) -> tuple:
             detail["statistics"] = statistics
         entries.append((schema_name, table_name, detail))
 
+        _write_postgres_stats_manifest(
+            store,
+            workspace,
+            schema_name,
+            table_name,
+            relation,
+            relation.row_count_estimate,
+            size,
+            column_stats.get((schema_name, table_name), {}),
+        )
+
     return entries, notes
+
+
+def _postgres_column_stats(pg_query_text_rows, gateway, placeholders, system_schemas) -> dict:
+    """`{(schema, table): {column: (null_frac, n_distinct)}}` from `pg_stats`.
+
+    One query for the whole database. PostgreSQL computed these during ANALYZE,
+    so they cost nothing to read - unlike the Iceberg path's per-column stats,
+    which need a manifest read per table.
+
+    A table nobody has ANALYZEd is simply absent, and so is a column: `pg_stats`
+    has a row only where statistics exist. Absence means "not known", never zero.
+    """
+    rows = pg_query_text_rows(
+        gateway.connection_config,
+        "SELECT schemaname, tablename, attname, null_frac::text, n_distinct::text "
+        "FROM pg_catalog.pg_stats "
+        f"WHERE schemaname NOT IN ({placeholders})",
+        system_schemas,
+    )
+    stats: dict = {}
+    for schema_name, table_name, column_name, null_frac, n_distinct in rows:
+        if null_frac is None or n_distinct is None:
+            continue
+        stats.setdefault((schema_name, table_name), {})[column_name] = (
+            float(null_frac),
+            float(n_distinct),
+        )
+    return stats
 
 
 def _postgres_nullability(pg_query_text_rows, gateway, placeholders, system_schemas) -> dict:
@@ -538,6 +586,125 @@ def _postgres_table_sizes(pg_query_text_rows, gateway) -> dict:
             continue
         sizes[(schema_name, table_name)] = int(size)
     return sizes
+
+
+def _postgres_stats_file_entry(relation_schema, row_count, size, column_stats: dict):
+    """One `FileEntry` carrying a relation's statistics, or None if there are none.
+
+    A `postgres://` path rather than a blob path, because this entry describes a
+    RELATION on a server, not a file anyone can open. The scheme says so at every
+    site that renders a manifest. What it must NOT do is carry the hint-versus-law
+    decision - that is `Manifest.stats_are_authoritative`, set by the reader, so a
+    consumer can never be caught having forgotten to parse a prefix.
+
+    `n_distinct` is PostgreSQL's own convention: a positive number is a count, a
+    NEGATIVE one is a ratio of the row count (-1 means "distinct in every row",
+    which is how it expresses a key without knowing the table's size). It is an
+    ANALYZE estimate either way, so it is stored with `is_exact=False`.
+    """
+    from opteryx.models.file_entry import FileEntry
+
+    if not column_stats and row_count is None:
+        return None
+
+    null_counts = {}
+    distinct_counts = {}
+    for position, column in enumerate(relation_schema.columns, start=1):
+        stats = column_stats.get(column.name)
+        if stats is None:
+            continue
+        null_frac, n_distinct = stats
+        if row_count:
+            null_counts[position] = int(round(null_frac * row_count))
+            if n_distinct < 0:
+                # a ratio of the row count, per PostgreSQL's convention
+                distinct_counts[position] = (max(1, int(round(-n_distinct * row_count))), False)
+            elif n_distinct > 0:
+                distinct_counts[position] = (int(n_distinct), False)
+
+    return FileEntry(
+        file_path=f"postgres://{relation_schema.name}",
+        file_format="POSTGRES",
+        record_count=row_count,
+        file_size_in_bytes=size or 0,
+        null_value_counts=null_counts or None,
+        distinct_value_counts=distinct_counts or None,
+    )
+
+
+def _workspace_metadata_store(workspace: str):
+    """`(file_io, gcs_bucket)` for this workspace's own metadata storage.
+
+    The SAME handle `provision_catalog_namespace` builds. A workspace bound to
+    an external source still has its `$properties` document and its place in the
+    deployment's bucket - that is what makes its metadata storable at all - so
+    nothing new is configured here and no new credential is involved.
+    """
+    from opteryx_catalog import OpteryxCatalog
+
+    from app.workspaces import _catalog_database
+    from app.workspaces import _catalog_project
+
+    catalog = OpteryxCatalog(
+        workspace,
+        firestore_project=_catalog_project(),
+        firestore_database=_catalog_database(),
+    )
+    return catalog.io, catalog.gcs_bucket
+
+
+def _stats_manifest_path(bucket: str, workspace: str, schema_name: str, table_name: str) -> str:
+    """Where a relation's statistics manifest lives.
+
+    ⛔ MUST match `PostgresConnector.stats_manifest_path` in opteryx-core, which
+    is the READER. The two cannot share code - the engine does not import the
+    control plane - so they share this comment instead: the layout is the one
+    `OpteryxConnector._dataset_location` produces plus `metadata/`, and the file
+    is named for the dataset because there is no snapshot id to name it after.
+    """
+    return (
+        f"gs://{bucket}/{workspace}/{schema_name}/{table_name}"
+        f"/metadata/manifest-{table_name}.parquet"
+    )
+
+
+def _write_postgres_stats_manifest(
+    store, workspace, schema_name, table_name, relation, row_count, size, column_stats
+):
+    """Write one relation's statistics manifest where the engine looks for it.
+
+    Each refresh REWRITES the one file rather than adding a snapshot's worth, so
+    a workspace's metadata does not grow with how often anyone presses refresh.
+
+    Never fails the refresh. The dataset listing is what the caller asked for and
+    it is already correct by this point; statistics are an optimisation on top,
+    and a storage failure must not cost the listing.
+    """
+    file_io, bucket = store
+    if not bucket:
+        return False
+    try:
+        from opteryx.models.manifest_io import write_manifest_parquet
+
+        # Built INSIDE the boundary on purpose. The manifest format is
+        # opteryx-core's, and this service resolves its own copy of it - one too
+        # old to carry a field this writes would otherwise raise here and cost
+        # the caller the dataset listing, which is the thing they actually asked
+        # for and which is already correct by this point.
+        entry = _postgres_stats_file_entry(relation, row_count, size, column_stats)
+        if entry is None:
+            return False
+        data = write_manifest_parquet([entry], relation)
+        path = _stats_manifest_path(bucket, workspace, schema_name, table_name)
+        output = file_io.new_output(path).create()
+        output.write(data)
+        output.close()
+        return True
+    except Exception as exc:
+        logger.info(
+            "catalog sync: postgres statistics manifest not written (%s)", type(exc).__name__
+        )
+        return False
 
 
 def _postgres_columns(relation_schema, nullability: dict) -> list:
@@ -1452,7 +1619,7 @@ def sync_catalog_dataset_list(
         # `_metastore_for`: a PostgreSQL server has no metastore handle to return,
         # so the projection is a different function, not a different constructor.
         if binding.kind == "postgres":
-            listing, notes = _postgres_projection(binding, stub_lib)
+            listing, notes = _postgres_projection(binding, stub_lib, name)
         else:
             listing, notes = _external_projection(_metastore_for(binding, name), stub_lib)
     except HTTPException:

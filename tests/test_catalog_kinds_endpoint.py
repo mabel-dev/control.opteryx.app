@@ -29,12 +29,15 @@ def as_caller():
 def deployment(monkeypatch):
     """Pin every capability probe, so these test the REPORT, not this venv."""
 
-    def _set(binding=True, kms=True, kms_key=True, stub=True, iceberg=True, identity=None):
+    def _set(
+        binding=True, kms=True, kms_key=True, stub=True, iceberg=True, postgres=True, identity=None
+    ):
         monkeypatch.setattr(route_module, "_has_binding_lib", lambda: binding)
         monkeypatch.setattr(route_module, "_has_kms_lib", lambda: kms)
         monkeypatch.setattr(route_module, "_kms_key", lambda: "projects/k" if kms_key else None)
         monkeypatch.setattr(route_module, "_has_stub_lib", lambda: stub)
         monkeypatch.setattr(route_module, "_has_iceberg", lambda: iceberg)
+        monkeypatch.setattr(route_module, "_has_postgres", lambda: postgres)
         monkeypatch.setattr(
             route_module, "get_config", lambda key, default=None: identity or default
         )
@@ -99,7 +102,9 @@ def test_a_library_too_old_closes_own_catalog(deployment):
 
 
 def test_no_catalog_client_closes_both_diagnostics(deployment):
-    deployment(iceberg=False)
+    # Both clients absent: either one alone keeps the connection test meaningful,
+    # since the per-kind refusal lives in `_probe_binding`, not in this flag.
+    deployment(iceberg=False, postgres=False)
     caps = client.get("/v1/catalog-kinds").json()["capabilities"]
     assert caps["test_connection"]["available"] is False
     assert caps["dataset_list_sync"]["available"] is False
@@ -114,7 +119,9 @@ def test_missing_stub_library_closes_only_the_sync(deployment):
 
 def test_the_route_never_501s_however_bare_the_deployment(deployment):
     """The point of the route: it reports the gaps rather than becoming one."""
-    deployment(binding=False, kms=False, kms_key=False, stub=False, iceberg=False)
+    deployment(
+        binding=False, kms=False, kms_key=False, stub=False, iceberg=False, postgres=False
+    )
     response = client.get("/v1/catalog-kinds")
     assert response.status_code == 200
     caps = response.json()["capabilities"]
@@ -186,3 +193,16 @@ def test_postgres_field_paths_match_the_connector_keywords(deployment):
     }
     for field in postgres["fields"]:
         assert field["path"] in connector_keywords, field["path"]
+
+
+def test_either_client_alone_keeps_the_connection_test_available(deployment):
+    """A deployment with only the PostgreSQL client can still test a PostgreSQL
+    connection. The flag says whether ANY kind can be tested; `_probe_binding`
+    answers `unsupported` for a kind this deployment cannot open."""
+    deployment(iceberg=False, postgres=True)
+    caps = client.get("/v1/catalog-kinds").json()["capabilities"]
+    assert caps["test_connection"]["available"] is True
+
+    deployment(iceberg=True, postgres=False)
+    caps = client.get("/v1/catalog-kinds").json()["capabilities"]
+    assert caps["test_connection"]["available"] is True
