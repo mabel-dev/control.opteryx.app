@@ -724,101 +724,6 @@ def _postgres_table_sizes(pg_query_text_rows, gateway) -> dict:
     return sizes
 
 
-def _postgres_stats_file_entry(relation_schema, row_count, size, column_stats: dict):
-    """One `FileEntry` carrying a relation's statistics, or None if there are none.
-
-    A `postgres://` path rather than a blob path, because this entry describes a
-    RELATION on a server, not a file anyone can open. The scheme says so at every
-    site that renders a manifest. What it must NOT do is carry the hint-versus-law
-    decision - that is `Manifest.stats_are_authoritative`, set by the reader, so a
-    consumer can never be caught having forgotten to parse a prefix.
-
-    `n_distinct` is PostgreSQL's own convention: a positive number is a count, a
-    NEGATIVE one is a ratio of the row count (-1 means "distinct in every row",
-    which is how it expresses a key without knowing the table's size). It is an
-    ANALYZE estimate either way, so it is stored with `is_exact=False`.
-    """
-    from opteryx.models.file_entry import FileEntry
-
-    if not column_stats and row_count is None:
-        return None
-
-    null_counts = {}
-    distinct_counts = {}
-    lower_bounds = {}
-    upper_bounds = {}
-    column_sizes = []
-    for position, column in enumerate(relation_schema.columns, start=1):
-        stats = column_stats.get(column.name)
-        if stats is None:
-            column_sizes.append(0)
-            continue
-        # avg_width is bytes per value; times the rows is the column's size, the
-        # same quantity a parquet manifest records as an uncompressed size.
-        column_sizes.append(int(stats.avg_width * row_count) if row_count else 0)
-        if row_count:
-            null_counts[position] = int(round(stats.null_frac * row_count))
-            if stats.n_distinct < 0:
-                # a ratio of the row count, per PostgreSQL's convention
-                distinct_counts[position] = (
-                    max(1, int(round(-stats.n_distinct * row_count))),
-                    False,
-                )
-            elif stats.n_distinct > 0:
-                distinct_counts[position] = (int(stats.n_distinct), False)
-        low = _coerce_bound(stats.low, column.column_type)
-        high = _coerce_bound(stats.high, column.column_type)
-        if low is not None and high is not None:
-            lower_bounds[position] = low
-            upper_bounds[position] = high
-
-    return FileEntry(
-        file_path=f"postgres://{relation_schema.name}",
-        file_format="POSTGRES",
-        record_count=row_count,
-        file_size_in_bytes=size or 0,
-        null_value_counts=null_counts or None,
-        distinct_value_counts=distinct_counts or None,
-        lower_bounds=lower_bounds or None,
-        upper_bounds=upper_bounds or None,
-        column_uncompressed_sizes_in_bytes=column_sizes if any(column_sizes) else None,
-    )
-
-
-def _coerce_bound(text, column_type):
-    """A histogram boundary, as the Python value the manifest compares.
-
-    `lower_bounds`/`upper_bounds` hold REAL decoded values on this path (the
-    catalog convention, `bounds_are_ordinal=False`), and `get_value_range`
-    orders them with `<`, so a bound must be the type the column is - a string
-    "10" would order before "9".
-
-    Returns None for anything that will not coerce cleanly, which costs a range
-    hint for that column and nothing else. Deliberately narrow: only the
-    categories whose text form is unambiguous.
-    """
-    if text is None:
-        return None
-    from opteryx.types.logical_type import LogicalCategory
-
-    category = getattr(column_type, "category", None)
-    try:
-        if category is LogicalCategory.INTEGER:
-            return int(text)
-        if category in (LogicalCategory.FLOAT, LogicalCategory.DECIMAL):
-            return float(text)
-        if category is LogicalCategory.VARCHAR:
-            return text
-        if category is LogicalCategory.BOOLEAN:
-            return text.lower() in ("t", "true", "1")
-    except (TypeError, ValueError):
-        return None
-    # DATE/TIMESTAMP deliberately absent: their text form depends on the
-    # server's DateStyle, so parsing one here would be a guess about a setting
-    # this service never saw.
-    return None
-
-
 class InvalidBucketError(RuntimeError):
     """A metadata store reached the writer with no bucket - a broken invariant,
     never a configuration state. `_workspace_metadata_store` raises a 501 for
@@ -833,8 +738,7 @@ def _workspace_metadata_store(workspace: str):
     to None and stores it verbatim, and provisioning never needed it because it
     only touches Firestore - so a handle built that way reports NO BUCKET, and
     anything reading `catalog.gcs_bucket` gets None rather than the deployment's
-    storage. Every other caller that needs a location passes it in (the worker's
-    `_native_resolution`, odata's `_bucket_name`); this one does too.
+    storage.
 
     Raises if the deployment has no bucket configured. That is not "no
     statistics to store" - it is a deployment that cannot store a native
@@ -865,8 +769,8 @@ def _workspace_metadata_store(workspace: str):
 def _stats_manifest_path(bucket: str, workspace: str, schema_name: str, table_name: str) -> str:
     """Where a relation's statistics manifest lives.
 
-    ⛔ MUST match `PostgresConnector.stats_manifest_path` in opteryx-core, which
-    is the READER. The two cannot share code - the engine does not import the
+    MUST match `PostgresConnector.stats_manifest_path` in opteryx-core, which is
+    the READER. The two cannot share code - the engine does not import the
     control plane - so they share this comment instead: the layout is the one
     `OpteryxConnector._dataset_location` produces plus `metadata/`, and the file
     is named for the dataset because there is no snapshot id to name it after.
@@ -885,13 +789,14 @@ def _write_postgres_stats_manifest(
     Each refresh REWRITES the one file rather than adding a snapshot's worth, so
     a workspace's metadata does not grow with how often anyone presses refresh.
 
+    Returns the PATH on success so the caller can record it on the dataset
+    document; None when there was nothing to write or the write failed.
+
     Never fails the refresh. The dataset listing is what the caller asked for and
     it is already correct by this point; statistics are an optimisation on top,
     and a storage failure must not cost the listing.
     """
     file_io, bucket = store
-    # `_workspace_metadata_store` refuses to return a store without one, so this
-    # is an invariant rather than a condition to tolerate.
     if not bucket:  # pragma: no cover - see _workspace_metadata_store
         raise InvalidBucketError("a metadata store was built with no bucket")
     try:
@@ -900,8 +805,7 @@ def _write_postgres_stats_manifest(
         # Built INSIDE the boundary on purpose. The manifest format is
         # opteryx-core's, and this service resolves its own copy of it - one too
         # old to carry a field this writes would otherwise raise here and cost
-        # the caller the dataset listing, which is the thing they actually asked
-        # for and which is already correct by this point.
+        # the caller the dataset listing.
         entry = _postgres_stats_file_entry(relation, row_count, size, column_stats)
         if entry is None:
             return None
@@ -911,16 +815,99 @@ def _write_postgres_stats_manifest(
         output.write(data)
         output.close()
         # The PATH, not just success: the caller records it on the dataset
-        # document so `Dataset.describe` - and through it OData's
-        # `Custom.Statistics.*` and the Studio - can find these statistics. A
-        # manifest nothing can locate is one only the engine's own connector can
-        # read, which is where this started.
+        # document so `Dataset.describe` - and through it OData and the Studio -
+        # can find these statistics.
         return path
     except Exception as exc:
-        logger.info(
-            "catalog sync: postgres statistics manifest not written (%s)", type(exc).__name__
+        # The MESSAGE, not just the type. This log is the only trace a failed
+        # write leaves - the listing still succeeds - and `(RuntimeError)` on its
+        # own sent two rounds of diagnosis at the deployment instead of at the
+        # manifest. Nothing here is a credential: the config never reaches this
+        # function and the exception comes from the parquet writer.
+        logger.warning(
+            "catalog sync: statistics manifest not written for %s.%s (%s: %s)",
+            schema_name,
+            table_name,
+            type(exc).__name__,
+            exc,
         )
         return None
+
+
+def _postgres_stats_file_entry(relation_schema, row_count, size, column_stats: dict):
+    """One `FileEntry` carrying a relation's statistics, or None if there are none.
+
+    A `postgres://` path rather than a blob path, because this entry describes a
+    RELATION on a server, not a file anyone can open. The scheme says so at every
+    site that renders a manifest. What it must NOT do is carry the hint-versus-law
+    decision - that is `Manifest.stats_are_authoritative`, set by the reader, so a
+    consumer can never be caught having forgotten to parse a prefix.
+
+    `n_distinct` is PostgreSQL's own convention: a positive number is a count, a
+    NEGATIVE one is a ratio of the row count (-1 means "distinct in every row",
+    which is how it expresses a key without knowing the table's size). It is an
+    ANALYZE estimate either way, so it is stored with `is_exact=False`.
+    """
+    from opteryx.models.file_entry import FileEntry
+
+    if not column_stats and row_count is None:
+        return None
+
+    # POSITIONAL LISTS, not field-id dicts. `write_manifest_parquet`
+    # serialises `null_counts` (the list) and never `null_value_counts` (the
+    # dict), and the reader rebuilds the dict from that list by position - so a
+    # dict handed to the writer is silently dropped, written to storage, and
+    # read back empty. `field_ids` is written as `range(len(schema.columns))`,
+    # which is what makes position and field id the same number here.
+    null_counts = []
+    column_sizes = []
+    # ZERO-BASED, and that is not a detail. These columns carry no
+    # catalog-assigned field id, so `Manifest._resolve_field_id` falls back to
+    # the column's POSITION in the load-time schema (`enumerate(schema.columns)`,
+    # 0-based). Keying from 1 does not fail - it silently attaches every
+    # statistic to the NEXT column, which is the exact defect the codebase
+    # already documents for `min_values[field_id]`.
+    for position, column in enumerate(relation_schema.columns):
+        stats = column_stats.get(column.name)
+        if stats is None:
+            # Dense by position: a gap would shift every later column's
+            # statistics onto the wrong column.
+            column_sizes.append(0)
+            null_counts.append(None)
+            continue
+        # avg_width is bytes per value; times the rows is the column's size, the
+        # same quantity a parquet manifest records as an uncompressed size.
+        column_sizes.append(int(stats.avg_width * row_count) if row_count else 0)
+        null_counts.append(int(round(stats.null_frac * row_count)) if row_count else None)
+    return FileEntry(
+        file_path=f"postgres://{relation_schema.name}",
+        file_format="POSTGRES",
+        record_count=row_count,
+        file_size_in_bytes=size or 0,
+        null_counts=null_counts if any(c is not None for c in null_counts) else None,
+        column_uncompressed_sizes_in_bytes=column_sizes if any(column_sizes) else None,
+    )
+    # DISTINCT COUNTS ARE ABSENT TOO, and for a harder reason than the bounds:
+    # the manifest parquet format has NO COLUMN for them. A manifest's NDV comes
+    # from the KMV sketches in `min_k_hashes`, and `pg_stats` reports a COUNT
+    # (`n_distinct`) rather than the hashes a sketch is made of, so there is
+    # nothing to write even if a slot existed. `FileEntry.distinct_value_counts`
+    # exists but `write_manifest_parquet` never serialises it - populating it
+    # here wrote a value that was dropped on the way to storage and read back as
+    # None, which is the same silent-drop this function has now hit twice.
+    #
+    # VALUE BOUNDS ARE DELIBERATELY ABSENT. `pg_stats` has them (the first and
+    # last histogram boundary) and they would sharpen selectivity, but the
+    # manifest carries min/max in ONE array column across every column of the
+    # relation, so a table mixing INT32, DECIMAL and VARCHAR hands
+    # `vector_from_sequence` a heterogeneous list and it raises `std::bad_cast`
+    # - which is exactly how this was found: the only table with statistics for
+    # all 20 of its columns was the only one whose manifest failed to write.
+    #
+    # The representation that does work is the ordinal encoding ANALYZE uses
+    # (`Vector.ordinalize`, paired with `Manifest(bounds_are_ordinal=True)`),
+    # and adopting it changes how `prune_files` reads every bound. That is a
+    # deliberate piece of work, not something to bolt on here.
 
 
 def _postgres_columns(relation_schema, nullability: dict) -> list:

@@ -1973,9 +1973,15 @@ def test_postgres_stats_entry_reads_the_n_distinct_convention():
     # A relation, not a file - the scheme says so wherever a manifest is rendered.
     assert entry.file_path.startswith("postgres://")
     assert entry.record_count == 1000
-    assert entry.distinct_value_counts[1] == (1000, False)  # -1 ratio * 1000 rows
-    assert entry.distinct_value_counts[2] == (4, False)  # a plain count
-    assert entry.null_value_counts[2] == 500  # 0.5 of 1000
+    # POSITIONAL and ZERO-BASED, matching what `write_manifest_parquet`
+    # serialises and what `Manifest._resolve_field_id` falls back to. A dict, or
+    # a 1-based key, is silently dropped or attached to the next column.
+    assert entry.null_counts == [0, 500]
+    assert entry.column_uncompressed_sizes_in_bytes == [8000, 6000]
+    # Distinct counts and value bounds are deliberately not carried - see the
+    # reasons recorded on `_postgres_stats_file_entry`.
+    assert entry.distinct_value_counts is None
+    assert entry.lower_bounds is None
 
 
 def test_postgres_stats_entry_is_none_without_anything_to_say():
