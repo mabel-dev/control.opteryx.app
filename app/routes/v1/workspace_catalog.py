@@ -1806,6 +1806,17 @@ def _record_server_identity(workspace: str, flavour: str | None, version: str | 
     try:
         writer = getattr(_binding_lib(), "record_server_identity", None)
         if writer is None:
+            # SAID, not merely skipped. This degrade is invisible from outside:
+            # the refresh succeeds, the workspace keeps being marked by its
+            # kind, and nothing anywhere explains why a CockroachDB server
+            # still reads as PostgreSQL. One line naming the missing piece is
+            # the difference between a diagnosable no-op and a mystery.
+            logger.info(
+                "catalog: server identity not recorded for %s - this "
+                "opteryx-catalog has no record_server_identity; the workspace "
+                "stays marked by its binding kind",
+                workspace,
+            )
             return
         writer(_catalogs_db(), workspace, flavour=flavour, version=version)
     except Exception as exc:  # noqa: BLE001 - never fails the caller's operation
