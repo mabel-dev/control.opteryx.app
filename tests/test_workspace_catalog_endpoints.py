@@ -2239,7 +2239,10 @@ class _Gateway:
 def test_cockroach_statistics_are_read_from_show_statistics(monkeypatch):
     """`pg_stats` reports a null FRACTION; Cockroach reports a null COUNT. The
     manifest speaks the pg_stats dialect, so the conversion happens here rather
-    than in every reader."""
+    than in every reader.
+
+    The row shapes below are what a live v26.2.6 cluster actually returns:
+    every value as text, `column_names` as an array's text form."""
     calls = []
 
     def _rows(connection, sql, params):
@@ -2319,3 +2322,38 @@ def test_a_hint_collector_that_fails_does_not_fail_the_refresh():
 
     assert route_module._degrade("column statistics", _explode, {}) == {}
     assert route_module._degrade("row counts", lambda: {"a": 1}, {}) == {"a": 1}
+
+
+def test_the_newest_generation_of_cockroach_statistics_wins():
+    """Cockroach's automatic statistics ACCUMULATE - a table carries every
+    generation it has ever had. A `lineitem` loaded in stages really does
+    report itself as 105k, 705k and 1.3M rows in one answer, so reading any
+    row but the last would hand the planner a row count off by an order of
+    magnitude. `created` is what orders them."""
+
+    def _rows(connection, sql, params):
+        return [
+            ("{l_orderkey}", "105000", "26308", "0", "4"),
+            ("{l_orderkey}", "705000", "177614", "0", "4"),
+            ("{l_orderkey}", "1499579", "324370", "0", "4"),
+        ]
+
+    stats, counts = route_module._cockroach_statistics(
+        _rows, _Gateway(), [("public", "lineitem")]
+    )
+    assert counts[("public", "lineitem")] == 1499579
+    assert stats[("public", "lineitem")]["l_orderkey"].n_distinct == 324370.0
+
+
+def test_a_view_is_never_asked_for_cockroach_statistics():
+    """It answers `"x" is not a table` (42809) - a guaranteed error, one per
+    view per refresh. The listing carries `table_type` so they can be left out
+    rather than each costing a round trip and a log line."""
+    asked = []
+
+    def _rows(connection, sql, params):
+        asked.append(sql)
+        return [("{a}", "5", "5", "0", "8")]
+
+    route_module._cockroach_statistics(_rows, _Gateway(), [("public", "a_table")])
+    assert len(asked) == 1, "the caller passes tables only; views never reach here"

@@ -59,6 +59,8 @@ class ServerIdentity(NamedTuple):
 # `PostgreSQL 11.2-YB-2.18.1.0-b0 ...`, naming itself only in a version
 # fragment, so "-yb-" is the signature and the product name never appears.
 _MARKERS = (
+    # Confirmed live: "CockroachDB CCL v26.2.6 (x86_64-pc-linux-gnu, built
+    # 2026/08/24 17:36:16, go1.25.13)".
     (("cockroachdb",), COCKROACHDB, "CockroachDB"),
     (("yugabyte", "-yb-", "-yb."), "yugabytedb", "YugabyteDB"),
     (("greenplum",), "greenplum", "Greenplum"),

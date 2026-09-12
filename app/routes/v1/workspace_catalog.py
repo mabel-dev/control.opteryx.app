@@ -544,8 +544,9 @@ def _postgres_projection(binding, stub_lib, workspace: str, analyze: bool = Fals
     #
     #   CockroachDB speaks the same wire protocol and keeps none of those. It
     #   publishes the same facts through `SHOW STATISTICS`, so that is what it
-    #   is asked. Reading `pg_stats` there would not fail loudly; it would
-    #   return something shaped right and meaning nothing.
+    #   is asked. The alternative is not a loud failure: on a live v26.2.6
+    #   cluster `pg_stats` has zero rows and `pg_class.reltuples` is NULL for
+    #   every relation - both perfectly well-formed answers meaning nothing.
     #
     # Every other engine is read the PostgreSQL way, because that is what the
     # connector already assumed and what an unrecognised server is reported as.
@@ -556,8 +557,10 @@ def _postgres_projection(binding, stub_lib, workspace: str, analyze: bool = Fals
             lambda: _cockroach_statistics(pg_query_text_rows, gateway, stats_tables),
             ({}, {}),
         )
-        # Cockroach's storage is ranges, not heap files: `pg_total_relation_size`
-        # has no answer to give, and a made-up one would be worse than none.
+        # Cockroach's storage is ranges, not heap files, and it does not
+        # implement `pg_total_relation_size` at all - it answers `unknown
+        # function` (42883). A byte size is simply not a fact this engine
+        # offers here, and absent beats invented.
         sizes = {}
     else:
         column_stats = _degrade(
@@ -736,15 +739,27 @@ def _cockroach_statistics(pg_query_text_rows, gateway, relations) -> tuple:
     `SHOW STATISTICS FOR TABLE x` returns one row per statistic, most usefully
     `column_names, row_count, distinct_count, null_count, avg_size`. That is
     per table rather than one query for the database - the cost this path pays
-    for being right - and the newest row for a single-column statistic wins,
-    which is what `created` orders.
+    for being right.
 
-    What it CANNOT give is histogram bounds: they live behind a histogram id,
-    fetched per statistic. The manifest treats bounds as an optional hint
-    already, so they are simply absent rather than faked.
+    Every value arrives as TEXT and `column_names` as an array's text form
+    (`{c_custkey}`, or `{l_orderkey,l_linenumber}` for a multi-column
+    statistic, which describes a combination and is skipped).
+
+    The ordering matters more than it looks. Cockroach's automatic statistics
+    accumulate: a table carries every generation it has ever had, so a relation
+    loaded in stages shows the same column three times with three different
+    row counts. `ORDER BY created` with later rows overwriting is what makes
+    the NEWEST generation win - verified against a `lineitem` holding three
+    (105k, 705k, 1.3M rows) whose true count is 1,499,579.
+
+    What it CANNOT give is histogram bounds: they sit behind a `histogram_id`,
+    one fetch per statistic. The manifest treats bounds as an optional hint
+    already, so they are absent rather than faked.
 
     One table's failure is not the run's: a relation whose statistics cannot be
     read is left unknown, exactly as an un-ANALYZEd PostgreSQL table is.
+
+    Verified against CockroachDB Cloud v26.2.6.
     """
     column_stats: dict = {}
     row_counts: dict = {}
