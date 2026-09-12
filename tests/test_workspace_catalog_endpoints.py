@@ -1764,7 +1764,8 @@ class _FakeGateway:
 
 def _postgres_fixture(monkeypatch, listing_rows, tables, nullability_rows=(), size_rows=(),
                       stats_rows=(), written=None, reltuples_rows=(), exact_counts=None,
-                      analyzed=None):
+                      analyzed=None, key_rows=(), clustered_rows=(), partition_rows=(),
+                      index_rows=()):
     """The projection asks three whole-database questions: the table list, the
     column nullability, and the table sizes. The double answers each by the
     relation it names, so a test states only the rows it cares about."""
@@ -1782,6 +1783,14 @@ def _postgres_fixture(monkeypatch, listing_rows, tables, nullability_rows=(), si
             return listing_rows
         if "information_schema.columns" in sql:
             return [list(row) for row in nullability_rows]
+        if "information_schema.table_constraints" in sql:
+            return [list(row) for row in key_rows]
+        if "pg_catalog.pg_index" in sql:
+            return [list(row) for row in clustered_rows]
+        if "pg_catalog.pg_partitioned_table" in sql:
+            return [list(row) for row in partition_rows]
+        if "information_schema.statistics" in sql:
+            return [list(row) for row in index_rows]
         if "pg_total_relation_size" in sql:
             return [list(row) for row in size_rows]
         if "pg_catalog.pg_stats" in sql:
@@ -1964,8 +1973,8 @@ def test_postgres_projection_writes_a_stats_manifest_per_relation(monkeypatch):
         {"public.planets": _FakeTable(relation)},
         size_rows=[["public", "planets", "40960"]],
         stats_rows=[
-            ["public", "planets", "id", "0.0", "-1", "8", "1", "9"],
-            ["public", "planets", "name", "0.25", "12", "10", "Earth", "Venus"],
+            ["public", "planets", "id", "0.0", "-1", "8", "1", "9", "1.0"],
+            ["public", "planets", "name", "0.25", "12", "10", "Earth", "Venus", "0.1"],
         ],
         reltuples_rows=[["public", "planets", "1000"]],
         written=written,
@@ -2206,6 +2215,279 @@ def test_postgres_table_sizes_degrade_when_the_server_has_no_size_function():
         raise RuntimeError("postgres ERROR [42883]: unknown function: pg_total_relation_size()")
 
     assert route_module._postgres_table_sizes(_raises, _Gateway()) == {}
+
+
+# ---------------------------------------------------------------------------
+# Keys, clustering and partitioning. Everything else the refresh collects is an
+# ANALYZE estimate that drifts; a constraint is enforced on every write, and a
+# storage engine's clustering is a property of where the rows physically are.
+# Both are STRUCTURE, so they land on the dataset document rather than in the
+# hint manifest.
+# ---------------------------------------------------------------------------
+
+
+def _key_row(schema, table, constraint, kind, column, position):
+    return [schema, table, constraint, kind, column, str(position)]
+
+
+def test_relation_keys_group_a_composite_key_in_key_order():
+    """Key ORDER is the fact worth collecting - it is the order the rows are
+    stored in on an engine that clusters by the primary index - so the columns
+    come back as a sequence, ordered by `ordinal_position` rather than by the
+    order the rows happened to arrive in."""
+    rows = [
+        _key_row("public", "lines", "lines_pkey", "PRIMARY KEY", "line_no", 2),
+        _key_row("public", "lines", "lines_pkey", "PRIMARY KEY", "order_id", 1),
+    ]
+    keys = route_module._relation_keys(
+        lambda connection, sql, params: rows, _Gateway(), "$1", ["pg_catalog"]
+    )
+
+    assert keys[("public", "lines")].primary_key == ("order_id", "line_no")
+
+
+def test_only_a_single_column_constraint_makes_a_column_unique():
+    """A member of a COMPOSITE key is not unique on its own, and the one
+    consumer of this field reads it as "distinct in every row" - so claiming it
+    for `(order_id, line_no)`'s `order_id` is a wrong answer, not a weak hint.
+    A single-column UNIQUE beside the composite key still counts."""
+    rows = [
+        _key_row("public", "lines", "lines_pkey", "PRIMARY KEY", "order_id", 1),
+        _key_row("public", "lines", "lines_pkey", "PRIMARY KEY", "line_no", 2),
+        _key_row("public", "lines", "lines_ref_key", "UNIQUE", "reference", 1),
+    ]
+    keys = route_module._relation_keys(
+        lambda connection, sql, params: rows, _Gateway(), "$1", ["pg_catalog"]
+    )
+
+    assert keys[("public", "lines")].unique_columns == frozenset({"reference"})
+
+
+def test_keys_are_asked_the_standard_way_so_every_flavour_answers():
+    """PRIMARY KEY and UNIQUE are SQL-standard. This is the one collector with
+    no flavour guard, and it must stay that way: a fork nobody has recognised
+    still contributes its keys, and on a server whose `pg_stats` is closed to
+    the account by column privilege these may be the only metadata collected."""
+    seen = {}
+
+    def _rows(connection, sql, params):
+        seen["sql"] = sql
+        return []
+
+    route_module._relation_keys(_rows, _Gateway(), "$1", ["pg_catalog"])
+
+    assert "information_schema.table_constraints" in seen["sql"]
+    assert "information_schema.key_column_usage" in seen["sql"]
+    assert "pg_catalog" not in seen["sql"].replace("$1", "")
+
+
+def test_postgres_projection_marks_key_columns_on_the_schema(monkeypatch):
+    """The key position, not a boolean - a composite key's order is the point -
+    and `unique` only where the column stands alone. Both ABSENT rather than
+    false elsewhere, so a reader can tell "not a key" from "not collected"."""
+    relation = _FakeRelation(
+        [
+            ("order_id", _FakeColumnType("INT32")),
+            ("line_no", _FakeColumnType("INT32")),
+            ("reference", _FakeColumnType("VARCHAR")),
+            ("note", _FakeColumnType("VARCHAR")),
+        ]
+    )
+    _postgres_fixture(
+        monkeypatch,
+        [["public", "lines", "BASE TABLE"]],
+        {"public.lines": _FakeTable(relation)},
+        key_rows=[
+            _key_row("public", "lines", "lines_pkey", "PRIMARY KEY", "order_id", 1),
+            _key_row("public", "lines", "lines_pkey", "PRIMARY KEY", "line_no", 2),
+            _key_row("public", "lines", "lines_ref_key", "UNIQUE", "reference", 1),
+        ],
+    )
+    binding = _Binding("postgres", {"host": "db.example.com"}, "stored")
+    binding.preserve_sql_case = False
+
+    entries, _ = route_module._postgres_projection(binding, FakeStubLib(), "ws")
+
+    columns = {column["name"]: column for column in entries[0][2]["schema"]}
+    assert columns["order_id"]["primary-key"] == 1
+    assert columns["line_no"]["primary-key"] == 2
+    assert "unique" not in columns["order_id"]
+    assert columns["reference"]["unique"] is True
+    assert "primary-key" not in columns["reference"]
+    assert "primary-key" not in columns["note"] and "unique" not in columns["note"]
+
+
+def _cockroach(monkeypatch):
+    from app.postgres_flavour import ServerIdentity
+
+    monkeypatch.setattr(
+        route_module,
+        "read_server_identity",
+        lambda *a, **k: ServerIdentity(route_module.COCKROACHDB, "CockroachDB CCL v26.2.6", "x"),
+    )
+
+
+def test_cockroach_primary_key_is_projected_as_the_sort_order(monkeypatch):
+    """Cockroach has no heap: every row lives in the primary index, so the
+    primary key IS the physical order - maintained on every write rather than
+    declared once. It needs no corroboration, and a DESC key column is carried
+    through because a sort order claiming ascending for one is wrong."""
+    _cockroach(monkeypatch)
+    relation = _FakeRelation(
+        [("region", _FakeColumnType("VARCHAR")), ("seen", _FakeColumnType("INT64"))]
+    )
+    _postgres_fixture(
+        monkeypatch,
+        [["public", "events", "BASE TABLE"]],
+        {"public.events": _FakeTable(relation)},
+        key_rows=[
+            _key_row("public", "events", "events_pkey", "PRIMARY KEY", "region", 1),
+            _key_row("public", "events", "events_pkey", "PRIMARY KEY", "seen", 2),
+        ],
+        index_rows=[
+            ["public", "events", "region", "ASC"],
+            ["public", "events", "seen", "DESC"],
+        ],
+    )
+    binding = _Binding("postgres", {"host": "db.example.com"}, "stored")
+    binding.preserve_sql_case = False
+
+    entries, _ = route_module._postgres_projection(binding, FakeStubLib(), "ws")
+
+    assert entries[0][2]["sort_orders"] == [
+        {
+            "order-id": 0,
+            "fields": [
+                {"source-id": 1, "name": "region", "direction": "asc"},
+                {"source-id": 2, "name": "seen", "direction": "desc"},
+            ],
+        }
+    ]
+
+
+def test_a_hidden_cockroach_key_column_projects_no_order_at_all(monkeypatch):
+    """The two shapes Cockroach puts in front of us: a table with no declared
+    primary key gets a hidden `rowid`, and a hash-sharded index prepends a
+    hidden computed shard column. Neither appears in `SELECT *`, so neither is
+    in the bound schema - and a table ordered by `(shard, customer)` is NOT
+    ordered by `(customer)`, it is interleaved by a hash nobody can see.
+    Projecting the visible remainder would be a wrong order, not a partial one.
+    """
+    _cockroach(monkeypatch)
+    relation = _FakeRelation([("customer", _FakeColumnType("VARCHAR"))])
+    _postgres_fixture(
+        monkeypatch,
+        [["public", "visits", "BASE TABLE"]],
+        {"public.visits": _FakeTable(relation)},
+        key_rows=[
+            _key_row(
+                "public", "visits", "visits_pkey", "PRIMARY KEY",
+                "crdb_internal_customer_shard_16", 1,
+            ),
+            _key_row("public", "visits", "visits_pkey", "PRIMARY KEY", "customer", 2),
+        ],
+    )
+    binding = _Binding("postgres", {"host": "db.example.com"}, "stored")
+    binding.preserve_sql_case = False
+
+    entries, _ = route_module._postgres_projection(binding, FakeStubLib(), "ws")
+
+    assert "sort_orders" not in entries[0][2]
+
+
+def test_a_clustered_postgres_table_is_only_sorted_while_the_order_holds(monkeypatch):
+    """`CLUSTER` is a one-time rewrite and `indisclustered` says yes forever, so
+    the declaration is checked against ANALYZE's own measurement of whether the
+    heap still matches. A correlation that has decayed projects no order: a
+    stale claim of sortedness is the one wrong answer this field can make."""
+    relation = _FakeRelation(
+        [("id", _FakeColumnType("INT32")), ("name", _FakeColumnType("VARCHAR"))]
+    )
+
+    def _project(correlation):
+        _postgres_fixture(
+            monkeypatch,
+            [["public", "planets", "BASE TABLE"]],
+            {"public.planets": _FakeTable(relation)},
+            clustered_rows=[["public", "planets", "id", "0"]],
+            stats_rows=[["public", "planets", "id", "0.0", "-1", "8", "1", "9", correlation]],
+        )
+        binding = _Binding("postgres", {"host": "db.example.com"}, "stored")
+        binding.preserve_sql_case = False
+        entries, _ = route_module._postgres_projection(binding, FakeStubLib(), "ws")
+        return entries[0][2]
+
+    assert _project("1.0")["sort_orders"] == [
+        {"order-id": 0, "fields": [{"source-id": 1, "name": "id", "direction": "asc"}]}
+    ]
+    assert "sort_orders" not in _project("0.4")
+
+
+def test_a_clustered_table_nobody_has_analyzed_projects_no_order(monkeypatch):
+    """No `pg_stats` row means no measurement, and no measurement means the
+    declaration stands uncorroborated. Absent, not assumed true."""
+    relation = _FakeRelation([("id", _FakeColumnType("INT32"))])
+    _postgres_fixture(
+        monkeypatch,
+        [["public", "planets", "BASE TABLE"]],
+        {"public.planets": _FakeTable(relation)},
+        clustered_rows=[["public", "planets", "id", "0"]],
+    )
+    binding = _Binding("postgres", {"host": "db.example.com"}, "stored")
+    binding.preserve_sql_case = False
+
+    entries, _ = route_module._postgres_projection(binding, FakeStubLib(), "ws")
+
+    assert "sort_orders" not in entries[0][2]
+
+
+def test_declarative_partitioning_is_projected_as_partition_columns(monkeypatch):
+    """`PARTITION BY RANGE/LIST/HASH` is the one piece of PostgreSQL structure
+    that means what a partition spec means here - the rows really are separated
+    by these columns' values and the server enforces it - so it is projected as
+    structure rather than as another hint."""
+    relation = _FakeRelation(
+        [("country", _FakeColumnType("VARCHAR")), ("day", _FakeColumnType("INT64"))]
+    )
+    _postgres_fixture(
+        monkeypatch,
+        [["public", "sales", "BASE TABLE"]],
+        {"public.sales": _FakeTable(relation)},
+        partition_rows=[["public", "sales", "country"], ["public", "sales", "day"]],
+    )
+    binding = _Binding("postgres", {"host": "db.example.com"}, "stored")
+    binding.preserve_sql_case = False
+
+    entries, _ = route_module._postgres_projection(binding, FakeStubLib(), "ws")
+
+    assert entries[0][2]["partition_columns"] == ["country", "day"]
+
+
+def test_a_server_that_will_not_answer_about_keys_still_lists(monkeypatch):
+    """Structure is an enrichment on top of a listing the customer asked for.
+    A server too old for `pg_partitioned_table`, or an account without the
+    privilege to read a catalog, costs the metadata and not the refresh."""
+    relation = _FakeRelation([("id", _FakeColumnType("INT32"))])
+    _postgres_fixture(
+        monkeypatch,
+        [["public", "planets", "BASE TABLE"]],
+        {"public.planets": _FakeTable(relation)},
+    )
+    original = route_module._relation_keys
+    monkeypatch.setattr(
+        route_module,
+        "_relation_keys",
+        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("permission denied")),
+    )
+    binding = _Binding("postgres", {"host": "db.example.com"}, "stored")
+    binding.preserve_sql_case = False
+
+    entries, notes = route_module._postgres_projection(binding, FakeStubLib(), "ws")
+
+    assert notes["listed"] == 1 and notes["unreadable"] == 0
+    assert [column["name"] for column in entries[0][2]["schema"]] == ["id"]
+    assert "primary-key" not in entries[0][2]["schema"][0]
+    assert original is not route_module._relation_keys
 
 
 def test_postgres_system_schemas_exclude_the_cockroach_internals():

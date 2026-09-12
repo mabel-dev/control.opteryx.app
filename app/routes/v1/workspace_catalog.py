@@ -514,6 +514,17 @@ def _postgres_projection(binding, stub_lib, workspace: str, analyze: bool = Fals
         {},
     )
 
+    # Keys are LAW where every other thing this refresh collects is an estimate,
+    # and they are collected the standard way because every engine bound through
+    # this connector answers it - see `_relation_keys`. Degraded all the same: a
+    # server that will not answer costs the listing its key metadata, not its
+    # listing.
+    keys = _degrade(
+        "keys",
+        lambda: _relation_keys(pg_query_text_rows, gateway, placeholders, system_schemas),
+        {},
+    )
+
     listed_tables = [
         (schema_name, table_name)
         for schema_name, table_name, _ in rows
@@ -562,6 +573,18 @@ def _postgres_projection(binding, stub_lib, workspace: str, analyze: bool = Fals
         # function` (42883). A byte size is simply not a fact this engine
         # offers here, and absent beats invented.
         sizes = {}
+        # Cockroach clusters by the primary index, so the ORDER is already known
+        # from `keys` and only the per-column direction is missing. Nothing here
+        # asks about `CLUSTER` or declarative partitioning: it has neither.
+        key_directions = _degrade(
+            "key directions",
+            lambda: _cockroach_key_directions(
+                pg_query_text_rows, gateway, placeholders, system_schemas
+            ),
+            {},
+        )
+        clustered = {}
+        partition_columns = {}
     else:
         column_stats = _degrade(
             "column statistics",
@@ -580,6 +603,21 @@ def _postgres_projection(binding, stub_lib, workspace: str, analyze: bool = Fals
         sizes = _degrade(
             "table sizes", lambda: _postgres_table_sizes(pg_query_text_rows, gateway), {}
         )
+        clustered = _degrade(
+            "clustering",
+            lambda: _postgres_clustered_columns(
+                pg_query_text_rows, gateway, placeholders, system_schemas
+            ),
+            {},
+        )
+        partition_columns = _degrade(
+            "partitioning",
+            lambda: _postgres_partition_columns(
+                pg_query_text_rows, gateway, placeholders, system_schemas
+            ),
+            {},
+        )
+        key_directions = {}
 
     store = _workspace_metadata_store(workspace)
 
@@ -616,12 +654,34 @@ def _postgres_projection(binding, stub_lib, workspace: str, analyze: bool = Fals
             entries.append((schema_name, table_name, {stub_lib.RETAIN_DETAIL: True}))
             continue
 
+        table_keys = keys.get((schema_name, table_name))
         detail: dict = {
-            "schema": _postgres_columns(relation, nullability.get((schema_name, table_name), {}))
+            "schema": _postgres_columns(
+                relation, nullability.get((schema_name, table_name), {}), table_keys
+            )
         }
         table_stats = column_stats.get((schema_name, table_name), {})
         if not table_stats:
             notes["unanalyzed"] += 1
+
+        # Structure, not statistics: what the server GUARANTEES about where the
+        # rows are, which is why it is projected onto the dataset document
+        # rather than into the hint manifest. `sort-orders` and
+        # `partition-columns` are the fields odata and the engine's own
+        # `information_schema.tables` already read - see `_sort_order_entry`.
+        sort_order = _postgres_sort_order(
+            relation,
+            identity.flavour,
+            table_keys,
+            clustered.get((schema_name, table_name), []),
+            key_directions.get((schema_name, table_name), {}),
+            table_stats,
+        )
+        if sort_order:
+            detail["sort_orders"] = sort_order
+        partitions = partition_columns.get((schema_name, table_name))
+        if partitions:
+            detail["partition_columns"] = partitions
         # The count this refresh established, which knows more than the
         # connector's own bind-time estimate: that reads `reltuples` only, and
         # `reltuples` is -1 for a relation nobody has ANALYZEd or VACUUMed.
@@ -668,6 +728,12 @@ class _ColumnStats(NamedTuple):
     avg_width: int
     low: Optional[str]
     high: Optional[str]
+    # PostgreSQL's own clustering measure: -1..1, how well the column's value
+    # order matches the physical row order in the heap. Not a per-column hint
+    # like the rest of this tuple - it is read by `_postgres_sort_order`, which
+    # will not claim a table is ordered on a column the server says is
+    # scattered. None where ANALYZE could not compute one (an unordered type).
+    correlation: Optional[float] = None
 
 
 def _postgres_column_stats(pg_query_text_rows, gateway, placeholders, system_schemas) -> dict:
@@ -690,13 +756,24 @@ def _postgres_column_stats(pg_query_text_rows, gateway, placeholders, system_sch
         "SELECT schemaname, tablename, attname, null_frac::text, n_distinct::text, "
         "avg_width::text, "
         "(histogram_bounds::text::text[])[1], "
-        "(histogram_bounds::text::text[])[array_length(histogram_bounds::text::text[], 1)] "
+        "(histogram_bounds::text::text[])[array_length(histogram_bounds::text::text[], 1)], "
+        "correlation::text "
         "FROM pg_catalog.pg_stats "
         f"WHERE schemaname NOT IN ({placeholders})",
         system_schemas,
     )
     stats: dict = {}
-    for schema_name, table_name, column_name, null_frac, n_distinct, avg_width, low, high in rows:
+    for (
+        schema_name,
+        table_name,
+        column_name,
+        null_frac,
+        n_distinct,
+        avg_width,
+        low,
+        high,
+        correlation,
+    ) in rows:
         if null_frac is None or n_distinct is None:
             continue
         stats.setdefault((schema_name, table_name), {})[column_name] = _ColumnStats(
@@ -705,8 +782,19 @@ def _postgres_column_stats(pg_query_text_rows, gateway, placeholders, system_sch
             avg_width=int(avg_width) if avg_width is not None else 0,
             low=low,
             high=high,
+            correlation=_as_float(correlation),
         )
     return stats
+
+
+def _as_float(value):
+    """One numeric text column from a catalog query, or None."""
+    if value is None:
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
 
 
 def _degrade(what: str, collect, fallback):
@@ -941,6 +1029,206 @@ def _postgres_nullability(pg_query_text_rows, gateway, placeholders, system_sche
     for schema_name, table_name, column_name, is_nullable in rows:
         nullability.setdefault((schema_name, table_name), {})[column_name] = is_nullable == "YES"
     return nullability
+
+
+class _RelationKeys(NamedTuple):
+    """Which of a relation's columns the SERVER guarantees are keys.
+
+    `primary_key` is the primary key's columns IN KEY ORDER - order is the whole
+    point on an engine that clusters by it, so a set would lose the fact worth
+    collecting.
+
+    `unique_columns` holds only columns that are unique ON THEIR OWN: a
+    single-column PRIMARY KEY or UNIQUE constraint. A column that is merely part
+    of a composite key is NOT unique and must not be listed - the one consumer
+    for this is "distinct in every row", and claiming it for `(order_id, line_no)`'s
+    `order_id` is a wrong answer rather than a weak hint.
+    """
+
+    primary_key: tuple
+    unique_columns: frozenset
+
+
+def _relation_keys(pg_query_text_rows, gateway, placeholders, system_schemas) -> dict:
+    """`{(schema, table): _RelationKeys}` for the whole database.
+
+    `information_schema` rather than `pg_catalog`, deliberately, and it is the
+    only collector here that needs no flavour guard: PRIMARY KEY and UNIQUE are
+    SQL-standard and every engine bound through this connector - PostgreSQL,
+    CockroachDB, Yugabyte, the managed forks - answers these two views the same
+    way. The flavour-specific collectors below ENRICH this; none of them replace
+    it, so a server we have never seen still contributes its keys.
+
+    Constraints are law, unlike everything else this refresh collects. A key is
+    not an ANALYZE estimate that drifts with the data - it is enforced on every
+    write, so a column the server calls unique IS distinct in every row until
+    somebody runs DDL. That is why it is worth one more query on a path that is
+    otherwise careful about them.
+
+    The privilege story is the other reason. `pg_stats` is filtered by COLUMN
+    privilege and silently returns nothing to a user who cannot read the table,
+    which is the common shape of a locked-down reporting account; these views
+    are filtered by whether the user can see the TABLE, which - given the
+    listing already found it - it can. On such a server keys may be the only
+    metadata this refresh manages to collect at all.
+    """
+    rows = pg_query_text_rows(
+        gateway.connection_config,
+        "SELECT tc.table_schema, tc.table_name, tc.constraint_name, tc.constraint_type, "
+        "kcu.column_name, kcu.ordinal_position::text "
+        "FROM information_schema.table_constraints tc "
+        "JOIN information_schema.key_column_usage kcu "
+        "ON kcu.constraint_schema = tc.constraint_schema "
+        "AND kcu.constraint_name = tc.constraint_name "
+        "AND kcu.table_schema = tc.table_schema "
+        "AND kcu.table_name = tc.table_name "
+        "WHERE tc.constraint_type IN ('PRIMARY KEY', 'UNIQUE') "
+        f"AND tc.table_schema NOT IN ({placeholders}) "
+        "ORDER BY tc.table_schema, tc.table_name, tc.constraint_name, kcu.ordinal_position",
+        system_schemas,
+    )
+
+    # Grouped by CONSTRAINT first, because "is this column unique on its own"
+    # cannot be answered one row at a time - it depends on how many columns the
+    # constraint the row belongs to turned out to have.
+    constraints: dict = {}
+    for schema_name, table_name, constraint_name, constraint_type, column_name, position in rows:
+        if column_name is None:
+            continue
+        constraints.setdefault((schema_name, table_name), {}).setdefault(
+            (constraint_name, constraint_type), []
+        ).append((_as_int(position) or 0, column_name))
+
+    keys: dict = {}
+    for relation, by_constraint in constraints.items():
+        primary_key: tuple = ()
+        unique_columns: set = set()
+        for (_, constraint_type), members in by_constraint.items():
+            columns = [column for _, column in sorted(members)]
+            if constraint_type == "PRIMARY KEY":
+                primary_key = tuple(columns)
+            if len(columns) == 1:
+                unique_columns.add(columns[0])
+        keys[relation] = _RelationKeys(primary_key, frozenset(unique_columns))
+    return keys
+
+
+# How closely a PostgreSQL table's physical row order must match a column's
+# value order before the projection will call the table SORTED on it.
+#
+# `CLUSTER` is a ONE-TIME rewrite, not a maintained property: the moment rows
+# are inserted the order decays, and `pg_index.indisclustered` keeps saying yes
+# forever. So the declaration alone is not enough to project - `pg_stats.
+# correlation` is what says whether it is still TRUE, and the floor is set just
+# below the 1.0 a fresh CLUSTER produces because the field this feeds reads as a
+# statement that the table IS ordered, not that it once was.
+_CLUSTERED_CORRELATION_FLOOR = 0.99
+
+
+def _postgres_clustered_columns(pg_query_text_rows, gateway, placeholders, system_schemas) -> dict:
+    """`{(schema, table): [(column, descending), ...]}` for CLUSTERed tables.
+
+    PostgreSQL stores rows in a heap and no index order is maintained by it, so
+    the only declaration of physical order a table can carry is the index it was
+    last `CLUSTER`ed on. That is what `indisclustered` marks, and this reads it
+    with the index's own column order and per-column DESC flag - `indoption`'s
+    low bit, indexed from zero against the one-based ordinality, which is why
+    the subscript is `ord - 1`.
+
+    Two exclusions worth naming. `indisvalid` keeps out an index left behind by
+    a failed `CREATE INDEX CONCURRENTLY`: it exists, it is marked clustered, and
+    it indexes an incomplete set of rows. `attnum > 0` keeps out expression
+    index entries, which `indkey` records as 0 and which name no column this
+    projection could resolve.
+
+    Whether the order has SURVIVED is not decided here - see
+    `_postgres_sort_order`, which checks it against the correlation ANALYZE
+    measured.
+    """
+    rows = pg_query_text_rows(
+        gateway.connection_config,
+        "SELECT n.nspname, c.relname, a.attname, (i.indoption[k.ord - 1] & 1)::text "
+        "FROM pg_catalog.pg_index i "
+        "JOIN pg_catalog.pg_class c ON c.oid = i.indrelid "
+        "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+        "JOIN LATERAL unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord) ON true "
+        "JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum = k.attnum "
+        "WHERE i.indisclustered AND i.indisvalid AND k.attnum > 0 "
+        f"AND n.nspname NOT IN ({placeholders}) "
+        "ORDER BY n.nspname, c.relname, k.ord",
+        system_schemas,
+    )
+    clustered: dict = {}
+    for schema_name, table_name, column_name, descending in rows:
+        clustered.setdefault((schema_name, table_name), []).append((column_name, descending == "1"))
+    return clustered
+
+
+def _postgres_partition_columns(pg_query_text_rows, gateway, placeholders, system_schemas) -> dict:
+    """`{(schema, table): [column, ...]}` for declaratively partitioned tables.
+
+    `PARTITION BY RANGE/LIST/HASH` is the one piece of structure a PostgreSQL
+    server holds that means what a partition spec means here: the rows really
+    are separated by these columns' values, and the server enforces it. Which is
+    why it is projected as `partition_columns` rather than as another hint.
+
+    Expression partitioning (`PARTITION BY RANGE ((a + b))`) records 0 in
+    `partattrs` and names no column, so it is filtered out for the same reason
+    an expression index is above: there is no column to report.
+
+    `pg_partitioned_table` is PostgreSQL 10 and later, and a fork need not have
+    it at all. The caller degrades this collector, so a server without it
+    reports no partitioning instead of failing the refresh.
+    """
+    rows = pg_query_text_rows(
+        gateway.connection_config,
+        "SELECT n.nspname, c.relname, a.attname "
+        "FROM pg_catalog.pg_partitioned_table p "
+        "JOIN pg_catalog.pg_class c ON c.oid = p.partrelid "
+        "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+        "JOIN LATERAL unnest(p.partattrs) WITH ORDINALITY AS k(attnum, ord) ON true "
+        "JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum = k.attnum "
+        f"WHERE k.attnum > 0 AND n.nspname NOT IN ({placeholders}) "
+        "ORDER BY n.nspname, c.relname, k.ord",
+        system_schemas,
+    )
+    partitions: dict = {}
+    for schema_name, table_name, column_name in rows:
+        partitions.setdefault((schema_name, table_name), []).append(column_name)
+    return partitions
+
+
+def _cockroach_key_directions(pg_query_text_rows, gateway, placeholders, system_schemas) -> dict:
+    """`{(schema, table): {column: descending}}` from CockroachDB's index list.
+
+    Only the DIRECTION. Which columns form the primary key is already known from
+    `_relation_keys`, and asking twice would be two answers that can disagree;
+    what that portable query cannot carry is that CockroachDB lets a primary key
+    column be DESC, and a sort order claiming ascending for one is wrong rather
+    than vague.
+
+    `information_schema.statistics` is CockroachDB's own spelling of the index
+    list and is not PostgreSQL's - PostgreSQL has no such view, which is why
+    this is reached only on the Cockroach branch. A server that answers it
+    differently costs the DIRECTION and nothing else: the caller degrades to
+    `{}` and every column is then read as ascending, which is what a primary key
+    is unless someone said otherwise.
+    """
+    rows = pg_query_text_rows(
+        gateway.connection_config,
+        "SELECT table_schema, table_name, column_name, direction "
+        "FROM information_schema.statistics "
+        f"WHERE table_schema NOT IN ({placeholders})",
+        system_schemas,
+    )
+    directions: dict = {}
+    for schema_name, table_name, column_name, direction in rows:
+        if column_name is None or direction is None:
+            continue
+        directions.setdefault((schema_name, table_name), {}).setdefault(
+            column_name, str(direction).upper() == "DESC"
+        )
+    return directions
 
 
 def _postgres_table_sizes(pg_query_text_rows, gateway) -> dict:
@@ -1215,7 +1503,94 @@ def _postgres_stats_file_entry(relation_schema, row_count, size, column_stats: d
     # nothing.
 
 
-def _postgres_columns(relation_schema, nullability: dict) -> list:
+def _sort_order_entry(relation_schema, ordered_columns) -> list:
+    """`[(column, descending), ...]` in the shape `_sort_orders` already writes.
+
+    One shape for both kinds of source, because there is one reader: odata reports
+    `ordered`/`orderBy` off `sort-orders`, and `opteryx_catalog` loads the same
+    field back as `metadata.sort_orders` for the engine's own
+    `information_schema.tables`. A projected relation must therefore be spelled
+    exactly as an Iceberg one - `order-id`, `fields`, `source-id`, `name`,
+    `direction` - or it reads as no order at all.
+
+    ALL OR NOTHING against the bound schema, and that is the load-bearing rule
+    rather than tidiness. A key column the engine's bind did not return is not a
+    column this listing can name, and it is the shape CockroachDB puts in front
+    of us twice over: a table with no declared primary key gets a HIDDEN `rowid`,
+    and a hash-sharded index prepends a hidden computed shard column. Both are
+    real primary key columns and neither appears in `SELECT *`. Emitting the rest
+    of the key without them claims the table is ordered by `(customer, day)` when
+    it is actually ordered by `(shard, customer, day)` - rows interleaved by a
+    hash nobody can see. A prefix is not a weaker version of that order; it is a
+    different one, so there is nothing safe to project and this returns [].
+    """
+    ordered_columns = list(ordered_columns or [])
+    if not ordered_columns:
+        return []
+
+    position_by_name = {
+        column.name: position
+        for position, column in enumerate(relation_schema.columns, start=1)
+    }
+    fields = []
+    for column_name, descending in ordered_columns:
+        position = position_by_name.get(column_name)
+        if position is None:
+            return []
+        fields.append(
+            {
+                "source-id": position,
+                "name": column_name,
+                "direction": "desc" if descending else "asc",
+            }
+        )
+    return [{"order-id": 0, "fields": fields}]
+
+
+def _postgres_sort_order(
+    relation_schema, flavour, keys, clustered, key_directions, column_stats
+) -> list:
+    """The order a bound relation's rows are actually IN, if the server keeps one.
+
+    The two engines answer this from opposite ends, and the difference is not a
+    detail of where the fact is stored.
+
+    CockroachDB has no heap. Every row lives in the primary index, so the primary
+    key IS the physical order - maintained on every write, true without
+    qualification, and free to state. It needs no corroboration and cannot decay.
+
+    PostgreSQL stores rows in a heap in no order at all. `CLUSTER` rewrites the
+    heap once and every insert after it lands wherever there is space, so the
+    `indisclustered` flag records a rewrite that HAPPENED rather than a property
+    that HOLDS. It is therefore checked against `pg_stats.correlation`, ANALYZE's
+    own measurement of how well the heap still matches that column's order, and a
+    table whose correlation has decayed - or which nobody has ANALYZEd, so there
+    is no measurement - projects no order. A stale claim of sortedness is the one
+    kind of wrong answer this field can produce.
+
+    Only the LEADING column is corroborated. `correlation` is single-column and
+    there is nothing in `pg_stats` that measures a composite order, so a
+    multi-column CLUSTER is accepted on the strength of its first column - which
+    is the column a range scan actually depends on, and the one whose decay makes
+    the whole order useless.
+    """
+    if flavour == COCKROACHDB:
+        primary_key = keys.primary_key if keys is not None else ()
+        return _sort_order_entry(
+            relation_schema,
+            [(column, key_directions.get(column, False)) for column in primary_key],
+        )
+
+    if not clustered:
+        return []
+    leading = clustered[0][0]
+    correlation = getattr(column_stats.get(leading), "correlation", None)
+    if correlation is None or abs(correlation) < _CLUSTERED_CORRELATION_FLOOR:
+        return []
+    return _sort_order_entry(relation_schema, clustered)
+
+
+def _postgres_columns(relation_schema, nullability: dict, keys=None) -> list:
     """A bound PostgreSQL relation's columns in the catalog's stored spelling.
 
     `str(ColumnType)` IS the canonical display spelling (draken owns it), so a
@@ -1227,7 +1602,25 @@ def _postgres_columns(relation_schema, nullability: dict) -> list:
     A column missing from `nullability` - the catalog lookup failed, or the
     relation gained a column between the two queries - stays nullable, which is
     the permissive answer rather than an invented constraint.
+
+    `keys` adds the two facts a constraint gives away, spelled kebab-case
+    alongside `element-type`, and both ABSENT rather than false when they do not
+    apply - the same rule the rest of this document follows, so a reader can
+    tell "not a key" from "keys were not collected".
+
+    `primary-key` is the column's ONE-BASED POSITION IN THE KEY, not a boolean.
+    For a composite key the order is the fact worth having - it is the order the
+    rows are stored in on an engine that clusters by the primary index - and a
+    boolean per column throws it away.
+
+    `unique` means distinct in every row, which is the form the planner can use:
+    a column carrying it has an exact NDV of the relation's non-null row count,
+    where `pg_stats.n_distinct` only ever offers an ANALYZE estimate. See
+    `_RelationKeys` for why a composite key's members do not get it.
     """
+    primary_key = keys.primary_key if keys is not None else ()
+    unique_columns = keys.unique_columns if keys is not None else frozenset()
+
     columns = []
     for position, column in enumerate(relation_schema.columns, start=1):
         column_type = column.column_type
@@ -1241,6 +1634,10 @@ def _postgres_columns(relation_schema, nullability: dict) -> list:
         if logical is not None and logical.kind.name == "DECIMAL":
             entry["precision"] = int(logical.precision)
             entry["scale"] = int(logical.scale)
+        if column.name in primary_key:
+            entry["primary-key"] = primary_key.index(column.name) + 1
+        if column.name in unique_columns:
+            entry["unique"] = True
         columns.append(entry)
     return columns
 
