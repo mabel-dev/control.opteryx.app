@@ -47,6 +47,7 @@ from pydantic import BaseModel
 
 from app.auth.deps import extract_identity_and_scopes_from_claims
 from app.auth.deps import require_bearer_token
+from app.postgres_flavour import label_for as server_label_for
 from app.billing_accounts import _account_ref
 from app.billing_accounts import _member_ref
 from app.billing_accounts import member_is_person
@@ -609,6 +610,19 @@ def _catalog_summary(props: dict) -> dict:
         # never refreshed. Free, like the rest of this object.
         "listing_synced_at_ms": block.get("listing-synced-at-ms"),
         "listing_count": block.get("listing-count"),
+        # What actually answered, last time anything connected. `kind` names
+        # the CONNECTOR, and several engines speak the PostgreSQL wire protocol
+        # well enough to be bound as `postgres` - so a scan surface that showed
+        # only the kind would mark a CockroachDB workspace as PostgreSQL, on
+        # every row, forever. Null until someone connects. A name, like the
+        # rest of this object.
+        "server_flavour": block.get("server-flavour"),
+        # The product's own spelling of that name, resolved here so no client
+        # has to carry a table of them. This module owns the only copy; a
+        # frontend that built its own would be the one to rot.
+        "server_label": server_label_for(block.get("server-flavour"))
+        if block.get("server-flavour")
+        else None,
     }
 
 

@@ -151,12 +151,32 @@ CATALOG_KINDS = [
             "stays in charge of the data."
         ),
         "docs_url": "https://opteryx.dev/",
+        # `dsn` is the ONE field here that is not a PostgresConnector keyword.
+        # Control expands it into host/port/dbname/user/sslmode/schema before
+        # anything is stored or connected (app/postgres_dsn.py), so a binding
+        # written from it is indistinguishable from one typed field by field.
+        # It is listed first because it is how people actually hold a server in
+        # their head; the fields under it are the same answer, spelled out, and
+        # a value in one of them overrides what the string said.
         "fields": [
+            {
+                "path": "dsn",
+                "label": "Connection string",
+                "type": "string",
+                "required": False,
+                "expands": ["host", "port", "dbname", "user", "sslmode", "schema"],
+                "placeholder": "postgres://user@db.example.com:5432/app",
+                "help": (
+                    "If you have a connection string to your database, enter it here - "
+                    "otherwise you can enter the details below."
+                ),
+            },
             {
                 "path": "host",
                 "label": "Host",
                 "type": "string",
                 "required": True,
+                "requires_one_of": ["host", "dsn"],
                 "placeholder": "db.example.com",
             },
             {
@@ -171,12 +191,14 @@ CATALOG_KINDS = [
                 "label": "Database",
                 "type": "string",
                 "required": True,
+                "requires_one_of": ["dbname", "dsn"],
             },
             {
                 "path": "user",
                 "label": "User",
                 "type": "string",
                 "required": True,
+                "requires_one_of": ["user", "dsn"],
             },
             {
                 "path": "sslmode",
@@ -203,7 +225,12 @@ CATALOG_KINDS = [
             {
                 "mode": "stored",
                 "label": "Store the password",
-                "inject_as_options": [{"path": "password", "label": "Password"}],
+                # `after` places it in the FIELD list, next to `user` - the
+                # password is another part of the connection, not a separate
+                # subject, and this kind has no auth choice to put it under.
+                "inject_as_options": [
+                    {"path": "password", "label": "Password", "after": "user"}
+                ],
                 "inject_as_default": "password",
                 "inject_as_custom": False,
             },

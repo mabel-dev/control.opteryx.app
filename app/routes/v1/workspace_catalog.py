@@ -91,6 +91,11 @@ from app.billing_accounts import member_is_person
 from app.catalog_probe import PROBE_TIMEOUT_SECONDS
 from app.catalog_probe import assert_safe_host
 from app.catalog_probe import probe
+from app.postgres_flavour import COCKROACHDB
+from app.postgres_flavour import label_for as server_label_for
+from app.postgres_flavour import read_server_identity
+from app.postgres_dsn import InvalidDSN
+from app.postgres_dsn import expand as expand_postgres_dsn
 from app.core import _get_firestore_client
 from opteryx_shared_services.config import get_config
 from opteryx_shared_services.logging import get_logger
@@ -322,6 +327,23 @@ def _inject(config: dict, dotted_path: str, value: str) -> None:
     node[parts[-1]] = value
 
 
+def _normalized_config(kind: str, config: Dict[str, Any]) -> Dict[str, Any]:
+    """`config` as the rest of the system expects it, whatever form it arrived in.
+
+    Today that means one thing: a postgres `dsn` is expanded into the canonical
+    host/port/dbname/user keys (see app/postgres_dsn.py). It runs at the three
+    EDGES a customer-supplied config enters through - the two binding writers and
+    the probe - so nothing downstream, here or in the worker, has to know that a
+    connection string was ever an accepted way to say this.
+    """
+    if kind != "postgres":
+        return config
+    try:
+        return expand_postgres_dsn(config)
+    except InvalidDSN as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+
 def _metastore_for(binding, workspace: str):
     """A read-only handle on the workspace's external catalog.
 
@@ -400,7 +422,20 @@ def _pg_connector_class():
 
 # System schemas a listing never offers: they are the server's own, not the
 # customer's data, and information_schema views carry types the engine refuses.
-_POSTGRES_SYSTEM_SCHEMAS = ("pg_catalog", "information_schema")
+#
+# `crdb_internal` and `pg_extension` are CockroachDB's equivalents. They are
+# excluded here rather than left to the `pg_` name test below for a reason that
+# is not cosmetic: `_postgres_row_counts` falls back to `count(*)` for every
+# relation reporting a negative `reltuples`, CockroachDB reports NULL there for
+# ALL of them, and crdb_internal exposes around ninety cluster-wide virtual
+# tables - so leaving them in turned one refresh into ninety fan-out queries
+# against the customer's cluster to count rows in tables that are never listed.
+_POSTGRES_SYSTEM_SCHEMAS = (
+    "pg_catalog",
+    "information_schema",
+    "crdb_internal",
+    "pg_extension",
+)
 
 # A relation with no gathered statistics is counted exactly only below this many
 # rows. Above it the count stays unknown: a catalog refresh must not turn into a
@@ -446,42 +481,103 @@ def _postgres_projection(binding, stub_lib, workspace: str, analyze: bool = Fals
     )
     gateway = connector_class(preserve_sql_case=binding.preserve_sql_case, **config)
 
+    # Asked once, here, because this is a moment we are already connected. It
+    # does not change what this function collects today - see the note on
+    # `notes["server_flavour"]` below - it records what answered, so the
+    # workspace can be marked without opening another connection.
+    identity = read_server_identity(pg_query_text_rows, gateway.connection_config)
+
     placeholders = ", ".join(f"${index}" for index in range(1, len(_POSTGRES_SYSTEM_SCHEMAS) + 1))
     system_schemas = list(_POSTGRES_SYSTEM_SCHEMAS)
     rows = pg_query_text_rows(
         gateway.connection_config,
-        "SELECT table_schema, table_name FROM information_schema.tables "
+        # `table_type` travels because one consumer needs it: CockroachDB
+        # publishes statistics for TABLES only, and asking a view for them
+        # answers `"x" is not a table` - one wasted round trip and one log
+        # line per view, every refresh.
+        "SELECT table_schema, table_name, table_type FROM information_schema.tables "
         f"WHERE table_schema NOT IN ({placeholders}) "
         "AND table_type IN ('BASE TABLE', 'VIEW', 'FOREIGN') "
         "ORDER BY table_schema, table_name",
         system_schemas,
     )
 
-    # Two whole-database lookups rather than one per table. Both are facts the
-    # wire protocol cannot carry: a `RowDescription` has a name, an OID and a
-    # typmod and nothing else, so nullability has to be asked for; and a byte
-    # size is never part of a result at all.
-    nullability = _postgres_nullability(pg_query_text_rows, gateway, placeholders, system_schemas)
-    sizes = _postgres_table_sizes(pg_query_text_rows, gateway)
-    # `pg_stats` is ANALYZE's own output - null fractions and distinct counts the
-    # server has already computed. They reach the planner as a HINT manifest
-    # (never authoritative: the server moves under them), which is what lets a
-    # PostgreSQL relation be costed for selectivity, join ordering and distinct
-    # counts through the estimator's existing surface.
+    # `information_schema.columns` is SQL standard and every one of these
+    # engines answers it, so nullability is asked the same way whatever is at
+    # the other end. It is a fact the wire protocol cannot carry: a
+    # `RowDescription` has a name, an OID and a typmod and nothing else.
+    nullability = _degrade(
+        "nullability",
+        lambda: _postgres_nullability(
+            pg_query_text_rows, gateway, placeholders, system_schemas
+        ),
+        {},
+    )
+
     listed_tables = [
         (schema_name, table_name)
-        for schema_name, table_name in rows
+        for schema_name, table_name, _ in rows
         if not schema_name.startswith("pg_")
+    ]
+    # Statistics exist for stored relations. A view has none of its own on any
+    # of these engines - PostgreSQL just returns no `pg_stats` rows, which costs
+    # nothing, but Cockroach answers with an error, and that is a query worth
+    # not issuing.
+    stats_tables = [
+        (schema_name, table_name)
+        for schema_name, table_name, table_type in rows
+        if not schema_name.startswith("pg_") and table_type != "VIEW"
     ]
     # Before reading statistics, not after: ANALYZE is what MAKES them, so a
     # refresh that ran it and then read the old numbers would report the state
-    # it just replaced.
+    # it just replaced. Cockroach accepts ANALYZE as well, for the same effect.
     analyzed = _run_source_analyze(pg_query_text_rows, gateway, listed_tables) if analyze else 0
 
-    column_stats = _postgres_column_stats(
-        pg_query_text_rows, gateway, placeholders, system_schemas
-    )
-    row_counts = _postgres_row_counts(pg_query_text_rows, gateway, placeholders, system_schemas)
+    # Statistics reach the planner as a HINT manifest - never authoritative,
+    # since the server moves under them - which is what lets a relation here be
+    # costed for selectivity, join ordering and distinct counts through the
+    # estimator's existing surface. WHERE they come from depends on what
+    # answered:
+    #
+    #   PostgreSQL and its close forks keep them in `pg_stats`, `reltuples` and
+    #   `relpages`, which are ANALYZE's own output.
+    #
+    #   CockroachDB speaks the same wire protocol and keeps none of those. It
+    #   publishes the same facts through `SHOW STATISTICS`, so that is what it
+    #   is asked. Reading `pg_stats` there would not fail loudly; it would
+    #   return something shaped right and meaning nothing.
+    #
+    # Every other engine is read the PostgreSQL way, because that is what the
+    # connector already assumed and what an unrecognised server is reported as.
+    # The guard below is what keeps that assumption cheap to be wrong about.
+    if identity.flavour == COCKROACHDB:
+        column_stats, row_counts = _degrade(
+            "cockroach statistics",
+            lambda: _cockroach_statistics(pg_query_text_rows, gateway, stats_tables),
+            ({}, {}),
+        )
+        # Cockroach's storage is ranges, not heap files: `pg_total_relation_size`
+        # has no answer to give, and a made-up one would be worse than none.
+        sizes = {}
+    else:
+        column_stats = _degrade(
+            "column statistics",
+            lambda: _postgres_column_stats(
+                pg_query_text_rows, gateway, placeholders, system_schemas
+            ),
+            {},
+        )
+        row_counts = _degrade(
+            "row counts",
+            lambda: _postgres_row_counts(
+                pg_query_text_rows, gateway, placeholders, system_schemas
+            ),
+            {},
+        )
+        sizes = _degrade(
+            "table sizes", lambda: _postgres_table_sizes(pg_query_text_rows, gateway), {}
+        )
+
     store = _workspace_metadata_store(workspace)
 
     entries = []
@@ -489,8 +585,18 @@ def _postgres_projection(binding, stub_lib, workspace: str, analyze: bool = Fals
     # per-column statistics plans on its row count alone, and one ANALYZE on the
     # source is the whole fix. Silence about that is how a workspace sits with
     # no statistics indefinitely while every refresh reports success.
-    notes = {"listed": 0, "unreadable": 0, "unanalyzed": 0, "analyzed": analyzed}
-    for schema_name, table_name in rows:
+    notes = {
+        "listed": 0,
+        "unreadable": 0,
+        "unanalyzed": 0,
+        "analyzed": analyzed,
+        # What answered, for the caller to record - and what chose the
+        # statistics path above: PostgreSQL's planner catalogs, or Cockroach's
+        # own `SHOW STATISTICS`.
+        "server_flavour": identity.flavour,
+        "server_version": identity.version,
+    }
+    for schema_name, table_name, _table_type in rows:
         if schema_name.startswith("pg_"):
             continue  # pg_toast and friends: server internals, never data
         notes["listed"] += 1
@@ -600,6 +706,128 @@ def _postgres_column_stats(pg_query_text_rows, gateway, placeholders, system_sch
     return stats
 
 
+def _degrade(what: str, collect, fallback):
+    """Run a statistics collector, or give up on it without giving up the run.
+
+    These are HINTS. A listing is worth writing without them, and an engine
+    that speaks the PostgreSQL wire protocol without keeping PostgreSQL's
+    planner catalogs should cost the customer a less-well-costed query, not a
+    dataset list that will not refresh. The collectors that read the customer's
+    catalogs are wrapped; the listing itself is not, because a refresh that
+    cannot list has genuinely learned nothing.
+    """
+    try:
+        return collect()
+    except Exception as exc:  # noqa: BLE001 - a hint is never worth the run
+        logger.info("catalog sync: %s unavailable (%s)", what, type(exc).__name__)
+        return fallback
+
+
+def _cockroach_statistics(pg_query_text_rows, gateway, relations) -> tuple:
+    """`(column_stats, row_counts)` from CockroachDB's own `SHOW STATISTICS`.
+
+    Cockroach speaks the PostgreSQL wire protocol but does not keep
+    PostgreSQL's planner catalogs: `pg_stats` is not its statistics store and
+    `pg_class.reltuples` is not its row count. Reading those would not fail
+    loudly - it would return something shaped right and meaning nothing, which
+    a hint manifest would then carry into the planner. So the same numbers are
+    asked for the way Cockroach actually publishes them.
+
+    `SHOW STATISTICS FOR TABLE x` returns one row per statistic, most usefully
+    `column_names, row_count, distinct_count, null_count, avg_size`. That is
+    per table rather than one query for the database - the cost this path pays
+    for being right - and the newest row for a single-column statistic wins,
+    which is what `created` orders.
+
+    What it CANNOT give is histogram bounds: they live behind a histogram id,
+    fetched per statistic. The manifest treats bounds as an optional hint
+    already, so they are simply absent rather than faked.
+
+    One table's failure is not the run's: a relation whose statistics cannot be
+    read is left unknown, exactly as an un-ANALYZEd PostgreSQL table is.
+    """
+    column_stats: dict = {}
+    row_counts: dict = {}
+
+    for schema_name, table_name in relations:
+        quoted = f"{_quote_pg_identifier(schema_name)}.{_quote_pg_identifier(table_name)}"
+        try:
+            rows = pg_query_text_rows(
+                gateway.connection_config,
+                "SELECT column_names, row_count, distinct_count, null_count, avg_size "
+                f"FROM [SHOW STATISTICS FOR TABLE {quoted}] ORDER BY created",
+                [],
+            )
+        except Exception as exc:
+            logger.info(
+                "catalog sync: cockroach statistics unavailable for %s (%s)",
+                table_name,
+                type(exc).__name__,
+            )
+            continue
+
+        for column_names, row_count, distinct_count, null_count, avg_size in rows:
+            names = _cockroach_column_names(column_names)
+            # Multi-column statistics describe a combination, not a column, and
+            # every consumer of this manifest asks about one column at a time.
+            if len(names) != 1:
+                continue
+            total = _as_int(row_count)
+            if total is None:
+                continue
+            row_counts[(schema_name, table_name)] = total
+            nulls = _as_int(null_count) or 0
+            distinct = _as_int(distinct_count)
+            if distinct is None:
+                continue
+            # Later rows win: `created` ordered them, so the newest statistic
+            # for a column overwrites the older one.
+            column_stats.setdefault((schema_name, table_name), {})[names[0]] = _ColumnStats(
+                # pg_stats reports a FRACTION; Cockroach reports a count. The
+                # manifest speaks the pg_stats dialect, so convert here rather
+                # than teaching every reader both.
+                null_frac=(nulls / total) if total else 0.0,
+                # Positive means an absolute count in pg_stats too, which is
+                # what Cockroach's distinct_count already is.
+                n_distinct=float(distinct),
+                avg_width=_as_int(avg_size) or 0,
+                # Behind a histogram id, one fetch per statistic. Absent rather
+                # than invented - the manifest treats bounds as optional.
+                low=None,
+                high=None,
+            )
+
+    return column_stats, row_counts
+
+
+def _cockroach_column_names(value) -> list:
+    """The `column_names` cell as a list of names.
+
+    It is a string array, and the text form is `{id}` or `{a,b}`. Split only
+    what the braces enclose; a name containing a comma would be quoted, and
+    this deliberately takes the simple reading and lets a multi-column
+    statistic - where that could bite - be skipped by the caller anyway.
+    """
+    if isinstance(value, (list, tuple)):
+        return [str(name) for name in value]
+    text = str(value or "").strip()
+    if text.startswith("{") and text.endswith("}"):
+        text = text[1:-1]
+    return [name.strip().strip('"') for name in text.split(",") if name.strip()]
+
+
+def _as_int(value):
+    """`int` or None. These arrive as text over the wire and a server is free
+    to answer something unparseable; a statistic that will not parse is a
+    statistic we do not have."""
+    if value is None:
+        return None
+    try:
+        return int(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+
+
 def _postgres_row_counts(pg_query_text_rows, gateway, placeholders, system_schemas) -> dict:
     """`{(schema, table): rows}` - the count, not merely the planner's estimate.
 
@@ -707,15 +935,32 @@ def _postgres_table_sizes(pg_query_text_rows, gateway) -> dict:
     so a schema or table whose name needs quoting cannot change what is measured.
     Views are absent by relkind: they have no storage of their own, and reporting
     zero for one would read as an empty table rather than as "not applicable".
+
+    Returns `{}` if the server cannot answer at all. `pg_total_relation_size` is
+    a PostgreSQL built-in, not part of the wire protocol, and a PostgreSQL-
+    COMPATIBLE server need not have it - CockroachDB does not, because it stores
+    ranges rather than the heap-and-TOAST layout the number describes. That is a
+    missing FACT about an optional field, and every consumer of it is already
+    written for absence (`if size:`), so it degrades here rather than ending the
+    refresh: a server that cannot be asked for sizes can still be catalogued,
+    which is the part the customer is actually asking for.
     """
-    rows = pg_query_text_rows(
-        gateway.connection_config,
-        "SELECT n.nspname, c.relname, pg_total_relation_size(c.oid)::text "
-        "FROM pg_catalog.pg_class c "
-        "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
-        "WHERE c.relkind IN ('r', 'p', 'm', 'f')",
-        [],
-    )
+    try:
+        rows = pg_query_text_rows(
+            gateway.connection_config,
+            "SELECT n.nspname, c.relname, pg_total_relation_size(c.oid)::text "
+            "FROM pg_catalog.pg_class c "
+            "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+            "WHERE c.relkind IN ('r', 'p', 'm', 'f')",
+            [],
+        )
+    except Exception as exc:
+        # The listing query already succeeded on this connection, so this is
+        # about the STATEMENT, not about reaching the server.
+        logger.info(
+            "catalog sync: postgres server reports no table sizes (%s)", type(exc).__name__
+        )
+        return {}
     sizes: dict = {}
     for schema_name, table_name, size in rows:
         if size is None:
@@ -1471,6 +1716,11 @@ def _probe_postgres(config: dict) -> dict:
         "timeout_s": PROBE_TIMEOUT_SECONDS,
     }
 
+    # Filled by `_list` and read after the probe: `probe` owns the result shape,
+    # and what answered at the other end is only knowable from inside the one
+    # place that has an open connection.
+    seen = {}
+
     def _list():
         assert_safe_host(
             connection["host"],
@@ -1482,9 +1732,21 @@ def _probe_postgres(config: dict) -> dict:
             "SELECT nspname FROM pg_catalog.pg_namespace ORDER BY 1",
             [],
         )
+        # After the listing, never before: a test that fails must fail on the
+        # thing it came to check, and `version()` must not be what reports a
+        # bad password.
+        seen["identity"] = read_server_identity(pg_query_text_rows, connection)
         return [row[0] for row in rows]
 
-    return probe(_list, None, conclusive=True)
+    result = probe(_list, None, conclusive=True)
+    identity = seen.get("identity")
+    if result.get("ok") and identity:
+        # What the caller does with this: shows it, and - for a SAVED binding -
+        # records it, so the workspace can be marked without connecting again.
+        result["server_flavour"] = identity.flavour
+        result["server_label"] = identity.label
+        result["server_version"] = identity.version
+    return result
 
 
 def _probe_binding(kind: str, config: dict, auth_mode: str, workspace: str) -> dict:
@@ -1503,7 +1765,7 @@ def _probe_binding(kind: str, config: dict, auth_mode: str, workspace: str) -> d
             "conclusive": True,
         }
     if kind == "postgres":
-        return _probe_postgres(config)
+        return _probe_postgres(_normalized_config(kind, config))
     metastore_class = _iceberg_metastore_class()
 
     probe_config = dict(config)
@@ -1513,6 +1775,26 @@ def _probe_binding(kind: str, config: dict, auth_mode: str, workspace: str) -> d
         return _namespaces(metastore_class(workspace=workspace, **probe_config))
 
     return probe(_list, config.get("uri"), conclusive=(auth_mode != "ambient"))
+
+
+def _record_server_identity(workspace: str, flavour: str | None, version: str | None) -> None:
+    """Store what answered, if this deployment's library can hold it.
+
+    Best-effort by design: it annotates a workspace as a side effect of an
+    operation the caller came to do for another reason, so it must never be
+    what fails one. An opteryx-catalog too old to have the writer simply does
+    not record - the UI then marks the workspace by its kind, exactly as it did
+    before any of this existed.
+    """
+    if not workspace or workspace == "draft":
+        return
+    try:
+        writer = getattr(_binding_lib(), "record_server_identity", None)
+        if writer is None:
+            return
+        writer(_catalogs_db(), workspace, flavour=flavour, version=version)
+    except Exception as exc:  # noqa: BLE001 - never fails the caller's operation
+        logger.info("catalog: server identity not recorded (%s)", type(exc).__name__)
 
 
 def _audit_test(identity: str, target: str, kind: str, result: dict) -> None:
@@ -1637,7 +1919,7 @@ def validate_and_write_binding(
             _catalogs_db(),
             name,
             kind=body.kind,
-            config=body.config,
+            config=_normalized_config(body.kind, body.config),
             auth_mode=body.auth.mode,
             ciphertext=ciphertext,
             kms_key=kms_key,
@@ -1688,6 +1970,17 @@ def get_catalog_binding(
         # degrade to "never refreshed", not 500 the whole GET.
         "listing_synced_at_ms": getattr(binding, "listing_synced_at_ms", None),
         "listing_count": getattr(binding, "listing_count", None),
+        # What answered at the other end, last time anything connected. `kind`
+        # is the CONNECTOR - a dozen engines speak the postgres wire protocol -
+        # so this is the only field that can say the workspace is really
+        # pointed at CockroachDB. An observation, never authority: null means
+        # nobody has connected yet (or this deployment's library cannot hold
+        # it), and a UI must fall back to the kind rather than guess.
+        "server_flavour": getattr(binding, "server_flavour", None),
+        "server_label": server_label_for(getattr(binding, "server_flavour", None) or None)
+        if getattr(binding, "server_flavour", None)
+        else None,
+        "server_version": getattr(binding, "server_version", None),
     }
 
 
@@ -1761,7 +2054,7 @@ def put_catalog_binding(
             _catalogs_db(),
             name,
             kind=body.kind,
-            config=body.config,
+            config=_normalized_config(body.kind, body.config),
             auth_mode=body.auth.mode,
             ciphertext=ciphertext,
             kms_key=kms_key,
@@ -1886,6 +2179,11 @@ def sync_catalog_dataset_list(
             detail="the catalog listed its tables but none of them could be read; the "
             "stored dataset list is unchanged",
         )
+
+    if notes.get("server_flavour"):
+        # After the projection has been judged sound, not before: a refresh that
+        # is about to 502 has not established anything worth recording.
+        _record_server_identity(name, notes["server_flavour"], notes.get("server_version"))
 
     try:
         result = stub_lib.sync_stub_datasets(catalogs_db, name, listing)
@@ -2057,5 +2355,10 @@ def test_saved_catalog_connection(
         _inject(config, binding.inject_as, plaintext.decode("utf-8"))
 
     result = _probe_binding(binding.kind, config, binding.auth_mode, name)
+    if result.get("server_flavour"):
+        # The test just connected to the workspace's own server, so this is the
+        # cheapest true answer anyone will get. The draft test cannot do this:
+        # there is no workspace yet to annotate.
+        _record_server_identity(name, result["server_flavour"], result.get("server_version"))
     _audit_test(identity, name, binding.kind, result)
     return result

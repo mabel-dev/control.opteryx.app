@@ -1601,11 +1601,13 @@ def test_postgres_probe_refuses_a_private_address(monkeypatch):
 def test_postgres_probe_lists_schemas_and_is_conclusive(monkeypatch):
     """A pass here is a pass at query time: the probe connects with the very
     credential the engine will use, unlike an ambient Iceberg probe."""
-    seen = {}
+    seen = {"sql": []}
 
     def _rows(connection, sql, params):
         seen["connection"] = connection
-        seen["sql"] = sql
+        seen["sql"].append(sql)
+        if "version()" in sql:
+            return [["CockroachDB CCL v23.1.11 (x86_64-pc-linux-gnu)"]]
         return [["public"], ["app"]]
 
     monkeypatch.setattr(route_module, "_pg_client", lambda: _rows)
@@ -1626,7 +1628,45 @@ def test_postgres_probe_lists_schemas_and_is_conclusive(monkeypatch):
     assert result["conclusive"] is True
     assert seen["connection"]["user"] == "reader"
     assert seen["connection"]["sslmode"] == "require"
-    assert "pg_namespace" in seen["sql"]
+    assert any("pg_namespace" in sql for sql in seen["sql"])
+
+    # The listing is what the test came to do, and it goes FIRST: `version()`
+    # must never be the query that reports a bad password.
+    assert "pg_namespace" in seen["sql"][0]
+    # A postgres binding says which connector; only this says what answered.
+    assert result["server_flavour"] == "cockroachdb"
+    assert result["server_label"] == "CockroachDB"
+
+
+def test_a_probe_survives_a_server_that_will_not_answer_version(monkeypatch):
+    """The flavour is a side question asked alongside the test. A server that
+    refuses it has still answered everything the test came for, so the test
+    passes and the flavour falls back to plain PostgreSQL."""
+
+    def _rows(connection, sql, params):
+        if "version()" in sql:
+            raise RuntimeError("function version() does not exist")
+        return [["public"]]
+
+    monkeypatch.setattr(route_module, "_pg_client", lambda: _rows)
+    monkeypatch.setattr(route_module, "assert_safe_host", lambda *a, **k: None)
+    result = route_module._probe_postgres({"host": "db.example.com", "dbname": "app"})
+    assert result["ok"] is True
+    assert result["server_flavour"] == "postgresql"
+
+
+def test_a_failed_probe_reports_no_server_identity(monkeypatch):
+    """Nothing was established, so nothing is claimed - and nothing is recorded
+    against the workspace either."""
+
+    def _rows(connection, sql, params):
+        raise RuntimeError("connection refused")
+
+    monkeypatch.setattr(route_module, "_pg_client", lambda: _rows)
+    monkeypatch.setattr(route_module, "assert_safe_host", lambda *a, **k: None)
+    result = route_module._probe_postgres({"host": "db.example.com", "dbname": "app"})
+    assert result["ok"] is False
+    assert "server_flavour" not in result
 
 
 def test_auth_mode_must_be_one_the_kind_offers():
@@ -1782,7 +1822,7 @@ def test_postgres_projection_lists_schema_dot_table_with_columns_and_row_count(m
     )
     _postgres_fixture(
         monkeypatch,
-        [["public", "planets"], ["pg_toast", "pg_toast_1"]],
+        [["public", "planets", "BASE TABLE"], ["pg_toast", "pg_toast_1", "BASE TABLE"]],
         {"public.planets": _FakeTable(relation)},
         nullability_rows=[
             ["public", "planets", "id", "NO"],
@@ -1827,7 +1867,7 @@ def test_postgres_projection_names_a_table_the_engine_cannot_bind(monkeypatch):
     with RETAIN_DETAIL and counted, the same degradation Iceberg gets."""
     _postgres_fixture(
         monkeypatch,
-        [["public", "ok"], ["public", "weird"]],
+        [["public", "ok", "BASE TABLE"], ["public", "weird", "BASE TABLE"]],
         {
             "public.ok": _FakeTable(_FakeRelation([("a", _FakeColumnType("INT64"))])),
             "public.weird": _FakeTable(error=ValueError("column 'gap' is interval")),
@@ -1878,7 +1918,7 @@ def test_postgres_projection_leaves_a_column_nullable_when_the_lookup_is_silent(
     relation = _FakeRelation([("a", _FakeColumnType("INT64")), ("b", _FakeColumnType("INT64"))])
     _postgres_fixture(
         monkeypatch,
-        [["public", "t"]],
+        [["public", "t", "BASE TABLE"]],
         {"public.t": _FakeTable(relation)},
         nullability_rows=[["public", "t", "a", "NO"]],
     )
@@ -1897,7 +1937,7 @@ def test_postgres_projection_omits_a_size_a_view_has_no_answer_for(monkeypatch):
     relation = _FakeRelation([("a", _FakeColumnType("INT64"))], row_count_estimate=5)
     _postgres_fixture(
         monkeypatch,
-        [["public", "a_view"]],
+        [["public", "a_view", "VIEW"]],
         {"public.a_view": _FakeTable(relation)},
         size_rows=[["public", "some_table", "8192"]],
     )
@@ -1920,7 +1960,7 @@ def test_postgres_projection_writes_a_stats_manifest_per_relation(monkeypatch):
     )
     _postgres_fixture(
         monkeypatch,
-        [["public", "planets"]],
+        [["public", "planets", "BASE TABLE"]],
         {"public.planets": _FakeTable(relation)},
         size_rows=[["public", "planets", "40960"]],
         stats_rows=[
@@ -2042,7 +2082,7 @@ def test_postgres_projection_counts_a_relation_the_planner_has_no_estimate_for(m
     written = []
     _postgres_fixture(
         monkeypatch,
-        [["public", "iceberg_tables"]],
+        [["public", "iceberg_tables", "BASE TABLE"]],
         {"public.iceberg_tables": _FakeTable(relation)},
         reltuples_rows=[["public", "iceberg_tables", "-1"]],
         exact_counts={'SELECT count(*)::text FROM (SELECT 1 FROM "public"."iceberg_tables" LIMIT 100001) s': 2},
@@ -2064,7 +2104,7 @@ def test_postgres_projection_runs_analyze_only_when_asked(monkeypatch):
     analyzed = []
     _postgres_fixture(
         monkeypatch,
-        [["public", "t"]],
+        [["public", "t", "BASE TABLE"]],
         {"public.t": _FakeTable(relation)},
         analyzed=analyzed,
     )
@@ -2085,7 +2125,7 @@ def test_the_manifest_path_is_recorded_on_the_projected_document(monkeypatch):
     `Dataset.describe` find it - and through it OData's `Custom.Statistics.*`
     annotations and the Studio."""
     relation = _FakeRelation([("a", _FakeColumnType("INT64"))], row_count_estimate=5, name="t")
-    _postgres_fixture(monkeypatch, [["public", "t"]], {"public.t": _FakeTable(relation)})
+    _postgres_fixture(monkeypatch, [["public", "t", "BASE TABLE"]], {"public.t": _FakeTable(relation)})
     monkeypatch.setattr(
         route_module,
         "_write_postgres_stats_manifest",
@@ -2102,7 +2142,7 @@ def test_no_manifest_written_means_no_pointer_recorded(monkeypatch):
     """A pointer to a file that was never written is worse than no pointer:
     `describe` would resolve it and fail on the read."""
     relation = _FakeRelation([("a", _FakeColumnType("INT64"))], name="t")
-    _postgres_fixture(monkeypatch, [["public", "t"]], {"public.t": _FakeTable(relation)})
+    _postgres_fixture(monkeypatch, [["public", "t", "BASE TABLE"]], {"public.t": _FakeTable(relation)})
     monkeypatch.setattr(route_module, "_write_postgres_stats_manifest", lambda *a: None)
     binding = _Binding("postgres", {"host": "db.example.com"}, "stored")
     binding.preserve_sql_case = False
@@ -2145,3 +2185,137 @@ def test_a_column_with_no_bounds_still_holds_its_position():
     )
     assert len(entry.min_values) == 2
     assert entry.min_values[0] is None  # 'a' had no statistics
+
+
+def test_postgres_table_sizes_degrade_when_the_server_has_no_size_function():
+    """A PostgreSQL-COMPATIBLE server need not have `pg_total_relation_size`.
+
+    CockroachDB does not - it stores ranges, not the heap-and-TOAST layout the
+    number describes - and answers with `unknown function`. The size is optional
+    metadata every consumer already guards with `if size:`, so an unanswerable
+    size query must cost the SIZES and nothing else; before this it raised
+    straight out of `_postgres_projection` and no Cockroach workspace could
+    complete a refresh at all.
+    """
+
+    class _Gateway:
+        connection_config = {"host": "db.example.com"}
+
+    def _raises(connection, sql, params):
+        assert "pg_total_relation_size" in sql
+        raise RuntimeError("postgres ERROR [42883]: unknown function: pg_total_relation_size()")
+
+    assert route_module._postgres_table_sizes(_raises, _Gateway()) == {}
+
+
+def test_postgres_system_schemas_exclude_the_cockroach_internals():
+    """`crdb_internal` is CockroachDB's `pg_catalog`, and excluding it is not
+    cosmetic: `_postgres_row_counts` falls back to `count(*)` wherever
+    `reltuples` is negative, CockroachDB reports NULL there for every relation,
+    and crdb_internal carries ~90 cluster-wide virtual tables - so leaving it in
+    spent a fan-out query per table counting rows nothing would ever list."""
+    assert "crdb_internal" in route_module._POSTGRES_SYSTEM_SCHEMAS
+    assert "pg_extension" in route_module._POSTGRES_SYSTEM_SCHEMAS
+    # The placeholder string the queries build is sized off this tuple, so a
+    # schema added here must not leave `$n` and the parameter list disagreeing.
+    assert len(set(route_module._POSTGRES_SYSTEM_SCHEMAS)) == len(
+        route_module._POSTGRES_SYSTEM_SCHEMAS
+    )
+
+
+class _Gateway:
+    """The one attribute the statistics collectors touch."""
+
+    connection_config = {"host": "db.example.com", "dbname": "app"}
+
+
+# ---------------------------------------------------------------------------
+# CockroachDB statistics. It speaks the PostgreSQL wire protocol and keeps none
+# of PostgreSQL's planner catalogs, so the same facts are asked for the way it
+# actually publishes them.
+# ---------------------------------------------------------------------------
+
+
+def test_cockroach_statistics_are_read_from_show_statistics(monkeypatch):
+    """`pg_stats` reports a null FRACTION; Cockroach reports a null COUNT. The
+    manifest speaks the pg_stats dialect, so the conversion happens here rather
+    than in every reader."""
+    calls = []
+
+    def _rows(connection, sql, params):
+        calls.append(sql)
+        return [
+            # column_names, row_count, distinct_count, null_count, avg_size
+            ("{id}", "1000", "1000", "0", "8"),
+            ("{name}", "1000", "37", "250", "12"),
+            # a multi-column statistic describes a COMBINATION, not a column
+            ("{id,name}", "1000", "1000", "0", "20"),
+        ]
+
+    stats, counts = route_module._cockroach_statistics(
+        _rows, _Gateway(), [("public", "planets")]
+    )
+
+    assert "SHOW STATISTICS FOR TABLE" in calls[0]
+    assert '"public"."planets"' in calls[0]
+
+    assert counts[("public", "planets")] == 1000
+    columns = stats[("public", "planets")]
+    assert set(columns) == {"id", "name"}, "a two-column statistic is not a column"
+    assert columns["name"].null_frac == 0.25
+    assert columns["name"].n_distinct == 37.0
+    assert columns["name"].avg_width == 12
+    # Behind a histogram id, one fetch per statistic: absent rather than faked.
+    assert columns["name"].low is None
+
+
+def test_cockroach_statistics_survive_a_table_that_will_not_answer(monkeypatch):
+    """One relation's statistics are not the run. An un-analyzed Cockroach table
+    is unknown in exactly the way an un-ANALYZEd PostgreSQL one is."""
+
+    def _rows(connection, sql, params):
+        if "refuses" in sql:
+            raise RuntimeError("relation does not exist")
+        return [("{id}", "5", "5", "0", "8")]
+
+    stats, counts = route_module._cockroach_statistics(
+        _rows, _Gateway(), [("public", "refuses"), ("public", "works")]
+    )
+    assert ("public", "refuses") not in counts
+    assert counts[("public", "works")] == 5
+
+
+def test_cockroach_row_count_of_zero_does_not_divide_by_zero():
+    def _rows(connection, sql, params):
+        return [("{id}", "0", "0", "0", "0")]
+
+    stats, counts = route_module._cockroach_statistics(
+        _rows, _Gateway(), [("public", "empty")]
+    )
+    assert counts[("public", "empty")] == 0
+    assert stats[("public", "empty")]["id"].null_frac == 0.0
+
+
+def test_unparseable_statistics_are_absent_rather_than_wrong():
+    """These arrive as text and a server is free to answer something else.
+    Absence means "not known"; a zero would mean "known to be none"."""
+
+    def _rows(connection, sql, params):
+        return [("{id}", "not-a-number", "5", "0", "8")]
+
+    stats, counts = route_module._cockroach_statistics(
+        _rows, _Gateway(), [("public", "odd")]
+    )
+    assert counts == {}
+    assert stats == {}
+
+
+def test_a_hint_collector_that_fails_does_not_fail_the_refresh():
+    """Statistics are hints. An engine that cannot answer should cost a
+    less-well-costed query, not a dataset list that will not refresh."""
+
+    def _explode():
+        raise RuntimeError("pg_stats does not exist")
+
+    assert route_module._degrade("column statistics", _explode, {}) == {}
+    assert route_module._degrade("row counts", lambda: {"a": 1}, {}) == {"a": 1}

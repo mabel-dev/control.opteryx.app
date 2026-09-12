@@ -1007,6 +1007,10 @@ def test_guard_properties_reports_the_catalog_for_a_pre_billing_workspace(
         "version": 7,
         "listing_synced_at_ms": None,
         "listing_count": None,
+        # Null until something connects: the listing reports the CONNECTOR in
+        # `kind`, and only a connection can say which engine answers it.
+        "server_flavour": None,
+        "server_label": None,
     }
 
 
@@ -1095,6 +1099,10 @@ def test_list_reports_a_bound_workspace_by_kind(db, as_identity, catalog_registr
         "version": 7,
         "listing_synced_at_ms": None,
         "listing_count": None,
+        # Null until something connects: the listing reports the CONNECTOR in
+        # `kind`, and only a connection can say which engine answers it.
+        "server_flavour": None,
+        "server_label": None,
     }
 
 
@@ -1129,6 +1137,12 @@ def test_list_never_carries_config_or_credentials(db, as_identity, catalog_regis
         "version",
         "listing_synced_at_ms",
         "listing_count",
+        # A product name the server volunteered about ITSELF ("cockroachdb") -
+        # not config, not an address, not a credential. On a scan surface for
+        # the same reason `kind` is: without it every row of a PostgreSQL-wire
+        # workspace is marked PostgreSQL whatever is really answering.
+        "server_flavour",
+        "server_label",
     }
     assert r.json()[0]["catalog"]["auth_mode"] == "stored"  # the mode, never the material
     for leak in ("SENTINEL-CIPHERTEXT", "internal-host", "s3://private", "cryptoKeys"):
@@ -1154,6 +1168,10 @@ def test_list_reports_a_kindless_block_as_native(db, as_identity, catalog_regist
         "version": 7,
         "listing_synced_at_ms": None,
         "listing_count": None,
+        # Null until something connects: the listing reports the CONNECTOR in
+        # `kind`, and only a connection can say which engine answers it.
+        "server_flavour": None,
+        "server_label": None,
     }
 
 

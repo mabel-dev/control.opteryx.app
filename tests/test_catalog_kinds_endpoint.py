@@ -168,7 +168,7 @@ def test_descriptor_offers_postgres_with_a_stored_password_only(deployment):
     assert postgres["label"] == "PostgreSQL"
 
     paths = [field["path"] for field in postgres["fields"]]
-    assert paths == ["host", "port", "dbname", "user", "sslmode", "schema"]
+    assert paths == ["dsn", "host", "port", "dbname", "user", "sslmode", "schema"]
 
     modes = {mode["mode"] for mode in postgres["auth_modes"]}
     assert modes == {"stored"}, "an ambient postgres binding has no password to connect with"
@@ -177,6 +177,14 @@ def test_descriptor_offers_postgres_with_a_stored_password_only(deployment):
     assert stored["inject_as_default"] == "password"
     assert stored["inject_as_custom"] is False
     assert [option["path"] for option in stored["inject_as_options"]] == ["password"]
+
+    # One mode, one destination, no custom path: the three facts the form reads
+    # to render the password as an ordinary field beside `user` rather than as
+    # an "Authentication" section asking a question with one answer. `after`
+    # is where it sits, and must name a field that exists.
+    option = stored["inject_as_options"][0]
+    assert option["after"] == "user"
+    assert option["after"] in paths
 
 
 def test_postgres_field_paths_match_the_connector_keywords(deployment):
@@ -192,6 +200,13 @@ def test_postgres_field_paths_match_the_connector_keywords(deployment):
         "timeout_s", "preserve_sql_case",
     }
     for field in postgres["fields"]:
+        if field["path"] == "dsn":
+            # The one exception, and the reason it is safe: control EXPANDS a
+            # dsn into connector keywords (app/postgres_dsn.py) before the
+            # config is stored or connected, so the key itself never reaches
+            # the constructor. `expands` is what tells a form that.
+            assert set(field["expands"]) <= connector_keywords
+            continue
         assert field["path"] in connector_keywords, field["path"]
 
 
