@@ -5,24 +5,36 @@ set/cleared from SQL against the workspace
 (`ALTER WORKSPACE <name> SET delete_protection TO OFF`), never by this
 service.
 
-Document shapes match docs/design/api-v2.md's Data model section
-(`workspaces/{name}`). Deliberately does NOT include lock/soft-delete state
-(`locked_by`/`locked_at`/`deleted_at`) - per api-v2.md's "Soft-delete
-visibility" section, that state lives on the namespace's own `$properties`
-document in the `catalogs` Firestore database (the one `policy.opteryx` and
-`opteryx_catalog` already share), managed by the `opteryx_catalog` library,
-not here. This module only owns the fields that are genuinely
-billing.opteryx's own concern: `billing_account`, `members`.
+WHO PAYS FOR A WORKSPACE IS A PROPERTY OF THE WORKSPACE, and it lives with
+the workspace: `$properties['billing-account-id']` on the namespace in the
+`catalogs` Firestore database is the truth, and `{name}/$billing/billing-account`
+beside it is the copy a collection-group query can reach across every
+workspace at once (`opteryx_catalog.billing_index`). The two are written in
+ONE batch by `OpteryxCatalog.set_billing_account`, which is what
+`provision_catalog_namespace` calls. "Which workspaces bill to this account?"
+is answered by `workspaces_billed_to_account` below, from that index. See
+docs/design/workspace-billing-on-the-namespace.md.
 
-The one exception is workspace *creation*, which does write to that database:
-`provision_catalog_namespace` creates the `catalogs/{name}/$properties`
-document and stamps `billing-account-id` on it. That is not a widening of
-scope so much as the completion of it - a workspace exists in three places
-(this service's document, policy.opteryx's grants, and the catalog namespace),
-and until that function existed the create flow wrote only the first two, so
+`workspaces/{name}` in this service's own `(default)` database is the record
+that used to hold this, and it is still WRITTEN on create - dual-write, so the
+old readers can be put back if the index turns out wrong - but nothing in this
+service reads it any more. It is scheduled for deletion once the storage-
+billing attribution sweep (xb500.opteryx) has read the index across a full
+billing period and agreed with it; see the design doc's sequencing, step 6.
+Its `members` array in particular was never updated after creation and must
+not be read as who owns the workspace: the live grants in
+`{name}/$policies/access` are.
+
+Lock/soft-delete state (`locked-by`, the two guards) is also on `$properties`,
+managed by the `opteryx_catalog` library. This module reads it; it never
+writes it - that is `ALTER WORKSPACE`, from SQL.
+
+`provision_catalog_namespace` is the write billing.opteryx was missing: a
+workspace exists in the catalog namespace and in policy.opteryx's grants, and
+until that function existed the create flow wrote only a billing record, so
 `opteryx_catalog` raised `WorkspaceNotFound` on the first `CREATE TABLE` in a
 workspace this API had reported as created. See the create route's docstring
-for why the three writes happen in the order they do.
+for the order the writes happen in.
 
 Mirrors `app/billing_accounts.py`'s shape: ref helpers + doc-shape
 constructors, no route logic. Routes live in `app/routes/v1/workspaces.py`.
@@ -41,6 +53,8 @@ from typing import List
 from typing import Optional
 
 from opteryx_catalog import OpteryxCatalog
+from opteryx_catalog.billing_index import clear_billing_index
+from opteryx_catalog.billing_index import workspaces_billed_to
 
 from opteryx_shared_services.config import get_config
 from app.core import _get_firestore_client
@@ -165,11 +179,10 @@ def read_catalog_properties(name: str) -> Optional[Dict[str, Any]]:
 def provision_catalog_namespace(name: str, billing_account: str, author: str) -> Dict[str, Any]:
     """Create the `catalogs/{name}` namespace and stamp its owning account.
 
-    This is the write billing.opteryx was missing. A workspace exists in three
-    places - this service's `workspaces/{name}` doc, policy.opteryx's grants,
-    and the catalog namespace - and until now the create flow wrote only the
-    first two, so `OpteryxCatalog.__init__` raised `WorkspaceNotFound` on the
-    first `CREATE TABLE` in a workspace the API had reported as created.
+    This is the write billing.opteryx was missing: until it existed the create
+    flow wrote only its own billing record and the grants, so
+    `OpteryxCatalog.__init__` raised `WorkspaceNotFound` on the first
+    `CREATE TABLE` in a workspace the API had reported as created.
 
     `create_if_missing=True` is the sanctioned provisioning path; the
     constructor otherwise refuses on purpose, so a mistyped workspace name in a
@@ -184,9 +197,12 @@ def provision_catalog_namespace(name: str, billing_account: str, author: str) ->
         would rebuild the very bug this function exists to close, just behind a
         rarer failure.
       - `billing-account-id` needs stamping regardless (see the constant), and
-        `set_workspace_properties` uses `set(merge=True)`, which raises rather
-        than swallows and creates the document if the constructor's write did
-        not land. That makes it, not the constructor, the load-bearing write.
+        `set_billing_account` writes it with `set(merge=True)`, which raises
+        rather than swallows and creates the document if the constructor's
+        write did not land. That makes it, not the constructor, the
+        load-bearing write - and it carries the billing index in the same
+        batch, so the truth and the copy the account listing queries cannot
+        land separately.
 
     The read-back is what lets this return "provisioned" as a fact rather than
     a hope; `CatalogProvisioningFailed` means nothing downstream should run.
@@ -197,12 +213,12 @@ def provision_catalog_namespace(name: str, billing_account: str, author: str) ->
         firestore_database=_catalog_database(),
         create_if_missing=True,
     )
-    catalog.set_workspace_properties({BILLING_ACCOUNT_PROPERTY: billing_account}, author=author)
+    catalog.set_billing_account(billing_account, author=author)
 
     # `owner` is deliberately left unset. It is a single field and a workspace
     # is created with a member *list* that may hold several owners, so stamping
-    # one of them would misreport the others. The member list in
-    # `workspaces/{name}` is the record of who owns this workspace.
+    # one of them would misreport the others. The grants genesis writes to
+    # `{name}/$policies/access` are the record of who owns this workspace.
 
     props = catalog.get_workspace_properties()
     if props.get(BILLING_ACCOUNT_PROPERTY) != billing_account:
@@ -224,12 +240,33 @@ def release_catalog_namespace(name: str) -> None:
     `opteryx_catalog.opteryx_catalog.OpteryxCatalog.drop_workspace`), not a
     billing.opteryx route.
 
-    Deletes only the `$properties` document, never any dataset documents under
-    the workspace. A namespace that has had a dataset created in it is past the
+    Deletes only the `$properties` document and the billing index that
+    provisioning wrote beside it, never any dataset documents under the
+    workspace. A namespace that has had a dataset created in it is past the
     point this could apply to.
+
+    The index first: it is what the account listing is driven by, and a crash
+    between the two must leave a workspace that is merely un-indexed (the
+    backfill's case) rather than an index pointing at nothing.
     """
     db = _get_firestore_client(_catalog_database())
+    clear_billing_index(db, name)
     db.collection(name).document(PROPERTIES_DOC).delete()
+
+
+def workspaces_billed_to_account(account_id: str, limit: Optional[int] = None) -> List[str]:
+    """Every workspace whose billing index points at `account_id`, by name.
+
+    ONE collection-group query against the catalogs database - see
+    `opteryx_catalog.billing_index` for the shape and the index it needs. This
+    is the read that `workspaces/{name}` in the default database used to
+    answer with `where("billing_account", "==", ...)`; the answer now comes
+    from beside the truth instead of from a copy in another database that
+    nothing kept in step with it.
+
+    `limit=1` is the account-deactivation guard's question.
+    """
+    return workspaces_billed_to(_get_firestore_client(_catalog_database()), account_id, limit=limit)
 
 
 def get_workspace_properties(catalog) -> Dict[str, Any]:

@@ -159,7 +159,23 @@ def catalog_registry(monkeypatch):
     def _release_catalog_namespace(name):
         registry.pop(name, None)
 
+    def _workspaces_billed_to_account(account_id, limit=None):
+        # The billing index, derived from the same dict: in production it is
+        # written in one batch with `billing-account-id` and cannot disagree
+        # with it, so deriving it here is the honest double. A workspace whose
+        # seeded properties name no account is UNBILLED and is not listed - a
+        # listing test that wants a row has to say who pays for it.
+        names = sorted(
+            name
+            for name, props in registry.items()
+            if props.get("billing-account-id") == account_id and not props.get("reserved")
+        )
+        return names[:limit] if limit is not None else names
+
     monkeypatch.setattr("app.routes.v1.workspaces.build_catalog", _build_catalog)
+    monkeypatch.setattr(
+        "app.routes.v1.workspaces.workspaces_billed_to_account", _workspaces_billed_to_account
+    )
     monkeypatch.setattr("app.routes.v1.workspaces.read_catalog_properties", _read_catalog_properties)
     monkeypatch.setattr(
         "app.routes.v1.workspaces.provision_catalog_namespace", _provision_catalog_namespace
@@ -386,6 +402,7 @@ def test_reservations_do_not_appear_in_an_accounts_workspace_listing(
     _seed_workspace(
         db, "analytics", billing_account="acct1", members=[{"identity": "admin1", "role": "owner"}]
     )
+    catalog_registry["analytics"] = {**_blank_props(), "billing-account-id": "acct1"}
     as_identity("admin1")
 
     r = client.get("/v1/accounts/acct1/workspaces", headers={"Authorization": "Bearer t"})
@@ -853,6 +870,7 @@ def test_list_shows_active_workspace_to_any_member(db, as_identity, catalog_regi
     _seed_account(db)
     _seed_member(db, "acct1", "plain-member", role="member")
     _seed_workspace(db, "ws1", billing_account="acct1", members=[{"identity": "owner1", "role": "owner"}])
+    catalog_registry["ws1"] = {**_blank_props(), "billing-account-id": "acct1"}
     as_identity("plain-member")
 
     r = client.get("/v1/accounts/acct1/workspaces", headers={"Authorization": "Bearer t"})
@@ -905,7 +923,11 @@ def test_list_reports_guards_turned_off(db, as_identity, catalog_registry):
     _seed_account(db)
     _seed_member(db, "acct1", "plain-member", role="member")
     _seed_workspace(db, "ws1", billing_account="acct1", members=[{"identity": "owner1", "role": "owner"}])
-    catalog_registry["ws1"] = {"deletion_protection": False, "egress_protection": False}
+    catalog_registry["ws1"] = {
+        "billing-account-id": "acct1",
+        "deletion_protection": False,
+        "egress_protection": False,
+    }
     as_identity("plain-member")
 
     r = client.get("/v1/accounts/acct1/workspaces", headers={"Authorization": "Bearer t"})
@@ -929,6 +951,7 @@ def test_list_reports_guards_independently_of_the_lock(db, as_identity, catalog_
     _seed_member(db, "acct1", "plain-member", role="member")
     _seed_workspace(db, "ws1", billing_account="acct1", members=[{"identity": "owner1", "role": "owner"}])
     catalog_registry["ws1"] = {
+        "billing-account-id": "acct1",
         "locked-by": "owner1",
         "locked-at-ms": 1_000,
         "deletion_protection": False,
@@ -1115,6 +1138,7 @@ def test_list_never_carries_config_or_credentials(db, as_identity, catalog_regis
     _seed_member(db, "acct1", "plain-member", role="member")
     _seed_workspace(db, "ws1", billing_account="acct1", members=[{"identity": "owner1", "role": "owner"}])
     catalog_registry["ws1"] = {
+        "billing-account-id": "acct1",
         "catalog": {
             "kind": "iceberg",
             "config": {"uri": "https://internal-host.example", "warehouse": "s3://private"},
@@ -1156,7 +1180,10 @@ def test_list_reports_a_kindless_block_as_native(db, as_identity, catalog_regist
     _seed_account(db)
     _seed_member(db, "acct1", "plain-member", role="member")
     _seed_workspace(db, "ws1", billing_account="acct1", members=[{"identity": "owner1", "role": "owner"}])
-    catalog_registry["ws1"] = {"catalog": {"config": {}, "version": 7}}
+    catalog_registry["ws1"] = {
+        "billing-account-id": "acct1",
+        "catalog": {"config": {}, "version": 7},
+    }
     as_identity("plain-member")
 
     r = client.get("/v1/accounts/acct1/workspaces", headers={"Authorization": "Bearer t"})
@@ -1185,6 +1212,7 @@ def test_list_reports_the_dataset_list_age_for_a_bound_workspace(
     _seed_member(db, "acct1", "plain-member", role="member")
     _seed_workspace(db, "ws1", billing_account="acct1", members=[{"identity": "owner1", "role": "owner"}])
     catalog_registry["ws1"] = {
+        "billing-account-id": "acct1",
         "catalog": {
             "kind": "iceberg",
             "version": 7,

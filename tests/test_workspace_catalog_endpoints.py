@@ -114,6 +114,16 @@ def db(monkeypatch):
     monkeypatch.setattr(
         route_module, "_get_firestore_client", lambda database="(default)": fake
     )
+
+    # Workspace existence is `$properties` in the catalogs database, read
+    # through `app.workspaces.read_catalog_properties` - which opens its own
+    # client, so it is pointed at the same fake here rather than at whatever
+    # project the environment names.
+    def _read_catalog_properties(name):
+        snap = fake.collection(name).document("$properties").get()
+        return (snap.to_dict() or {}) if snap.exists else None
+
+    monkeypatch.setattr(route_module, "read_catalog_properties", _read_catalog_properties)
     return fake
 
 
@@ -155,13 +165,14 @@ def _seed_workspace(db, name=WS, members=None):
         {"identity": "adam", "role": "reader"},
         {"identity": "wren", "role": "writer"},
     ]
-    db.seed(f"workspaces/{name}", {"billing_account": "acct-1", "members": members})
+    # What makes the workspace EXIST: its `$properties` document in the
+    # catalogs database. No billing record anywhere - these routes no longer
+    # read one, and a workspace that bills to nobody is a legitimate one.
+    db.seed(f"{name}/$properties", {"billing-account-id": "acct-1", "timestamp-ms": 1})
 
-    # These routes authorize from LIVE access grants, not from the `members`
-    # array above -- that array is a creation-time snapshot nothing updates (see
-    # `_is_workspace_owner`). It is still seeded because the unowned-workspace
-    # 409 is asked of the workspace record itself, so the two must be seeded to
-    # agree here or the fixture would be testing a state that cannot arise.
+    # These routes authorize from LIVE access grants, and the unowned-workspace
+    # 409 is asked of the same grants - not of a `members` array written once
+    # at creation, which is the snapshot nothing updates.
     for member in members:
         db.seed(
             f"{name}/$policies/access/seed-{member['identity']}",
@@ -209,22 +220,28 @@ def test_put_as_non_owner_is_404(db, binding_lib, as_identity, identity):
 
 
 def test_authority_follows_live_grants_not_the_creation_snapshot(db, binding_lib, as_identity):
-    """`members` is written once at creation and never updated, so it stops being
-    true the moment anyone is granted or revoked. A revoked owner kept the
-    ability to rebind the catalog and a newly granted one was refused it -- these
-    routes read the same live grants `/v1/access` issues."""
+    """Who may rebind is whoever holds an owner grant NOW - the same live grants
+    `/v1/access` issues and revokes - not whoever was named the day the
+    workspace was created. A revoked owner is refused; a newly granted one is
+    admitted.
+
+    nadia is granted before olive is revoked so the workspace keeps an owner
+    throughout: with no owner at all the route answers 409 (unowned workspaces
+    cannot be bound - see test_put_on_unowned_workspace_is_409), which is a
+    different fact from the one this test is about."""
     _seed_workspace(db)
 
-    # olive's owner grant is revoked; the stale `members` array still names her.
-    del db._store[f"{WS}/$policies/access/seed-olive"]
-    as_identity("olive")
-    assert client.put(f"/v1/workspaces/{WS}/catalog", json=ICEBERG_BODY).status_code == 404
-
-    # a newly granted owner, absent from `members`, is admitted.
+    # a newly granted owner, made after the workspace was.
     db.seed(
         f"{WS}/$policies/access/new-owner",
         {"principal": "nadia", "role": "owner", "pattern": f"{WS}.*"},
     )
+    # olive's owner grant is revoked.
+    del db._store[f"{WS}/$policies/access/seed-olive"]
+
+    as_identity("olive")
+    assert client.put(f"/v1/workspaces/{WS}/catalog", json=ICEBERG_BODY).status_code == 404
+
     as_identity("nadia")
     assert client.put(f"/v1/workspaces/{WS}/catalog", json=ICEBERG_BODY).status_code == 200
 

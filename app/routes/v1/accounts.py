@@ -40,7 +40,7 @@ from app.billing_accounts import new_account_doc
 from app.billing_accounts import new_genesis_member_doc
 from app.core import _get_firestore_client
 from opteryx_shared_services.config import get_config
-from app.workspaces import WORKSPACES_COLLECTION
+from app.workspaces import workspaces_billed_to_account
 
 router = APIRouter(tags=["Accounts"])
 
@@ -216,16 +216,12 @@ def delete_account(account_id: str, claims: Dict[str, Any] = Depends(require_bea
 
     _require_billing_admin(db, account_id, identity)
 
-    # `workspaces` is a different service's collection and stays on the
-    # default database even once `accounts` (billing_accounts/clients) moves
-    # off it - a separate client, not `db` above, answers this check.
-    referencing = (
-        _get_firestore_client()
-        .collection(WORKSPACES_COLLECTION)
-        .where("billing_account", "==", account_id)
-        .limit(1)
-    )
-    if list(referencing.stream()):
+    # Answered from the billing index in the catalogs database - a
+    # collection-group query beside the workspaces themselves, not `db` above
+    # and not the `workspaces` collection this service used to keep on the
+    # default database, which DROP WORKSPACE never touched and so kept saying
+    # "attached" for workspaces that no longer existed.
+    if workspaces_billed_to_account(account_id, limit=1):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="Account still has workspaces attached",

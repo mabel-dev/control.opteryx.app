@@ -31,7 +31,21 @@ def db(monkeypatch):
     monkeypatch.setattr(
         "app.routes.v1.accounts._get_firestore_client", firestore_client_double(fake)
     )
+    # The deactivation guard asks the billing index in the catalogs database
+    # (`app.workspaces.workspaces_billed_to_account`), which opens its own
+    # client. One fake backs both databases here; nothing in these tests
+    # depends on them being distinct.
+    monkeypatch.setattr("app.workspaces._get_firestore_client", firestore_client_double(fake))
     return fake
+
+
+def _bill_workspace_to(db, workspace, account_id):
+    """Seed the billing index the way `OpteryxCatalog.set_billing_account`
+    writes it: `{ws}/$billing/billing-account/current`."""
+    db.seed(
+        f"{workspace}/$billing/billing-account/current",
+        {"account_id": account_id, "workspace": workspace, "since_ms": 1},
+    )
 
 
 @pytest.fixture
@@ -214,7 +228,7 @@ def test_delete_blocked_by_referencing_workspace(db, as_identity):
         "billing_accounts/acct1/members/alice",
         {"identity": "alice", "role": "billing_admin", "status": "active"},
     )
-    db.seed("workspaces/ws1", {"billing_account": "acct1"})
+    _bill_workspace_to(db, "ws1", "acct1")
     as_identity("alice")
 
     resp = client.delete("/v1/accounts/acct1")
@@ -235,8 +249,8 @@ def test_delete_cascades_member_removal_once_unblocked(db, as_identity):
         "billing_accounts/acct1/members/bob",
         {"identity": "bob", "role": "member", "status": "active"},
     )
-    # A workspace referencing a *different* account shouldn't block this one.
-    db.seed("workspaces/ws1", {"billing_account": "other-acct"})
+    # A workspace billing to a *different* account shouldn't block this one.
+    _bill_workspace_to(db, "ws1", "other-acct")
     as_identity("alice")
 
     resp = client.delete("/v1/accounts/acct1")

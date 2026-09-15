@@ -64,7 +64,7 @@ from app.workspaces import DELETION_PROTECTION_PROPERTY
 from app.workspaces import EGRESS_PROTECTION_PROPERTY
 from app.workspaces import CatalogProvisioningFailed
 from app.workspaces import _workspace_ref
-from app.workspaces import _workspaces_collection
+from app.workspaces import workspaces_billed_to_account
 from app.routes.v1.workspace_catalog import CatalogBindingRequest
 from app.routes.v1.workspace_catalog import clear_catalog_binding_for
 from app.routes.v1.workspace_catalog import read_binding_kind
@@ -462,6 +462,14 @@ def create_workspace(
         ) from exc
 
     # ----- Write 2 of 3: this service's own record --------------------------
+    # DUAL-WRITE, scheduled for deletion. Nothing in this service reads this
+    # document any more - who pays lives on the namespace, written by write 1
+    # in one batch with the billing index (see app/workspaces.py). It is still
+    # written so the old readers can be put back if the index proves wrong,
+    # and it goes in step 6 of docs/design/workspace-billing-on-the-namespace.md
+    # once xb500's attribution sweep has agreed with the index for a billing
+    # period. Until then the ordering rationale below still holds for it.
+    #
     # Before genesis, not after (billing-test-suite/STATUS.md's fix 1): a
     # genesis failure then leaves a billing document with no grants, which the
     # idempotent path above recovers, instead of grants with no billing
@@ -633,16 +641,24 @@ def list_account_workspaces(
     """Manage-workspaces listing. Caller must be an active member of the
     account (any role).
 
-    A genuine two-database read per workspace: this service's own
-    `workspaces/{name}` doc for `billing_account`/`members`, plus the
-    `catalogs` database's `$properties` doc (via an `OpteryxCatalog` handle)
-    for lock state and the two protection guards.
+    Driven by the billing index in the catalogs database - one collection-group
+    query for the names (`workspaces_billed_to_account`), then that database's
+    `$properties` doc per workspace for lock state, the two protection guards
+    and the catalog binding. One database, where it used to be two: the names
+    came from this service's own `workspaces/{name}` records, which nothing
+    kept in step with the workspaces themselves.
 
-    DROP WORKSPACE removes the catalog's `$properties` doc outright - it has
-    no reason to touch this service's own `workspaces/{name}` registration
-    doc (`billing_account`/`members` are this service's own concern, not the
-    catalog's) - so a row whose properties read comes back empty names a
-    workspace that no longer exists; it is skipped rather than listed.
+    `drop_workspace` deletes the index with the workspace, so a dropped one is
+    not in the query's answer. The empty-properties skip below is kept for the
+    window between those two deletes, and for an index a backfill wrote for a
+    namespace that has since gone: a listing must not name a workspace that no
+    longer exists, whatever the index says.
+
+    Rows carry `name` and `billing_account` and nothing else from the billing
+    side. `members` is gone deliberately: the array it came from was written
+    once at creation and never updated, so it was the membership as it stood
+    the day the workspace was made. Who can reach a workspace is the grants'
+    answer (`GET /v1/access`, `information_schema.grants`), not a listing's.
     """
     identity, _ = extract_identity_and_scopes_from_claims(claims)
 
@@ -654,14 +670,9 @@ def list_account_workspaces(
         )
     _require_active_account_member(accounts_db, account_id, identity)
 
-    # `workspaces/{name}` is this service's own record and stays on the
-    # default database even once `accounts` (billing_accounts/clients) moves.
-    db = _get_firestore_client()
     results: List[dict] = []
-    query = _workspaces_collection(db).where("billing_account", "==", account_id)
-    for snap in query.stream():
-        name = snap.id
-        data = snap.to_dict() or {}
+    for name in sorted(workspaces_billed_to_account(account_id)):
+        data = {"billing_account": account_id}
 
         try:
             catalog = build_catalog(name, include_deleted=True)

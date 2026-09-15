@@ -109,10 +109,13 @@ def test_list_workspaces_skips_unreadable_row_not_bare_500(monkeypatch, as_ident
     monkeypatch.setattr(
         workspaces_routes, "_get_firestore_client", firestore_client_double(db)
     )
+    # The listing's names come from the billing index in the catalogs
+    # database, which `app.workspaces` opens with its own client.
+    monkeypatch.setattr("app.workspaces._get_firestore_client", firestore_client_double(db))
     _seed_account(db)
     db.seed(
-        "workspaces/analytics",
-        {"billing_account": "acct1", "members": [{"identity": "bastian", "role": "owner"}]},
+        "analytics/$billing/billing-account/current",
+        {"account_id": "acct1", "workspace": "analytics", "since_ms": 1},
     )
     as_identity("bastian")
 

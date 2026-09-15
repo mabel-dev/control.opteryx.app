@@ -102,8 +102,9 @@ from opteryx_shared_services.config import get_config
 from opteryx_shared_services.logging import get_logger
 from app.routes.v1.catalog_kinds import AUTH_MODES_BY_KIND
 from app.routes.v1.catalog_kinds import KNOWN_CATALOG_KINDS
+from app.workspaces import CATALOG_RESERVED_MARKER
 from app.workspaces import _catalog_database
-from app.workspaces import _workspace_ref
+from app.workspaces import read_catalog_properties
 
 logger = get_logger()
 
@@ -218,18 +219,40 @@ def _iceberg_metastore_class():
 
 
 def _get_workspace_or_404(db, name: str) -> dict:
-    snap = _workspace_ref(db, name).get()
-    if not snap.exists:
+    """The workspace's `$properties` document, or 404.
+
+    `$properties` is what makes a workspace exist - `OpteryxCatalog` gates
+    construction on it, DROP WORKSPACE deletes it, and a name is taken by
+    holding it. It used to be `workspaces/{name}` in this service's own
+    database, which is a BILLING record: written only by `PUT /v1/workspaces`,
+    so every workspace made any other way (a test workspace bound by hand, for
+    one) was refused here as "not found" while being real, bound and queryable.
+    Whether a workspace bills to anyone has no bearing on whether its catalog
+    can be read, and an unbilled workspace is a legitimate one.
+
+    A reservation reads as absent: it is a held name, not a workspace, and it
+    has no owner for any route past here to resolve authority against.
+
+    `db` is accepted and unused so the five call sites keep their shape.
+    """
+    props = read_catalog_properties(name)
+    if props is None or props.get(CATALOG_RESERVED_MARKER):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="workspace not found")
-    return snap.to_dict() or {}
+    return props
 
 
-def _owners(ws: dict) -> list:
-    return [m.get("identity") for m in (ws.get("members") or []) if m.get("role") == "owner"]
+def _require_workspace_has_owner(name: str) -> None:
+    """Refuse to bind a workspace nobody owns.
 
+    From the LIVE grants in `{name}/$policies/access`, not from a `members`
+    array written once at creation: an owner revoked since then must not keep
+    licensing a bind, and one granted since then must not be refused it. The
+    same source `_is_workspace_owner` below already reads, for the same reason.
+    """
+    from app.routes.v1.access import _workspace_policies
 
-def _require_workspace_has_owner(ws: dict) -> None:
-    if not _owners(ws):
+    policies = _workspace_policies(_catalogs_db(), name)
+    if not any(p.role == "owner" for p in policies):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="workspace has no owner; an unowned workspace is not queryable and "
@@ -2224,10 +2247,9 @@ def _require_active_account_member_anywhere(db, identity: str) -> None:
     bearer token with no account membership at all.
 
     Uses the same `members` collection-group query as
-    `billing_accounts.find_existing_membership`, and so needs the same
-    composite index on (identity ASC, status ASC). That index is not checked
-    into any repo in this fleet - it is created through the console - so this
-    route needs it in place before it will answer in a deployed environment.
+    `billing_accounts.find_existing_membership`, and so is served by the same
+    composite index on (identity ASC, status ASC), declared in opteryx-infra
+    `firestore-terraform/main.tf` as `members_identity_status`.
     """
     try:
         found = (
@@ -2596,7 +2618,7 @@ def put_catalog_binding(
     identity, _ = extract_identity_and_scopes_from_claims(claims)
 
     ws = _get_workspace_or_404(_get_firestore_client(), name)
-    _require_workspace_has_owner(ws)
+    _require_workspace_has_owner(name)
     _require_workspace_owner(ws, identity, name)
 
     if body.kind not in KNOWN_CATALOG_KINDS:

@@ -293,9 +293,9 @@ def find_existing_membership(db, identity: str) -> Optional[dict]:
     caller's account isn't known in advance (that's what this is finding).
 
     Requires a Firestore composite index on the `members` collection group:
-    (identity ASC, status ASC). Not present in this repo - Firestore index
-    config isn't checked into any repo in this fleet, so this needs to be
-    created via the GCP console/gcloud before this query will run.
+    (identity ASC, status ASC). Declared in opteryx-infra
+    `firestore-terraform/main.tf` as `members_identity_status` - that config is
+    what decides the index exists, not a gcloud command run by hand.
     """
     query = (
         db.collection_group(MEMBERS_SUBCOLLECTION)

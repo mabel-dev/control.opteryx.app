@@ -112,7 +112,10 @@ class FakeDocumentRef:
         data = self._store.get(self.path)
         return FakeDocSnapshot(self.id, data, self)
 
-    def set(self, data):
+    def set(self, data, merge=False):
+        if merge and self.path in self._store:
+            self._store[self.path].update(dict(data))
+            return
         self._store[self.path] = dict(data)
 
     def update(self, data):
@@ -134,6 +137,10 @@ class FakeCollectionRef:
         self._store = store
         self.path = path
         self._auto_id = 0
+
+    @property
+    def id(self):
+        return self.path.rsplit("/", 1)[-1]
 
     @property
     def parent(self):
@@ -171,11 +178,37 @@ class FakeCollectionRef:
         return iter(self._direct_children())
 
 
+class FakeWriteBatch:
+    """Records writes and applies them on `commit()`, like the real
+    `WriteBatch`. Applying eagerly would make every batch-using test pass
+    while proving nothing about what a batch is for."""
+
+    def __init__(self):
+        self._ops = []
+        self.committed = False
+
+    def set(self, ref, data, merge=False):
+        self._ops.append(lambda: ref.set(data, merge=merge))
+
+    def update(self, ref, data):
+        self._ops.append(lambda: ref.update(data))
+
+    def delete(self, ref):
+        self._ops.append(lambda: ref.delete())
+
+    def commit(self):
+        for op in self._ops:
+            op()
+        self.committed = True
+        return []
+
+
 class FakeFirestore:
     """A single in-memory Firestore "database" - a flat {path: data} store."""
 
     def __init__(self):
         self._store = {}
+        self.batches = []
 
     def seed(self, path, data):
         """Test helper: place a document directly at a slash-separated path."""
@@ -184,6 +217,11 @@ class FakeFirestore:
 
     def collection(self, name):
         return FakeCollectionRef(self._store, name)
+
+    def batch(self):
+        batch = FakeWriteBatch()
+        self.batches.append(batch)
+        return batch
 
     def collection_group(self, name):
         docs = []
