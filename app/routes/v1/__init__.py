@@ -4,6 +4,7 @@ from .access import router as access_router
 from .accounts import router as accounts_router
 from .catalog_kinds import router as catalog_kinds_router
 from .domains import router as domains_router
+from .favourites import router as favourites_router
 from .health import router as health_router
 from .idp_policy import router as idp_policy_router
 from .invoices import router as invoices_router
@@ -29,6 +30,11 @@ router.include_router(workspaces_router)
 # a static trailing segment, so it composes with the `/v1/workspaces/{name}`
 # routes above without shadowing them.
 router.include_router(workspace_catalog_router)
+# Starring a workspace (`/v1/workspaces/{name}/favourite`) - another static
+# trailing segment, so it composes with `/v1/workspaces/{name}` the same way
+# the catalog routes do. The only write path for a favourite; the read is the
+# odata service document's.
+router.include_router(favourites_router)
 # What catalog kinds this deployment offers and what each one's form needs
 # (`/v1/catalog-kinds`), plus nothing workspace-scoped - it is what a create
 # form reads BEFORE any workspace exists.
