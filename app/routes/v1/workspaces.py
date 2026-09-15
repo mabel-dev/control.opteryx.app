@@ -62,6 +62,7 @@ from app.workspaces import BILLING_ACCOUNT_PROPERTY
 from app.workspaces import CATALOG_RESERVED_MARKER
 from app.workspaces import DELETION_PROTECTION_PROPERTY
 from app.workspaces import EGRESS_PROTECTION_PROPERTY
+from app.workspaces import BillingIndexUnavailable
 from app.workspaces import CatalogProvisioningFailed
 from app.workspaces import _workspace_ref
 from app.workspaces import workspaces_billed_to_account
@@ -671,7 +672,21 @@ def list_account_workspaces(
     _require_active_account_member(accounts_db, account_id, identity)
 
     results: List[dict] = []
-    for name in sorted(workspaces_billed_to_account(account_id)):
+    try:
+        billed = workspaces_billed_to_account(account_id)
+    except BillingIndexUnavailable as exc:
+        # 504, matching every other dependent-store failure in this module
+        # (`_get_catalog_or_404`, the create route's provisioning). Until this
+        # was caught it was the one external read here that reached the client
+        # as an unhandled 500 - which is what a missing collection-group index
+        # looked like from the browser.
+        logger.exception(f"list_account_workspaces: billing index unreadable for {account_id!r}")
+        raise HTTPException(
+            status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+            detail="dependent service unavailable: billing index",
+        ) from exc
+
+    for name in sorted(billed):
         data = {"billing_account": account_id}
 
         try:
@@ -762,7 +777,28 @@ def get_workspace_guard_properties(
 
     catalog = _get_catalog_or_404(name, include_deleted=False)
     props = get_workspace_properties(catalog)
-    return {
+
+    # How many people currently have this workspace starred, and whether the
+    # caller is one of them - one listing answers both, and they are reported
+    # together because the page draws ONE control from them (a star toggle
+    # carrying its own count). Reported on this route rather than one of its
+    # own so the management page, which already awaits this call before its
+    # first paint, needs no second round trip and never flashes a state it
+    # then corrects.
+    #
+    # A count, never the names behind it, and filtered against the live
+    # grants - see `favourites.star_state` for both decisions.
+    #
+    # Both fields omitted, not reported as 0/False, when the installed
+    # opteryx-catalog is too old to answer: "nobody has starred this" and
+    # "this deployment cannot say" are different things to show an owner, and
+    # a caller that cannot learn the count cannot use the control either (the
+    # write endpoint 501s on the same missing library).
+    from app.routes.v1.favourites import star_state
+
+    stars, starred = star_state(catalog_db, name, identity)
+
+    body = {
         "name": name,
         "deletion_protection": guard_is_on(props, DELETION_PROTECTION_PROPERTY),
         "egress_protection": guard_is_on(props, EGRESS_PROTECTION_PROPERTY),
@@ -774,6 +810,10 @@ def get_workspace_guard_properties(
         # to fix.
         "catalog": _catalog_summary(props),
     }
+    if stars is not None:
+        body["stars"] = stars
+        body["starred"] = starred
+    return body
 
 
 # --------------------------------------------------------------------------

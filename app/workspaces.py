@@ -155,6 +155,20 @@ class CatalogProvisioningFailed(Exception):
     """
 
 
+class BillingIndexUnavailable(Exception):
+    """The billing index could not be queried, so who bills to an account is
+    UNKNOWN - which is not the same as "nobody".
+
+    Mirrors `CatalogProvisioningFailed`: a named failure a route can translate
+    into a 504 without catching everything, rather than a store module reaching
+    for `HTTPException` (no module outside `app/routes/` raises one).
+
+    Worth its own type because the empty list is a legitimate and common answer
+    here - a new account has no workspaces - and the two must not be confusable.
+    `delete_account`'s guard deactivates an account when the answer is empty.
+    """
+
+
 def read_catalog_properties(name: str) -> Optional[Dict[str, Any]]:
     """The raw `catalogs/{name}/$properties` document, or None if absent.
 
@@ -265,8 +279,22 @@ def workspaces_billed_to_account(account_id: str, limit: Optional[int] = None) -
     nothing kept in step with it.
 
     `limit=1` is the account-deactivation guard's question.
+
+    Raises `BillingIndexUnavailable` rather than returning `[]` when the query
+    itself fails. The collection-group-scoped index on `billing-account.
+    account_id` is the entire mechanism (opteryx-infra `firestore-terraform`,
+    `billing_account_id`), and a missing or still-building one comes back as
+    `FailedPrecondition` - which, swallowed, would read as "this account has no
+    workspaces" and let the deactivation guard through.
     """
-    return workspaces_billed_to(_get_firestore_client(_catalog_database()), account_id, limit=limit)
+    try:
+        return workspaces_billed_to(
+            _get_firestore_client(_catalog_database()), account_id, limit=limit
+        )
+    except Exception as exc:
+        raise BillingIndexUnavailable(
+            f"could not query the billing index for account {account_id!r}: {exc}"
+        ) from exc
 
 
 def get_workspace_properties(catalog) -> Dict[str, Any]:

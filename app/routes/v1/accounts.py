@@ -40,7 +40,11 @@ from app.billing_accounts import new_account_doc
 from app.billing_accounts import new_genesis_member_doc
 from app.core import _get_firestore_client
 from opteryx_shared_services.config import get_config
+from opteryx_shared_services.logging import get_logger
+from app.workspaces import BillingIndexUnavailable
 from app.workspaces import workspaces_billed_to_account
+
+logger = get_logger()
 
 router = APIRouter(tags=["Accounts"])
 
@@ -221,7 +225,21 @@ def delete_account(account_id: str, claims: Dict[str, Any] = Depends(require_bea
     # and not the `workspaces` collection this service used to keep on the
     # default database, which DROP WORKSPACE never touched and so kept saying
     # "attached" for workspaces that no longer existed.
-    if workspaces_billed_to_account(account_id, limit=1):
+    #
+    # Fails CLOSED. An unreadable index means the attachment is unknown, and
+    # deactivating on "unknown" would strand every workspace still billing to
+    # this account - so a 504 rather than the empty list the query would
+    # otherwise appear to have returned. See `BillingIndexUnavailable`.
+    try:
+        still_attached = workspaces_billed_to_account(account_id, limit=1)
+    except BillingIndexUnavailable as exc:
+        logger.exception(f"delete_account: billing index unreadable for {account_id!r}")
+        raise HTTPException(
+            status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+            detail="dependent service unavailable: billing index",
+        ) from exc
+
+    if still_attached:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="Account still has workspaces attached",

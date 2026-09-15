@@ -239,6 +239,38 @@ def test_delete_blocked_by_referencing_workspace(db, as_identity):
     assert "billing_accounts/acct1/members/alice" in db._store
 
 
+def test_delete_fails_closed_when_the_billing_index_cannot_be_read(db, as_identity, monkeypatch):
+    """Unknown attachment must not deactivate the account.
+
+    The guard's "no workspaces are attached" is an EMPTY RESULT from a
+    collection-group query, and that query needs an index. If a failure to ask
+    were swallowed into `[]` the account would be deactivated while workspaces
+    still billed to it - the one outcome this guard exists to prevent, reached
+    by the guard itself. Patches the library call, so the real wrapping in
+    `workspaces_billed_to_account` is what turns it into the 504.
+    """
+    db.seed("billing_accounts/acct1", {"name": "Acme", "status": "active"})
+    db.seed(
+        "billing_accounts/acct1/members/alice",
+        {"identity": "alice", "role": "billing_admin", "status": "active"},
+    )
+    _bill_workspace_to(db, "ws1", "acct1")
+    as_identity("alice")
+
+    def _boom(client, account_id, limit=None):
+        raise RuntimeError("400 The query requires an index")
+
+    monkeypatch.setattr("app.workspaces.workspaces_billed_to", _boom)
+
+    resp = client.delete("/v1/accounts/acct1")
+    assert resp.status_code == 504
+    assert resp.json()["detail"] == "dependent service unavailable: billing index"
+
+    # The account and its members are untouched - nothing was cascaded.
+    assert db._store["billing_accounts/acct1"]["status"] == "active"
+    assert "billing_accounts/acct1/members/alice" in db._store
+
+
 def test_delete_cascades_member_removal_once_unblocked(db, as_identity):
     db.seed("billing_accounts/acct1", {"name": "Acme", "status": "active"})
     db.seed(

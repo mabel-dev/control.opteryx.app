@@ -27,6 +27,7 @@ from fastapi import FastAPI
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
+from app.workspaces import BillingIndexUnavailable
 from app.auth.deps import require_bearer_token
 from app.routes.v1.workspaces import router
 from app.workspaces import CatalogProvisioningFailed
@@ -893,6 +894,57 @@ def test_list_skips_a_dropped_workspace(db, as_identity, catalog_registry):
     r = client.get("/v1/accounts/acct1/workspaces", headers={"Authorization": "Bearer t"})
     assert r.status_code == 200
     assert r.json() == []
+
+
+def test_list_504s_when_the_billing_index_cannot_be_read(
+    db, as_identity, catalog_registry, monkeypatch
+):
+    """A 504 that names the dependency, not a 500.
+
+    The listing is driven by a collection-group query, and that query needs an
+    index it cannot create for itself; a missing or still-building one comes
+    back as `FailedPrecondition`. Until this was caught it reached the browser
+    as a bare 500 - indistinguishable from a bug in this service, which is how
+    a missing index came to look like a broken endpoint.
+    """
+    _seed_account(db)
+    _seed_member(db, "acct1", "plain-member", role="member")
+    as_identity("plain-member")
+
+    def _unavailable(account_id, limit=None):
+        raise BillingIndexUnavailable("index not ready")
+
+    monkeypatch.setattr("app.routes.v1.workspaces.workspaces_billed_to_account", _unavailable)
+
+    r = client.get("/v1/accounts/acct1/workspaces", headers={"Authorization": "Bearer t"})
+    assert r.status_code == 504
+    assert r.json()["detail"] == "dependent service unavailable: billing index"
+
+
+def test_list_does_not_report_an_unreadable_index_as_no_workspaces(
+    db, as_identity, catalog_registry, monkeypatch
+):
+    """The failure must not read as an empty account.
+
+    An empty listing is a legitimate answer - a new account has none - so the
+    one thing this route must never do is answer 200 `[]` because it could not
+    ask. A UI showing "no workspaces" for an account that has ten is the bug
+    this guards.
+    """
+    _seed_account(db)
+    _seed_member(db, "acct1", "plain-member", role="member")
+    _seed_workspace(db, "ws1", billing_account="acct1", members=[])
+    catalog_registry["ws1"] = {"billing-account-id": "acct1"}
+    as_identity("plain-member")
+
+    def _unavailable(account_id, limit=None):
+        raise BillingIndexUnavailable("index not ready")
+
+    monkeypatch.setattr("app.routes.v1.workspaces.workspaces_billed_to_account", _unavailable)
+
+    r = client.get("/v1/accounts/acct1/workspaces", headers={"Authorization": "Bearer t"})
+    assert r.status_code != 200
+    assert r.json() != []
 
 
 def test_list_reports_guards_default_on_when_unset(db, as_identity, catalog_registry):

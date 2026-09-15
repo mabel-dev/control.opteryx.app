@@ -47,6 +47,7 @@ failing at import and taking every other route in this service down with it.
 
 from typing import Any
 from typing import Dict
+from typing import Optional
 
 from fastapi import APIRouter
 from fastapi import Depends
@@ -115,8 +116,8 @@ def _workspace_exists_or_404(name: str) -> None:
         )
 
 
-def _can_read_workspace(db, name: str, identity: str) -> bool:
-    """Whether `identity` can see `name` in their tree, so may star it.
+def _read_capable(policies, name: str, identity: str) -> bool:
+    """Whether `identity` can see workspace `name`, given its stored policies.
 
     DECIDED BY `opteryx_access` where it can be: which roles may READ is
     `action_allowed_for_role`, and what everyone implicitly holds is
@@ -132,17 +133,18 @@ def _can_read_workspace(db, name: str, identity: str) -> bool:
     A wildcard-principal grant counts, because the tree counts it: a human's
     token carries wildcard grants (`fetch_policies_for_principal`,
     include_wildcard) and shows them the workspace. The STAR is still keyed
-    by the caller's concrete identity - `opteryx_catalog.favourites` refuses
-    `*` outright - so honouring the wildcard here decides who may star,
-    never whose star it is.
+    by a concrete identity - `opteryx_catalog.favourites` refuses `*`
+    outright - so honouring the wildcard here decides WHO MAY SEE the
+    workspace, never whose star is whose. This is the mirror of the rule in
+    that module, and both are deliberate.
 
-    Fails closed: any error reading the grants is "cannot".
+    Takes policies rather than reading them, so counting the stars on a
+    workspace (`_live_star_count`) tests N principals against one read
+    instead of N.
     """
     from opteryx_access import action_allowed_for_role
     from opteryx_access import implicit_grants
     from opteryx_access.patterns import normalize
-
-    from app.routes.v1.access import _workspace_policies
 
     for implicit in implicit_grants(identity):
         if implicit.pattern.split(".", 1)[0] == name and action_allowed_for_role(
@@ -156,18 +158,106 @@ def _can_read_workspace(db, name: str, identity: str) -> bool:
         return False
 
     me = normalize(identity)
-    try:
-        policies = _workspace_policies(db, name)
-    except Exception as exc:
-        logger.debug(f"Failed to read grants for favourite check on {name!r}: {exc}")
-        return False
-
     for policy in policies:
         if normalize(policy.principal) in (me, "*") and action_allowed_for_role(
             policy.role, "READ"
         ):
             return True
     return False
+
+
+def _policies_for(db, name: str):
+    """A workspace's stored policies, or [] if they cannot be read. Failing
+    closed here is what makes every caller below fail closed."""
+    if name in IMPLICIT_WORKSPACES:
+        return []
+    from app.routes.v1.access import _workspace_policies
+
+    try:
+        return _workspace_policies(db, name)
+    except Exception as exc:
+        logger.debug(f"Failed to read grants for favourites on {name!r}: {exc}")
+        return []
+
+
+def _can_read_workspace(db, name: str, identity: str) -> bool:
+    """Whether `identity` can see `name` in their tree, so may star it."""
+    return _read_capable(_policies_for(db, name), name, identity)
+
+
+def star_state(db, name: str, identity: str) -> tuple[Optional[int], bool]:
+    """`(count, starred_by_this_caller)` for workspace `name`.
+
+    One listing answers both, which is the whole reason they are reported
+    together: the management page draws a single control - a star toggle
+    carrying its own count - and asking two routes for the two halves would
+    let it render "Starred" beside a count that disagreed.
+
+    `starred` is False whenever the count is unknown; a caller that cannot
+    learn the count cannot act on the button either (the write endpoint 501s
+    on the same missing library), so the page hides the control entirely.
+    """
+    principals = _starred_principals(db, name)
+    if principals is None:
+        return None, False
+
+    me = _normalize(identity)
+    mine = any(_normalize(p) == me for p in principals)
+
+    if not principals:
+        return 0, False
+    policies = _policies_for(db, name)
+    live = sum(1 for principal in principals if _read_capable(policies, name, principal))
+    return live, mine
+
+
+def _normalize(value: str) -> str:
+    from opteryx_access.patterns import normalize
+
+    return normalize(value or "")
+
+
+def _starred_principals(db, name: str) -> Optional[list]:
+    """Everyone whose star is stored on `name`, or None if we cannot say."""
+    try:
+        from opteryx_catalog import favourites
+    except ImportError:
+        return None
+    try:
+        return favourites.starred_principals(db, name)
+    except Exception as exc:
+        logger.debug(f"Failed to list stars on {name!r}: {exc}")
+        return None
+
+
+def live_star_count(db, name: str) -> Optional[int]:
+    """How many people currently have `name` starred.
+
+    A COUNT, deliberately, and not the principals behind it. The workspace's
+    owner can already see who holds a grant, so the names would not be a new
+    disclosure of ACCESS - but who chose to star something is a preference,
+    not an access fact, and reporting it is a decision nobody has asked for.
+    A number answers "is this workspace relied on?" without making anyone's
+    shortcuts visible. See FAVOURITES-DESIGN.md section 8.
+
+    FILTERED against the live grants, not a raw document count. Revoking
+    someone's access does not delete their star (nothing sweeps them, by
+    design - see the note in `opteryx_catalog.favourites`), so a raw count
+    drifts upward forever and reports people who cannot open the workspace
+    at all. A number a human reads and acts on has to mean what it says.
+
+    Returns None - not 0 - when the library is too old to answer. The caller
+    omits the field entirely in that case, so a UI can tell "nobody has
+    starred this" from "this deployment cannot say", which are very different
+    things to show a workspace owner.
+    """
+    principals = _starred_principals(db, name)
+    if principals is None:
+        return None
+    if not principals:
+        return 0
+    policies = _policies_for(db, name)
+    return sum(1 for principal in principals if _read_capable(policies, name, principal))
 
 
 def _resolve(name: str, claims: Dict[str, Any]):
@@ -216,4 +306,4 @@ def unstar_workspace(
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
-__all__ = ["router"]
+__all__ = ["router", "live_star_count", "star_state"]

@@ -1,11 +1,24 @@
 # Billing belongs on the namespace
 
-Status: implemented through step 5 of the sequencing below (index, dual-write,
-drop cleanup, every reader cut over, existence on `$properties`), across
-opteryx-catalog, control.opteryx, register.opteryx and xb500.opteryx; not yet
-released or deployed. Step 6 - retiring `workspaces/{name}` - waits on a
-billing period of xb500 agreeing with the index. Decided: unbilled
-namespaces are legitimate and stay visible, unlisted and unpriced.
+Status: **code for steps 2-5 is written and DEPLOYED; step 1 was skipped.**
+The dual-write, drop cleanup, reader cutover and existence-on-`$properties`
+changes are live across opteryx-catalog, control.opteryx, register.opteryx and
+xb500.opteryx - but the index every one of those readers depends on was never
+created, and neither was the backfill run. Confirmed 2026-09-15: the
+opteryx-infra plan still lists `google_firestore_field.billing_account_id` as
+*to add*, and `GET /v1/accounts/{id}/workspaces` has been answering 500 in
+production since the deploy.
+
+The ordering in this document was not wrong; it was not followed. Step 1 says
+"No code reads it; an index over an empty collection group is free and inert",
+which is precisely why it was easy to skip and expensive to skip - it is the
+one step with a lead time and no local symptom. **Do step 1 and step 2 before
+reading this as a description of production.**
+
+Step 6 - retiring `workspaces/{name}` - waits on a billing period of xb500
+agreeing with the index. Decided: unbilled namespaces are legitimate and stay
+visible, unlisted and unpriced.
+
 Related: `docs/design/consolidation.md` (the service merge this finishes),
 `docs/design/api-v2.md` (the data model this edits)
 
@@ -169,16 +182,35 @@ in **one Firestore batch** and either both land or neither does. That is exactly
 what the current design cannot do at any price.
 
 It requires a collection-group-scoped index on `billing-account.account_id`,
-created **before** any code reads it. This fleet has no `firestore.indexes.json`
-— indexes are created imperatively and recorded in the docstring of the function
-that needs them, the way `billing_accounts.py:295` records its own ("Requires a
-Firestore composite index on the `members` collection group"). The command form
-is the one in `opteryx-catalog/README.md`:
+created **before** any code reads it. Indexes are no longer created
+imperatively and recorded in the docstring of whichever function needs them:
+they are declared as Terraform in opteryx-infra `firestore-terraform/`, both
+databases in one file, and that config is the answer to "what indexes exist".
+This one is `google_firestore_field.billing_account_id` in its `main.tf`.
 
 ```
-gcloud firestore indexes fields update account_id \
-    --collection-group=billing-account --database=catalogs \
-    --index=order=ascending,query-scope=collection-group --project=<project>
+terraform -chdir=firestore-terraform init
+terraform -chdir=firestore-terraform plan   # expect: 0 to change, 0 to destroy
+terraform -chdir=firestore-terraform apply
+```
+
+**Not gcloud.** An earlier draft of this section gave a
+`gcloud firestore indexes fields update ... --index=query-scope=collection-group`
+command, which cannot work: that subcommand's `--index` accepts only
+`order` and `array-config`, so it rejects `query-scope` outright and there is
+no gcloud spelling for a collection-group-scoped single-field index. It also
+named the wrong project — both databases are in `mabeldev`. Creating one by
+hand is how the previous inventory drifted from production, and because
+`index_config` declares a field's *entire* configuration, a partial
+hand-written update silently strips the collection-scoped indexes Firestore
+maintains automatically. That has already happened to `datasets.sources` and
+`snapshots.read-source-keys`.
+
+Building an index backfills the whole collection group, so an apply is not
+instant. A query is not served until its index is `READY`:
+
+```
+gcloud firestore indexes fields list --project=mabeldev --database=catalogs
 ```
 
 ## members
@@ -254,6 +286,25 @@ everything has stopped reading it.
    and friends) and registry docs with no namespace (dropped workspaces).
    Reconcile by hand — this is the one step where the two stores' disagreement
    is a decision, not a bug to auto-resolve.
+
+   The dry-run on 2026-09-15 surfaced three that must be settled BEFORE the
+   write, because the backfill's "namespace wins" rule would otherwise act on
+   them:
+
+   - **`public`** — `$properties` says `public`, the old record says
+     `opteryx`. Indexing it as written moves house reference data onto an
+     account named after the workspace. If no such account exists this
+     recreates the NULL-payer gap `scripts/backfill_house_workspace_billing.py`
+     was written to close.
+   - **`personal`** — `$properties` says `personal`, with no old record to
+     disagree with. Same shape: a workspace name sitting in an account field.
+   - **The `opteryx` workspace** — unbilled on `$properties`, so it will not
+     appear in its own account's listing. `backfill_house_workspace_billing.py`
+     fixed this in August 2026, but it fixed it in `workspaces/{name}`, which
+     nothing reads any more.
+
+   `ichnos` and `mitre` have records but no namespace — dropped, nothing to
+   index, and they go with the record in step 6.
 3. **`drop_workspace` deletes `$billing`.** Before anything reads the index,
    because a stale index is worse than no index.
 4. **Readers cut over,** one at a time, each verifiable alone: the deactivation

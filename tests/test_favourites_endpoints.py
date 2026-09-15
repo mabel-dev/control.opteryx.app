@@ -259,3 +259,196 @@ def test_an_installed_catalog_without_the_module_is_501_not_404(db, as_identity,
 def test_no_bearer_token_is_401(db, lib):
     assert client.put(f"/v1/workspaces/{WS}/favourite").status_code == 401
     assert lib.calls == []
+
+
+# ---------------------------------------------------------------------------
+# How many stars a workspace has
+# ---------------------------------------------------------------------------
+
+
+class FakeCountingLib(FakeFavouritesLib):
+    """Adds the listing half. Reads the same FakeFirestore the writers use,
+    so a test can star through the route and then count."""
+
+    def starred_principals(self, db, workspace):
+        coll = self.db.collection(workspace).document("$favourites").collection("starred")
+        return sorted(doc.id for doc in coll.stream())
+
+
+@pytest.fixture
+def counting_lib(db, monkeypatch):
+    fake = FakeCountingLib(db)
+    monkeypatch.setattr(route_module, "_favourites_lib", lambda: fake)
+    monkeypatch.setattr(route_module, "favourites", fake, raising=False)
+    import sys
+    import types
+
+    module = types.ModuleType("opteryx_catalog.favourites")
+    module.starred_principals = fake.starred_principals
+    monkeypatch.setitem(sys.modules, "opteryx_catalog.favourites", module)
+    import opteryx_catalog
+
+    monkeypatch.setattr(opteryx_catalog, "favourites", module, raising=False)
+    return fake
+
+
+def _count(db, name=WS):
+    return route_module.live_star_count(db, name)
+
+
+def test_the_count_is_what_it_says_for_nobody_one_and_several(db, counting_lib):
+    _seed_workspace(db)
+    assert _count(db) == 0
+    counting_lib.star(db, WS, "olive")
+    assert _count(db) == 1
+    counting_lib.star(db, WS, "adam")
+    counting_lib.star(db, WS, "nell")
+    assert _count(db) == 3
+
+
+def test_a_revoked_persons_leftover_star_is_not_counted(db, counting_lib):
+    """Revoking access does not delete the star - nothing sweeps them. A raw
+    document count would drift upward forever and report people who cannot
+    open the workspace at all, so the count is filtered against live grants."""
+    _seed_workspace(db)
+    counting_lib.star(db, WS, "adam")
+    counting_lib.star(db, WS, "olive")
+    assert _count(db) == 2
+
+    # adam's grant is revoked; his star document stays behind.
+    db._store.pop(f"{WS}/$policies/access/seed-adam")
+    assert counting_lib.starred_principals(db, WS) == ["adam", "olive"]  # still on disk
+    assert _count(db) == 1  # but not counted
+
+
+def test_a_wildcard_grant_makes_every_starrers_star_count(db, counting_lib):
+    # `*` reader means anyone may read it, so anyone's star is a live one.
+    _seed_workspace(db, grants=[("*", "reader", f"{WS}.*")])
+    counting_lib.star(db, WS, "someone")
+    counting_lib.star(db, WS, "someone-else")
+    assert _count(db) == 2
+
+
+def test_a_collection_scoped_reader_counts(db, counting_lib):
+    # Same rule as who may star: seeing the workspace at all is enough.
+    _seed_workspace(db, grants=[("nell", "reader", f"{WS}.sales.*")])
+    counting_lib.star(db, WS, "nell")
+    assert _count(db) == 1
+
+
+def test_an_old_library_answers_none_so_the_field_can_be_omitted(db, monkeypatch):
+    """None, not 0: "nobody has starred this" and "this deployment cannot
+    say" are different things to show a workspace owner."""
+    import sys
+
+    import opteryx_catalog
+
+    monkeypatch.delitem(sys.modules, "opteryx_catalog.favourites", raising=False)
+    monkeypatch.delattr(opteryx_catalog, "favourites", raising=False)
+    real_import = __import__
+
+    def _no_favourites(name, *args, **kwargs):
+        if name == "opteryx_catalog" and args and args[2] and "favourites" in args[2]:
+            raise ImportError("no favourites module")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.__import__", _no_favourites)
+    assert _count(db) is None
+
+
+def test_a_failing_listing_is_none_not_a_wrong_number(db, monkeypatch):
+    import sys
+    import types
+
+    module = types.ModuleType("opteryx_catalog.favourites")
+
+    def _boom(db_, workspace):
+        raise RuntimeError("firestore hiccup")
+
+    module.starred_principals = _boom
+    monkeypatch.setitem(sys.modules, "opteryx_catalog.favourites", module)
+    import opteryx_catalog
+
+    monkeypatch.setattr(opteryx_catalog, "favourites", module, raising=False)
+    assert _count(db) is None
+
+
+def test_unreadable_grants_count_nobody_rather_than_everybody(db, counting_lib, monkeypatch):
+    # Fail closed: if the grants cannot be read, no star can be shown to be
+    # live, so the count is 0 - never the raw number of documents.
+    _seed_workspace(db)
+    counting_lib.star(db, WS, "olive")
+
+    import app.routes.v1.access as access_module
+
+    def _boom(db_, workspace):
+        raise RuntimeError("grants unavailable")
+
+    monkeypatch.setattr(access_module, "_workspace_policies", _boom)
+    assert _count(db) == 0
+
+
+def _state(db, identity, name=WS):
+    return route_module.star_state(db, name, identity)
+
+
+def test_star_state_answers_the_count_and_whether_it_is_yours(db, counting_lib):
+    _seed_workspace(db)
+    assert _state(db, "olive") == (0, False)
+
+    counting_lib.star(db, WS, "adam")
+    assert _state(db, "olive") == (1, False)  # someone else's star
+    assert _state(db, "adam") == (1, True)
+
+    counting_lib.star(db, WS, "olive")
+    assert _state(db, "olive") == (2, True)
+
+
+def test_your_own_star_is_matched_however_it_is_cased(db, counting_lib):
+    _seed_workspace(db)
+    counting_lib.star(db, WS, "Olive")
+    assert _state(db, "OLIVE") == (1, True)
+
+
+def test_a_revoked_person_is_not_counted_but_still_sees_their_own_star(db, counting_lib):
+    """The count is what is LIVE; `starred` is what is YOURS, and the two are
+    answered separately on purpose.
+
+    adam starred it and was then revoked. His star is still his - the button
+    he would see reads "Starred" - but it counts for nobody, so the number
+    both he and olive see is 1: olive alone."""
+    _seed_workspace(db)
+    counting_lib.star(db, WS, "adam")
+    counting_lib.star(db, WS, "olive")
+    db._store.pop(f"{WS}/$policies/access/seed-adam")
+
+    assert _state(db, "olive") == (1, True)
+    # adam: still starred by him, still not counted.
+    assert _state(db, "adam") == (1, True)
+
+    # And with only the revoked person's star on it, the count is zero while
+    # he alone still sees it as starred.
+    db._store.pop(f"{WS}/$favourites/starred/olive")
+    assert _state(db, "adam") == (0, True)
+    assert _state(db, "olive") == (0, False)
+
+
+def test_when_the_count_is_unknown_starred_is_false_not_unknown(db, monkeypatch):
+    # The page hides the control entirely in this state, so False is never
+    # rendered - but the pair must not disagree, and a caller that cannot
+    # learn the count cannot use the write endpoint either.
+    import sys
+
+    import opteryx_catalog
+
+    monkeypatch.delitem(sys.modules, "opteryx_catalog.favourites", raising=False)
+    monkeypatch.delattr(opteryx_catalog, "favourites", raising=False)
+    real_import = __import__
+
+    def _no_favourites(name, *args, **kwargs):
+        if name == "opteryx_catalog" and args and args[2] and "favourites" in args[2]:
+            raise ImportError("no favourites module")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.__import__", _no_favourites)
+    assert _state(db, "olive") == (None, False)
