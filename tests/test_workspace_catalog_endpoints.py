@@ -2027,9 +2027,17 @@ def test_postgres_stats_entry_reads_the_n_distinct_convention():
     # a 1-based key, is silently dropped or attached to the next column.
     assert entry.null_counts == [0, 500]
     assert entry.column_uncompressed_sizes_in_bytes == [8000, 6000]
-    # Distinct counts and value bounds are deliberately not carried - see the
-    # reasons recorded on `_postgres_stats_file_entry`.
-    assert entry.distinct_value_counts is None
+    # NDV is carried, positional and zero-based like the lists above, and
+    # ESTIMATE-flagged: -1.0 is the ratio form and resolves against the row
+    # count (1000 rows, distinct in every one), 4.0 is already a count.
+    assert entry.distinct_value_counts == {0: (1000, False), 1: (4, False)}
+    # `is_exact=False` on every one of them is what keeps these out of
+    # `Manifest._exact_cardinality_from_footers`, whose answer a consumer may
+    # treat as a BOUND. They are hints for costing, nothing more.
+    assert all(not exact for _count, exact in entry.distinct_value_counts.values())
+    # `lower_bounds` is the dict form, which this writer does not populate - it
+    # writes the positional `min_values`/`max_values` that the manifest reader
+    # rebuilds the dicts from.
     assert entry.lower_bounds is None
 
 
@@ -2169,8 +2177,23 @@ def test_bounds_are_ordinals_because_one_array_holds_every_column():
 
     # an integer ordinalizes to itself, which is why `id` reads 1..9
     assert route_module._ordinal_bounds("1", "9", lt.INT64) == (1, 9)
-    # a type ordinalize refuses gives up BOTH ends - a half-range is worse than none
-    assert route_module._ordinal_bounds("2024-01-01", "2024-12-31", lt.DATE) == (None, None)
+    # DATE takes the BIND-NORMALISED integer - days since the epoch - not the
+    # `1992-01-04` the server renders, so the text is parsed and differenced.
+    # DATE is worth the special case: `get_value_range` serves it (its ordinal
+    # space IS its value space, as for INTEGER), so the bound reaches the
+    # estimator instead of being stored and ignored.
+    assert route_module._ordinal_bounds("2024-01-01", "2024-12-31", lt.DATE) == (
+        19723,
+        20088,
+    )
+    # a date that will not parse gives up BOTH ends - a half-range is worse
+    # than none, which is the rule for every coercion failure here
+    assert route_module._ordinal_bounds("January 2024", "2024-12-31", lt.DATE) == (
+        None,
+        None,
+    )
+    # a type ordinalize still refuses gets no bounds at all
+    assert route_module._ordinal_bounds("1", "9", lt.TIMESTAMP()) == (None, None)
     # so does a value that will not coerce
     assert route_module._ordinal_bounds("not-a-number", "9", lt.INT64) == (None, None)
     # and a missing end
@@ -2530,11 +2553,12 @@ def test_cockroach_statistics_are_read_from_show_statistics(monkeypatch):
     def _rows(connection, sql, params):
         calls.append(sql)
         return [
-            # column_names, row_count, distinct_count, null_count, avg_size
-            ("{id}", "1000", "1000", "0", "8"),
-            ("{name}", "1000", "37", "250", "12"),
+            # column_names, row_count, distinct_count, null_count, avg_size,
+            # histogram_id (None here - the bounds path has its own test)
+            ("{id}", "1000", "1000", "0", "8", None),
+            ("{name}", "1000", "37", "250", "12", None),
             # a multi-column statistic describes a COMBINATION, not a column
-            ("{id,name}", "1000", "1000", "0", "20"),
+            ("{id,name}", "1000", "1000", "0", "20", None),
         ]
 
     stats, counts = route_module._cockroach_statistics(
@@ -2550,7 +2574,7 @@ def test_cockroach_statistics_are_read_from_show_statistics(monkeypatch):
     assert columns["name"].null_frac == 0.25
     assert columns["name"].n_distinct == 37.0
     assert columns["name"].avg_width == 12
-    # Behind a histogram id, one fetch per statistic: absent rather than faked.
+    # No histogram id on these rows, so no bounds: absent rather than faked.
     assert columns["name"].low is None
 
 
@@ -2561,7 +2585,7 @@ def test_cockroach_statistics_survive_a_table_that_will_not_answer(monkeypatch):
     def _rows(connection, sql, params):
         if "refuses" in sql:
             raise RuntimeError("relation does not exist")
-        return [("{id}", "5", "5", "0", "8")]
+        return [("{id}", "5", "5", "0", "8", None)]
 
     stats, counts = route_module._cockroach_statistics(
         _rows, _Gateway(), [("public", "refuses"), ("public", "works")]
@@ -2572,7 +2596,7 @@ def test_cockroach_statistics_survive_a_table_that_will_not_answer(monkeypatch):
 
 def test_cockroach_row_count_of_zero_does_not_divide_by_zero():
     def _rows(connection, sql, params):
-        return [("{id}", "0", "0", "0", "0")]
+        return [("{id}", "0", "0", "0", "0", None)]
 
     stats, counts = route_module._cockroach_statistics(
         _rows, _Gateway(), [("public", "empty")]
@@ -2586,7 +2610,7 @@ def test_unparseable_statistics_are_absent_rather_than_wrong():
     Absence means "not known"; a zero would mean "known to be none"."""
 
     def _rows(connection, sql, params):
-        return [("{id}", "not-a-number", "5", "0", "8")]
+        return [("{id}", "not-a-number", "5", "0", "8", None)]
 
     stats, counts = route_module._cockroach_statistics(
         _rows, _Gateway(), [("public", "odd")]
@@ -2615,9 +2639,9 @@ def test_the_newest_generation_of_cockroach_statistics_wins():
 
     def _rows(connection, sql, params):
         return [
-            ("{l_orderkey}", "105000", "26308", "0", "4"),
-            ("{l_orderkey}", "705000", "177614", "0", "4"),
-            ("{l_orderkey}", "1499579", "324370", "0", "4"),
+            ("{l_orderkey}", "105000", "26308", "0", "4", None),
+            ("{l_orderkey}", "705000", "177614", "0", "4", None),
+            ("{l_orderkey}", "1499579", "324370", "0", "4", None),
         ]
 
     stats, counts = route_module._cockroach_statistics(
@@ -2625,6 +2649,102 @@ def test_the_newest_generation_of_cockroach_statistics_wins():
     )
     assert counts[("public", "lineitem")] == 1499579
     assert stats[("public", "lineitem")]["l_orderkey"].n_distinct == 324370.0
+
+
+def test_cockroach_histogram_bounds_trim_the_open_ended_walls():
+    """Cockroach pads a histogram over an ordered domain with an open-ended
+    bucket at each end, and spells that padding differently per type:
+    `-infinity`/`infinity` on a DATE, the INT32 domain extremes on an INT4.
+    Reading a wall as a bound overstated l_partkey's real 1..50000 range by
+    ~85,000x.
+
+    `equal_rows` is what tells a wall from a value without knowing the type: it
+    counts rows EQUAL TO the bucket's upper bound, so a wall reports zero.
+    These row shapes are what the live v26.2.6 cluster returns."""
+
+    def _rows_for(bucket_rows):
+        def _rows(connection, sql, params):
+            return bucket_rows
+
+        return _rows
+
+    # upper_bound, equal_rows
+    int32_padded = [
+        ("-2147483648", "0"),
+        ("4", "40"),
+        ("49999", "40"),
+        ("2147483647", "0"),
+    ]
+    assert route_module._cockroach_histogram_bounds(
+        _rows_for(int32_padded), _Gateway(), "1"
+    ) == ("4", "49999")
+
+    date_padded = [
+        ("'-infinity'", "0"),
+        ("'1992-01-04'", "40"),
+        ("'1998-11-28'", "40"),
+        ("'infinity'", "0"),
+    ]
+    # The quotes come off too: `_ordinal_bounds` would otherwise ordinalize the
+    # quote character and produce a bound that is wrong rather than absent.
+    assert route_module._cockroach_histogram_bounds(
+        _rows_for(date_padded), _Gateway(), "1"
+    ) == ("1992-01-04", "1998-11-28")
+
+    # An UNPADDED histogram keeps both ends - trimming is driven by equal_rows,
+    # never by position, so a real extreme is never mistaken for a wall.
+    unpadded = [("'A'", "362755"), ("'R'", "369043")]
+    assert route_module._cockroach_histogram_bounds(
+        _rows_for(unpadded), _Gateway(), "1"
+    ) == ("A", "R")
+
+    # Nothing but walls says nothing about the column.
+    assert route_module._cockroach_histogram_bounds(
+        _rows_for([("'-infinity'", "0"), ("'infinity'", "0")]), _Gateway(), "1"
+    ) == (None, None)
+
+
+def test_cockroach_histogram_id_is_checked_before_it_is_interpolated():
+    """SHOW HISTOGRAM takes no bind parameters, so the id is interpolated. It
+    comes off the wire, so it is checked rather than trusted."""
+    asked = []
+
+    def _rows(connection, sql, params):
+        asked.append(sql)
+        return [("1", "1")]
+
+    assert route_module._cockroach_histogram_bounds(
+        _rows, _Gateway(), "1; DROP TABLE users"
+    ) == (None, None)
+    assert asked == [], "a non-numeric id is never sent"
+
+
+def test_cockroach_bounds_are_fetched_only_for_the_generation_that_won():
+    """Statistics ACCUMULATE, so a column carries a histogram per generation.
+    Only the newest one's bounds are worth a query - the older ones describe a
+    table that no longer exists."""
+    asked = []
+
+    def _rows(connection, sql, params):
+        asked.append(sql)
+        if "SHOW HISTOGRAM" in sql:
+            return [("11", "5"), ("99", "5")]
+        return [
+            ("{id}", "1000", "500", "0", "8", "1001"),
+            ("{id}", "2000", "900", "0", "8", "1002"),
+        ]
+
+    stats, counts = route_module._cockroach_statistics(
+        _rows, _Gateway(), [("public", "t")]
+    )
+    assert counts[("public", "t")] == 2000
+    assert (stats[("public", "t")]["id"].low, stats[("public", "t")]["id"].high) == (
+        "11",
+        "99",
+    )
+    histogram_calls = [sql for sql in asked if "SHOW HISTOGRAM" in sql]
+    assert len(histogram_calls) == 1, "one query per column, not per generation"
+    assert "1002" in histogram_calls[0], "the newest generation's histogram"
 
 
 def test_a_view_is_never_asked_for_cockroach_statistics():
@@ -2635,7 +2755,7 @@ def test_a_view_is_never_asked_for_cockroach_statistics():
 
     def _rows(connection, sql, params):
         asked.append(sql)
-        return [("{a}", "5", "5", "0", "8")]
+        return [("{a}", "5", "5", "0", "8", None)]
 
     route_module._cockroach_statistics(_rows, _Gateway(), [("public", "a_table")])
     assert len(asked) == 1, "the caller passes tables only; views never reach here"

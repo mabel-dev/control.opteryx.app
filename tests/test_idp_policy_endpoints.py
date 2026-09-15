@@ -20,6 +20,7 @@ from app.auth.deps import require_bearer_token
 from app.idp_policy import DenialReason
 
 from tests.fakes import FakeFirestore
+from tests.fakes import firestore_client_double
 
 app = FastAPI()
 app.include_router(idp_routes.router)
@@ -34,8 +35,8 @@ OTHER_TENANT = "11111111-2222-3333-4444-555555555555"
 @pytest.fixture
 def db(monkeypatch):
     fake = FakeFirestore()
-    monkeypatch.setattr(idp_routes, "_get_firestore_client", lambda: fake)
-    monkeypatch.setattr(domains_routes, "_get_firestore_client", lambda: fake)
+    monkeypatch.setattr(idp_routes, "_get_firestore_client", firestore_client_double(fake))
+    monkeypatch.setattr(domains_routes, "_get_firestore_client", firestore_client_double(fake))
     return fake
 
 

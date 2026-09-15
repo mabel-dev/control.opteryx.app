@@ -24,6 +24,7 @@ from app.billing_accounts import INVITE_TTL_MS
 from app.routes.v1.members import router
 
 from tests.fakes import FakeFirestore
+from tests.fakes import firestore_client_double
 
 app = FastAPI()
 app.include_router(router)
@@ -34,7 +35,9 @@ client = TestClient(app)
 @pytest.fixture
 def db(monkeypatch):
     fake = FakeFirestore()
-    monkeypatch.setattr("app.routes.v1.members._get_firestore_client", lambda: fake)
+    monkeypatch.setattr(
+        "app.routes.v1.members._get_firestore_client", firestore_client_double(fake)
+    )
     return fake
 
 

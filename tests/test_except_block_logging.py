@@ -34,6 +34,7 @@ import app.routes.v1.workspaces as workspaces_routes
 from app.auth.deps import require_bearer_token
 
 from tests.fakes import FakeFirestore
+from tests.fakes import firestore_client_double
 
 app = FastAPI()
 app.include_router(members_routes.router)
@@ -68,7 +69,7 @@ def _seed_account(db, account_id="acct1", identity="bastian", role="billing_admi
 def test_invite_member_reports_502_not_bare_500(monkeypatch, as_identity):
     """BILL-4: register.opteryx unreachable must name the dependency."""
     db = FakeFirestore()
-    monkeypatch.setattr(members_routes, "_get_firestore_client", lambda: db)
+    monkeypatch.setattr(members_routes, "_get_firestore_client", firestore_client_double(db))
     _seed_account(db)
     as_identity("bastian")
 
@@ -105,7 +106,9 @@ def test_list_workspaces_skips_unreadable_row_not_bare_500(monkeypatch, as_ident
     """BILL-5: a failed catalog read drops the row and logs; it must not take
     the whole listing down with it."""
     db = FakeFirestore()
-    monkeypatch.setattr(workspaces_routes, "_get_firestore_client", lambda: db)
+    monkeypatch.setattr(
+        workspaces_routes, "_get_firestore_client", firestore_client_double(db)
+    )
     _seed_account(db)
     db.seed(
         "workspaces/analytics",

@@ -71,6 +71,7 @@ dict returns, Pydantic models only for request bodies, auth helpers kept
 local to the module.
 """
 
+import datetime
 import threading
 import time
 from collections import deque
@@ -814,6 +815,102 @@ def _degrade(what: str, collect, fallback):
         return fallback
 
 
+def _unquote_crdb_literal(text: Optional[str]) -> Optional[str]:
+    """One `SHOW HISTOGRAM` upper_bound as a plain value string.
+
+    Cockroach renders a bucket bound as a SQL LITERAL, not as a bare value:
+    text, dates and timestamps come back single-quoted (`'A'`,
+    `'1992-01-04'`) while numerics do not (`914.00`). Handing the quoted form
+    to `_ordinal_bounds` would ordinalize the QUOTE character and produce a
+    bound that is wrong rather than absent - so the quotes come off here, once,
+    for every type.
+    """
+    if text is None:
+        return None
+    value = text.strip()
+    if len(value) >= 2 and value.startswith("'") and value.endswith("'"):
+        # Doubled quotes are how a literal escapes one; undo that too.
+        return value[1:-1].replace("''", "'")
+    return value
+
+
+def _cockroach_histogram_bounds(pg_query_text_rows, gateway, histogram_id):
+    """`(low, high)` for one column, from `SHOW HISTOGRAM <id>`, or `(None, None)`.
+
+    Costs ONE query per column: each statistic's buckets sit behind their own
+    `histogram_id` and there is no way to ask for several at once. Only the
+    newest generation's histograms are fetched (see the caller), so the price
+    is one query per column per refresh, not per generation.
+
+    The buckets arrive in ASCENDING VALUE order, and that order is the only
+    thing that can be relied on: `upper_bound` is a STRING column whatever the
+    column's real type, so `ORDER BY upper_bound` sorts 998272 BELOW 99938 and
+    `min()`/`max()` over it are lexicographic. The ends are therefore taken
+    POSITIONALLY.
+
+    ⛔ The outermost bucket is often a WALL rather than a value. Cockroach pads
+    a histogram over an ordered domain with an open-ended bucket at each end,
+    and it spells that padding differently per type - `-infinity`/`infinity` on
+    every DATE column here, but the INT32 domain extremes on `l_partkey`, whose
+    real range is 1..50000. Reading a wall as a bound overstated that column's
+    range by ~85,000x, which is a hint bad enough to be worth nothing.
+
+    `equal_rows` is what tells them apart, and it does so without knowing the
+    type: it counts the rows EQUAL TO this bucket's upper bound, so a wall
+    reports zero and a bound the data actually contains does not. Verified
+    across all four shapes on this cluster - the `-infinity` and INT32 walls
+    report 0, while `l_orderkey`'s real 4/1499938 and `l_returnflag`'s 'A'/'R'
+    report 40, 40 and 362755, 369043.
+
+    Trimmed from the ENDS INWARD, not filtered globally: an interior bucket may
+    legitimately hold no rows at its own upper bound, and we are only ever
+    looking for the outermost bound that IS a value.
+
+    A range hint, never a proven bound: ANALYZE sampled it, so the true
+    extremes may sit outside, and trimming a wall moves the hint inward again.
+    Both file-pruning consumers are gated on `Manifest.stats_are_authoritative`,
+    which this manifest never sets, so these can only ever shape a cost estimate.
+
+    One column's failure is not the table's - the caller keeps whatever else it
+    read.
+    """
+    if not str(histogram_id).strip().isdigit():
+        # Interpolated, not bound: SHOW HISTOGRAM takes no parameters. The id
+        # comes off the wire, so it is checked rather than trusted.
+        return None, None
+    try:
+        rows = pg_query_text_rows(
+            gateway.connection_config,
+            "SELECT upper_bound::text, equal_rows::text "
+            f"FROM [SHOW HISTOGRAM {histogram_id}]",
+            [],
+        )
+    except Exception as exc:
+        logger.info(
+            "catalog sync: cockroach histogram %s unreadable (%s)",
+            histogram_id,
+            type(exc).__name__,
+        )
+        return None, None
+
+    buckets = [
+        (_unquote_crdb_literal(upper_bound), _as_int(equal_rows) or 0)
+        for upper_bound, equal_rows in (rows or ())
+    ]
+    low_index = 0
+    high_index = len(buckets) - 1
+    while low_index <= high_index and not buckets[low_index][1]:
+        low_index += 1
+    while high_index >= low_index and not buckets[high_index][1]:
+        high_index -= 1
+    if low_index > high_index:
+        return None, None
+    low, high = buckets[low_index][0], buckets[high_index][0]
+    if low is None or high is None:
+        return None, None
+    return low, high
+
+
 def _cockroach_statistics(pg_query_text_rows, gateway, relations) -> tuple:
     """`(column_stats, row_counts)` from CockroachDB's own `SHOW STATISTICS`.
 
@@ -840,9 +937,9 @@ def _cockroach_statistics(pg_query_text_rows, gateway, relations) -> tuple:
     the NEWEST generation win - verified against a `lineitem` holding three
     (105k, 705k, 1.3M rows) whose true count is 1,499,579.
 
-    What it CANNOT give is histogram bounds: they sit behind a `histogram_id`,
-    one fetch per statistic. The manifest treats bounds as an optional hint
-    already, so they are absent rather than faked.
+    Histogram bounds sit behind a `histogram_id` and cost one `SHOW HISTOGRAM`
+    per column - see `_cockroach_histogram_bounds`, and the second pass below
+    that pays that price only for the generation that won.
 
     One table's failure is not the run's: a relation whose statistics cannot be
     read is left unknown, exactly as an un-ANALYZEd PostgreSQL table is.
@@ -857,8 +954,8 @@ def _cockroach_statistics(pg_query_text_rows, gateway, relations) -> tuple:
         try:
             rows = pg_query_text_rows(
                 gateway.connection_config,
-                "SELECT column_names, row_count, distinct_count, null_count, avg_size "
-                f"FROM [SHOW STATISTICS FOR TABLE {quoted}] ORDER BY created",
+                "SELECT column_names, row_count, distinct_count, null_count, avg_size, "
+                f"histogram_id FROM [SHOW STATISTICS FOR TABLE {quoted}] ORDER BY created",
                 [],
             )
         except Exception as exc:
@@ -869,7 +966,11 @@ def _cockroach_statistics(pg_query_text_rows, gateway, relations) -> tuple:
             )
             continue
 
-        for column_names, row_count, distinct_count, null_count, avg_size in rows:
+        # The histogram behind the WINNING generation of each column, resolved
+        # after the loop. Fetching inside it would pay a query per column per
+        # generation for bounds that the next generation overwrites anyway.
+        histogram_ids: dict = {}
+        for column_names, row_count, distinct_count, null_count, avg_size, histogram_id in rows:
             names = _cockroach_column_names(column_names)
             # Multi-column statistics describe a combination, not a column, and
             # every consumer of this manifest asks about one column at a time.
@@ -894,11 +995,26 @@ def _cockroach_statistics(pg_query_text_rows, gateway, relations) -> tuple:
                 # what Cockroach's distinct_count already is.
                 n_distinct=float(distinct),
                 avg_width=_as_int(avg_size) or 0,
-                # Behind a histogram id, one fetch per statistic. Absent rather
-                # than invented - the manifest treats bounds as optional.
+                # Filled in below, from this column's own histogram.
                 low=None,
                 high=None,
             )
+            histogram_ids[names[0]] = histogram_id
+
+        # Second pass: one SHOW HISTOGRAM per column that has one, for the
+        # newest generation only. A column with no histogram (a multi-column
+        # statistic, or a type Cockroach does not histogram) keeps low/high
+        # None, which the manifest already treats as "no bounds".
+        table_stats = column_stats.get((schema_name, table_name))
+        for column_name, histogram_id in histogram_ids.items():
+            if histogram_id is None or column_name not in (table_stats or {}):
+                continue
+            low, high = _cockroach_histogram_bounds(
+                pg_query_text_rows, gateway, histogram_id
+            )
+            if low is None or high is None:
+                continue
+            table_stats[column_name] = table_stats[column_name]._replace(low=low, high=high)
 
     return column_stats, row_counts
 
@@ -1382,6 +1498,10 @@ def _write_postgres_stats_manifest(
         return None
 
 
+# DATE32's ordinal is days since this date - see `_ordinal_bounds`.
+_EPOCH_DATE = datetime.date(1970, 1, 1)
+
+
 def _ordinal_bounds(low, high, column_type):
     """A column's `pg_stats` histogram ends as monotonic int64 ordinals.
 
@@ -1390,9 +1510,20 @@ def _ordinal_bounds(low, high, column_type):
     Either end failing gives up BOTH: a min without its max is not a range, and
     a half-range is worse than none.
 
-    Types `ordinalize` refuses (DATE and TIMESTAMP want a bind-normalised
-    integer, ARRAY and DECIMAL128 are unsupported outright) simply get no
-    bounds. That costs a range hint for those columns and nothing else.
+    DATE is the one type whose "own Python type" is not what `ordinalize`
+    wants: it takes the BIND-NORMALISED integer, which for DATE32 is days since
+    the epoch (verified - `DATE.ordinalize(8038)` is the identity), while the
+    server hands over `1992-01-04`. So the text is parsed to a date and
+    differenced against the epoch here. Worth the special case: DATE columns
+    carry most of the filters a warehouse query has, and `get_value_range`
+    serves DATE (its ordinal space IS its value space, as for INTEGER) so the
+    bound reaches the estimator rather than being stored and ignored.
+
+    TIMESTAMP is deliberately NOT done the same way: it would need the unit and
+    zone handling to be right, and there is no timestamp column on the cluster
+    this was verified against, so it would be guesswork. It keeps its "no
+    bounds", and ARRAY/DECIMAL128 (which `ordinalize` refuses outright) keep
+    theirs. That costs a range hint for those columns and nothing else.
     """
     if low is None or high is None or column_type is None:
         return None, None
@@ -1409,11 +1540,42 @@ def _ordinal_bounds(low, high, column_type):
         elif category is LogicalCategory.BOOLEAN:
             low_value = low.lower() in ("t", "true", "1")
             high_value = high.lower() in ("t", "true", "1")
+        elif category is LogicalCategory.DATE:
+            # `fromisoformat` is strict about YYYY-MM-DD, which is what both
+            # dialects render; anything else raises and gives up both ends,
+            # the same as every other coercion failure here.
+            low_value = (datetime.date.fromisoformat(low) - _EPOCH_DATE).days
+            high_value = (datetime.date.fromisoformat(high) - _EPOCH_DATE).days
         else:
             return None, None
         return column_type.ordinalize(low_value), column_type.ordinalize(high_value)
     except Exception:
         return None, None
+
+
+def _ndv_from_n_distinct(n_distinct: float, row_count) -> Optional[int]:
+    """One column's distinct-value count, from the `pg_stats` convention.
+
+    POSITIVE is an absolute count. NEGATIVE is a RATIO of the row count -
+    PostgreSQL expresses "distinct in every row" as -1 rather than as a number
+    it would have to keep in step with the table's size - so it needs the row
+    count to become a number at all, and a relation whose count is unknown
+    gets no NDV rather than a fabricated one. ZERO is PostgreSQL's own "not
+    known", never "no distinct values".
+
+    `_cockroach_statistics` already normalises to the positive form, so this is
+    the one place either dialect has to be understood.
+
+    An ESTIMATE in every case - ANALYZE sampled it. The caller marks it as such
+    and the manifest format cannot record it as anything else.
+    """
+    if not n_distinct:
+        return None
+    if n_distinct > 0:
+        return int(n_distinct)
+    if not row_count or row_count <= 0:
+        return None
+    return max(1, int(round(-n_distinct * row_count)))
 
 
 def _postgres_stats_file_entry(relation_schema, row_count, size, column_stats: dict):
@@ -1445,6 +1607,10 @@ def _postgres_stats_file_entry(relation_schema, row_count, size, column_stats: d
     column_sizes = []
     min_values = []
     max_values = []
+    # field_id-keyed, and field_id == position here (see the comment above).
+    # Sparse rather than dense: a column with no count is simply absent, which
+    # `Manifest` reads as "not tracked for that column".
+    distinct_value_counts: dict = {}
     # ZERO-BASED, and that is not a detail. These columns carry no
     # catalog-assigned field id, so `Manifest._resolve_field_id` falls back to
     # the column's POSITION in the load-time schema (`enumerate(schema.columns)`,
@@ -1468,6 +1634,15 @@ def _postgres_stats_file_entry(relation_schema, row_count, size, column_stats: d
         low, high = _ordinal_bounds(stats.low, stats.high, column.column_type)
         min_values.append(low)
         max_values.append(high)
+        # ESTIMATE, flagged as such. False is what keeps this out of
+        # `Manifest._exact_cardinality_from_footers`, whose answer consumers are
+        # entitled to treat as a BOUND (it prunes, and it answers DISTINCT
+        # without reading). It reaches the planner through
+        # `estimate_range_cardinality`, which is costing-only by contract - a
+        # bad number there buys a worse plan, never a wrong answer.
+        ndv = _ndv_from_n_distinct(stats.n_distinct, row_count)
+        if ndv is not None:
+            distinct_value_counts[position] = (ndv, False)
     return FileEntry(
         file_path=f"postgres://{relation_schema.name}",
         file_format="POSTGRES",
@@ -1477,15 +1652,18 @@ def _postgres_stats_file_entry(relation_schema, row_count, size, column_stats: d
         min_values=min_values if any(v is not None for v in min_values) else None,
         max_values=max_values if any(v is not None for v in max_values) else None,
         column_uncompressed_sizes_in_bytes=column_sizes if any(column_sizes) else None,
+        distinct_value_counts=distinct_value_counts or None,
     )
-    # DISTINCT COUNTS ARE ABSENT TOO, and for a harder reason than the bounds:
-    # the manifest parquet format has NO COLUMN for them. A manifest's NDV comes
-    # from the KMV sketches in `min_k_hashes`, and `pg_stats` reports a COUNT
-    # (`n_distinct`) rather than the hashes a sketch is made of, so there is
-    # nothing to write even if a slot existed. `FileEntry.distinct_value_counts`
-    # exists but `write_manifest_parquet` never serialises it - populating it
-    # here wrote a value that was dropped on the way to storage and read back as
-    # None, which is the same silent-drop this function has now hit twice.
+    # DISTINCT COUNTS travel in the manifest format's `distinct_counts` column,
+    # which exists for exactly this: a source that publishes NDV as a COUNT
+    # (`pg_stats`' n_distinct, `SHOW STATISTICS`' distinct_count) rather than as
+    # the hashes a KMV sketch is made of, so `min_k_hashes` can never carry it.
+    #
+    # The column is OPTIONAL at both ends, so no stored manifest is rewritten
+    # for it, and it is ESTIMATE-ONLY: the reader marks every count it returns
+    # `is_exact=False`, which keeps these out of the one accessor whose answer a
+    # consumer may treat as a BOUND. `_ndv_from_n_distinct` is where the
+    # positive-count/negative-ratio convention is understood.
     #
     # BOUNDS ARE ORDINALS, because they have to be. `min_values`/`max_values` is
     # ONE draken ARRAY column spanning every column of the relation, and an ARRAY

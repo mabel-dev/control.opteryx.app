@@ -20,6 +20,7 @@ from app.routes.v1.payment_methods import router as payment_methods_router
 from app.routes.v1.service_accounts import router as service_accounts_router
 
 from tests.fakes import FakeFirestore
+from tests.fakes import firestore_client_double
 
 app = FastAPI()
 app.include_router(service_accounts_router)
@@ -44,7 +45,7 @@ MODULES = (
 def db(monkeypatch):
     fake = FakeFirestore()
     for module in MODULES:
-        monkeypatch.setattr(f"{module}._get_firestore_client", lambda: fake)
+        monkeypatch.setattr(f"{module}._get_firestore_client", firestore_client_double(fake))
     return fake
 
 

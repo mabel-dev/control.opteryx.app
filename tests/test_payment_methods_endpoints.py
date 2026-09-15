@@ -23,6 +23,7 @@ from app.auth.deps import require_bearer_token
 from app.routes.v1.payment_methods import router
 
 from tests.fakes import FakeFirestore
+from tests.fakes import firestore_client_double
 
 ACCOUNT_ID = "acct_1"
 
@@ -36,7 +37,10 @@ client = TestClient(app)
 def db(monkeypatch):
     fake = FakeFirestore()
     monkeypatch.setenv("STRIPE_SECRET_KEY", "sk_test_fake")
-    monkeypatch.setattr("app.routes.v1.payment_methods._get_firestore_client", lambda: fake)
+    monkeypatch.setattr(
+        "app.routes.v1.payment_methods._get_firestore_client",
+        firestore_client_double(fake),
+    )
     return fake
 
 

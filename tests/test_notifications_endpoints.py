@@ -19,6 +19,7 @@ from app.auth.deps import require_bearer_token
 from app.routes.v1.notifications import router as notifications_router
 
 from tests.fakes import FakeFirestore
+from tests.fakes import firestore_client_double
 
 app = FastAPI()
 app.include_router(notifications_router)
@@ -41,7 +42,9 @@ def db(monkeypatch):
     # import time, so patching `app.core` alone reaches nothing and the test
     # falls through to a real client.
     for module in ("app.core", "app.notifications"):
-        monkeypatch.setattr(f"{module}._get_firestore_client", lambda: fake, raising=False)
+        monkeypatch.setattr(
+            f"{module}._get_firestore_client", firestore_client_double(fake), raising=False
+        )
 
     class _Query:
         DESCENDING = "DESCENDING"

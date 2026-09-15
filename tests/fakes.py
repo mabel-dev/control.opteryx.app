@@ -192,3 +192,38 @@ class FakeFirestore:
             if len(parts) >= 2 and parts[-2] == name:
                 docs.append(FakeDocSnapshot(parts[-1], data, FakeDocumentRef(self._store, full_path)))
         return FakeQuery(docs)
+
+
+def firestore_client_double(client, by_database: dict = None):
+    """Stand-in for `app.core._get_firestore_client`, WITH ITS SIGNATURE.
+
+    The real function takes the Firestore database to open
+    (`_get_firestore_client(database="(default)")`) and routes genuinely depend
+    on which one they ask for: the accounts routes open
+    `ACCOUNTS_FIRESTORE_DATABASE`, `app.workspaces` opens the catalogs database,
+    and `test_access_policy_endpoints` hands back a DIFFERENT store per name.
+
+    A zero-argument `lambda: fake` therefore does not stand in for it, it only
+    happens to work until a caller passes the argument - and when one did, the
+    `TypeError` surfaced as a bare 500, which took out 101 tests across six
+    files at once and disguised itself as six unrelated failures. Worse, the
+    two tests asserting "this route reports a real status, not a bare 500"
+    failed WITH a bare 500 of exactly this making.
+
+    So doubles are built here, once, from the real signature. `by_database`
+    maps a database name to its own client for a test that needs them told
+    apart; omit it and every name gets `client`.
+
+    The returned function records what it was asked for on
+    `.requested_databases`, so a test can assert which database a route opened
+    rather than taking it on trust.
+    """
+
+    def _double(database: str = "(default)"):
+        _double.requested_databases.append(database)
+        if by_database is None:
+            return client
+        return by_database[database]
+
+    _double.requested_databases = []
+    return _double
