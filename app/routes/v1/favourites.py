@@ -78,7 +78,10 @@ from app.routes.v1.workspace_catalog import _NOT_FOUND_OR_NOT_VISIBLE  # noqa: E
 # `_NOT_FOUND_OR_NOT_VISIBLE` above: one definition, derived from
 # `opteryx_access.RESERVED_WORKSPACES`, so this and the catalog routes cannot
 # drift about which names are reserved.
-from app.routes.v1.workspace_catalog import IMPLICIT_WORKSPACES  # noqa: E402,F401
+from app.routes.v1.access import IMPLICIT_WORKSPACES  # noqa: E402,F401
+from app.routes.v1.access import can_read_workspace as _can_read_workspace  # noqa: E402
+from app.routes.v1.access import policies_for as _policies_for  # noqa: E402
+from app.routes.v1.access import read_capable as _read_capable  # noqa: E402
 
 FAVOURITES_LIB_MINIMUM = "0.4.165"
 
@@ -116,75 +119,6 @@ def _workspace_exists_or_404(name: str) -> None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail=_NOT_FOUND_OR_NOT_VISIBLE
         )
-
-
-def _read_capable(policies, name: str, identity: str) -> bool:
-    """Whether `identity` can see workspace `name`, given its stored policies.
-
-    DECIDED BY `opteryx_access` where it can be: which roles may READ is
-    `action_allowed_for_role`, and what everyone implicitly holds is
-    `implicit_grants` - the same declarations the engine enforces with.
-
-    An issued grant qualifies wherever in the workspace it points. A reader
-    granted `ws.coll.*` sees `ws` in their tree (the service document lists
-    the datasets they can read and the workspace row is derived from them),
-    so they may star it; `can_perform_workspace_action` would refuse them for
-    not covering the whole workspace, which is the right rule for ALTER and
-    the wrong one here.
-
-    A wildcard-principal grant counts, because the tree counts it: a human's
-    token carries wildcard grants (`fetch_policies_for_principal`,
-    include_wildcard) and shows them the workspace. The STAR is still keyed
-    by a concrete identity - `opteryx_catalog.favourites` refuses `*`
-    outright - so honouring the wildcard here decides WHO MAY SEE the
-    workspace, never whose star is whose. This is the mirror of the rule in
-    that module, and both are deliberate.
-
-    Takes policies rather than reading them, so counting the stars on a
-    workspace (`_live_star_count`) tests N principals against one read
-    instead of N.
-    """
-    from opteryx_access import action_allowed_for_role
-    from opteryx_access import implicit_grants
-    from opteryx_access.patterns import normalize
-
-    for implicit in implicit_grants(identity):
-        if implicit.pattern.split(".", 1)[0] == name and action_allowed_for_role(
-            implicit.role, "READ"
-        ):
-            return True
-
-    if name in IMPLICIT_WORKSPACES:
-        # Nothing issued lives under these; the implicit pass above was the
-        # whole answer.
-        return False
-
-    me = normalize(identity)
-    for policy in policies:
-        if normalize(policy.principal) in (me, "*") and action_allowed_for_role(
-            policy.role, "READ"
-        ):
-            return True
-    return False
-
-
-def _policies_for(db, name: str):
-    """A workspace's stored policies, or [] if they cannot be read. Failing
-    closed here is what makes every caller below fail closed."""
-    if name in IMPLICIT_WORKSPACES:
-        return []
-    from app.routes.v1.access import _workspace_policies
-
-    try:
-        return _workspace_policies(db, name)
-    except Exception as exc:
-        logger.debug(f"Failed to read grants for favourites on {name!r}: {exc}")
-        return []
-
-
-def _can_read_workspace(db, name: str, identity: str) -> bool:
-    """Whether `identity` can see `name` in their tree, so may star it."""
-    return _read_capable(_policies_for(db, name), name, identity)
 
 
 def star_state(db, name: str, identity: str) -> tuple[Optional[int], bool]:

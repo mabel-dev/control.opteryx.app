@@ -41,6 +41,8 @@ from app.models.policy import (
     validate_wildcard_rule,
 )
 
+from opteryx_access import RESERVED_WORKSPACES
+
 logger = get_logger()
 
 router = APIRouter(prefix="/v1/access", tags=["Access Control"])
@@ -212,6 +214,81 @@ def _check_pattern_access(db, workspace: str, identity: str, pattern: str) -> bo
     except Exception as exc:
         logger.debug("Failed to check pattern access: %s %s", type(exc), exc)
         return False
+
+
+# Workspaces whose access is decided OUTSIDE policy documents. Derived from
+# `opteryx_access.RESERVED_WORKSPACES`, which is what `validate_pattern`
+# refuses to write a policy for: any name in it has an empty `$policies/access`
+# BY CONSTRUCTION, so a grant-reading check answers "no" for every caller
+# forever. Their real permissions are the hardcoded `implicit_grants`.
+IMPLICIT_WORKSPACES = frozenset(RESERVED_WORKSPACES)
+
+
+def read_capable(policies, name: str, identity: str) -> bool:
+    """Whether `identity` can SEE workspace `name`, given its stored policies.
+
+    The weakest of the three questions this module answers, and the right one
+    for a READ. `_check_pattern_access(db, ws, id, f"{ws}.*")` asks whether the
+    caller administers the WHOLE workspace - the bar for ALTER and for minting
+    grants - and `_check_workspace_access` whether they administer any of it.
+    Neither is what "may this caller look at this" means, and using one of them
+    to gate a read refuses every reader the workspace has.
+
+    DECIDED BY `opteryx_access` where it can be: which roles may READ is
+    `action_allowed_for_role`, and what everyone implicitly holds is
+    `implicit_grants` - the same declarations the engine enforces with.
+
+    The implicit pass comes first and is the whole answer for
+    `IMPLICIT_WORKSPACES`. It matches the FIRST SEGMENT of the implicit
+    pattern, which is what makes `personal` work: every identity holds owner on
+    `personal.<identity>.*` and never on `personal.*`, so a check for the
+    latter is unanswerable by design.
+
+    An issued grant qualifies wherever in the workspace it points: a reader
+    granted `ws.coll.*` sees `ws`. A wildcard-principal grant counts, because a
+    human's token carries wildcard grants and the tree shows them the
+    workspace.
+
+    Takes policies rather than reading them, so a caller testing N principals
+    against one workspace pays for one read.
+    """
+    from opteryx_access import action_allowed_for_role
+    from opteryx_access import implicit_grants
+    from opteryx_access.patterns import normalize
+
+    for implicit in implicit_grants(identity):
+        if implicit.pattern.split(".", 1)[0] == name and action_allowed_for_role(
+            implicit.role, "READ"
+        ):
+            return True
+
+    if name in IMPLICIT_WORKSPACES:
+        return False
+
+    me = normalize(identity)
+    for policy in policies:
+        if normalize(policy.principal) in (me, "*") and action_allowed_for_role(
+            policy.role, "READ"
+        ):
+            return True
+    return False
+
+
+def policies_for(db, name: str):
+    """A workspace's stored policies, or [] if they cannot be read. Failing
+    closed here is what makes every caller fail closed."""
+    if name in IMPLICIT_WORKSPACES:
+        return []
+    try:
+        return _workspace_policies(db, name)
+    except Exception as exc:
+        logger.debug(f"Failed to read grants for {name!r}: {exc}")
+        return []
+
+
+def can_read_workspace(db, name: str, identity: str) -> bool:
+    """Whether `identity` can see `name` at all."""
+    return read_capable(policies_for(db, name), name, identity)
 
 
 def _lookup_user_record(identity: str) -> Optional[dict]:

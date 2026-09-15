@@ -446,10 +446,89 @@ def test_reserved_workspaces_still_cannot_be_bound(db, binding_lib, as_identity,
     assert client.delete(f"/v1/workspaces/{name}/catalog").status_code == 404
 
 
-def test_get_as_plain_member_is_404(db, binding_lib, as_identity):
+def test_get_as_a_reader_is_allowed_with_the_address_redacted(db, binding_lib, as_identity):
+    """A reader sees WHAT backs the workspace, never HOW to reach it.
+
+    Which catalog a workspace is on is part of what the workspace is - it
+    decides what a reader can do with it - and the account listing has always
+    reported the same facts to any active member of the paying account. Gating
+    the per-workspace read on whole-workspace ownership refused every reader
+    the workspace had, and every workspace with no owner at all.
+
+    What stays owner-only is the part that can address the far end: `config`
+    (host/port/user/dbname) and the KMS key wrapping the password.
+    """
     _seed_workspace(db)
-    as_identity("wren")
+    binding_lib.bindings[WS] = FakeBindingRecord(
+        kind="postgres",
+        config={"host": "db.internal", "user": "avnadmin", "port": 10067},
+        auth_mode="stored",
+        ciphertext="SENTINEL-CIPHERTEXT",
+        kms_key=KMS_KEY,
+        inject_as="password",
+        version=7,
+    )
+    as_identity("adam")  # reader
+    response = client.get(f"/v1/workspaces/{WS}/catalog")
+
+    assert response.status_code == 200
+    payload = response.json()
+    # The facts a reader is entitled to.
+    assert payload["bound"] is True
+    assert payload["kind"] == "postgres"
+    assert payload["version"] == 7
+    assert payload["auth"]["mode"] == "stored"
+    # The address, withheld.
+    assert payload["config"] is None
+    assert payload["auth"]["kms_key"] is None
+    assert payload["auth"]["inject_as"] is None
+    assert payload["updated_by"] is None
+    assert "db.internal" not in response.text
+    assert "avnadmin" not in response.text
+    assert KMS_KEY not in response.text
+    assert "SENTINEL-CIPHERTEXT" not in response.text
+
+
+def test_get_as_a_writer_is_allowed_too(db, binding_lib, as_identity):
+    """Writer reads like a reader here - the split is owner vs not, because
+    what is withheld is credentials-adjacent rather than write-gated."""
+    _seed_workspace(db)
+    as_identity("wren")  # writer
+    assert client.get(f"/v1/workspaces/{WS}/catalog").status_code == 200
+
+
+def test_get_keeps_one_shape_for_owner_and_reader(db, binding_lib, as_identity):
+    """Same keys either way, so no client branches on which it is holding."""
+    _seed_workspace(db)
+    binding_lib.bindings[WS] = FakeBindingRecord(
+        kind="iceberg", config={"uri": "https://example"}, auth_mode="ambient"
+    )
+    as_identity("olive")
+    owner_view = client.get(f"/v1/workspaces/{WS}/catalog").json()
+    as_identity("adam")
+    reader_view = client.get(f"/v1/workspaces/{WS}/catalog").json()
+
+    assert owner_view.keys() == reader_view.keys()
+    assert owner_view["auth"].keys() == reader_view["auth"].keys()
+    assert owner_view["config"] == {"uri": "https://example"}
+    assert reader_view["config"] is None
+
+
+def test_get_with_no_grant_at_all_is_still_404(db, binding_lib, as_identity):
+    """The widening is to READERS, not to everyone. A caller holding no grant
+    on this workspace is told nothing - the same 404 a non-existent name gets,
+    so these routes stay useless as a workspace-name oracle."""
+    _seed_workspace(db)
+    as_identity("stranger-with-a-valid-token")
     assert client.get(f"/v1/workspaces/{WS}/catalog").status_code == 404
+
+
+def test_mutations_remain_owner_only(db, binding_lib, as_identity):
+    """Reading widened; changing did not."""
+    _seed_workspace(db)
+    as_identity("adam")  # reader
+    assert client.put(f"/v1/workspaces/{WS}/catalog", json=ICEBERG_BODY).status_code == 404
+    assert client.delete(f"/v1/workspaces/{WS}/catalog").status_code == 404
 
 
 # ---------------------------------------------------------------------------

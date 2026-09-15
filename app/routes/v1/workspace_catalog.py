@@ -100,7 +100,8 @@ from app.postgres_dsn import expand as expand_postgres_dsn
 from app.core import _get_firestore_client
 from opteryx_shared_services.config import get_config
 from opteryx_shared_services.logging import get_logger
-from opteryx_access import RESERVED_WORKSPACES
+from app.routes.v1.access import IMPLICIT_WORKSPACES as _access_implicit_workspaces
+from app.routes.v1.access import can_read_workspace
 from app.routes.v1.catalog_kinds import AUTH_MODES_BY_KIND
 from app.routes.v1.catalog_kinds import KNOWN_CATALOG_KINDS
 from app.workspaces import CATALOG_RESERVED_MARKER
@@ -131,7 +132,7 @@ router = APIRouter(tags=["Workspace Catalog"])
 # workspace?" has a fixed answer that needs no store consulted and no authority
 # resolved. Deriving the set from the library rather than restating it keeps
 # the one place that decides what is reserved.
-IMPLICIT_WORKSPACES = frozenset(RESERVED_WORKSPACES)
+IMPLICIT_WORKSPACES = _access_implicit_workspaces
 
 # The whole of that answer. Byte-identical to what the route returns for any
 # other unbound workspace, so a client needs no special case for these names.
@@ -2600,12 +2601,31 @@ def get_catalog_binding(
 
     identity, _ = extract_identity_and_scopes_from_claims(claims)
     ws = _get_workspace_or_404(_get_firestore_client(), name)
-    _require_owner_or_admin(ws, identity, name)
+
+    # READ tier, not ownership. Which catalog backs a workspace is part of what
+    # the workspace IS - a reader needs it to know whether they are querying
+    # Iceberg or Opteryx storage - and gating it on whole-workspace ownership
+    # refused every reader the workspace had, plus every workspace that has no
+    # owner at all. The account listing has always reported the same facts
+    # (`_catalog_summary`) to any active member of the paying account, so
+    # owner-only here was never a coherent boundary; it was a stricter answer
+    # to a question the listing was already answering.
+    #
+    # What IS owner-only is the part that can address the far end: `config`
+    # carries host/port/user/dbname and `auth.kms_key` names the key wrapping
+    # the password. Those stay behind `is_owner` below. `ciphertext` remains
+    # returned to nobody, ever.
+    is_owner = _is_workspace_owner(name, identity)
+    if not is_owner and not can_read_workspace(_catalogs_db(), name, identity):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=_NOT_FOUND_OR_NOT_VISIBLE,
+        )
 
     binding = _binding_lib().read_catalog_binding(_catalogs_db(), name)
     if binding is None:
         return {"workspace": name, "bound": False, "kind": NATIVE_BINDING_KIND}
-    return {
+    payload = {
         "workspace": name,
         "bound": True,
         "kind": binding.kind,
@@ -2641,6 +2661,19 @@ def get_catalog_binding(
         else None,
         "server_version": getattr(binding, "server_version", None),
     }
+
+    if not is_owner:
+        # Same keys, emptied - not absent. A reader and an owner get one shape,
+        # so no client needs to branch on which it is holding, and a field that
+        # is null because it was withheld reads the same as one that is null
+        # because nothing has been recorded. Both mean "you cannot act on this
+        # from here".
+        payload["config"] = None
+        payload["auth"] = {"mode": payload["auth"]["mode"], "kms_key": None, "inject_as": None}
+        payload["updated_by"] = None
+        payload["server_version"] = None
+
+    return payload
 
 
 @router.put("/v1/workspaces/{name}/catalog")
