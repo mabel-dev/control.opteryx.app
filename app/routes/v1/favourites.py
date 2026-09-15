@@ -72,11 +72,13 @@ router = APIRouter(tags=["Favourites"])
 # telling a workspace's existence apart by their wording.
 from app.routes.v1.workspace_catalog import _NOT_FOUND_OR_NOT_VISIBLE  # noqa: E402
 
-# Workspaces that exist without a `$properties` document: never provisioned
-# through the create flow, so `read_catalog_properties` has nothing to find.
-# They are real to the tree (odata's service document special-cases the same
-# two names) and starrable, and their read permission is an implicit grant.
-IMPLICIT_WORKSPACES = frozenset({"public", "personal"})
+# Real to the tree (odata's service document special-cases the same names) and
+# starrable, with their read permission coming from an implicit grant rather
+# than a stored one. Imported rather than restated for the same reason as
+# `_NOT_FOUND_OR_NOT_VISIBLE` above: one definition, derived from
+# `opteryx_access.RESERVED_WORKSPACES`, so this and the catalog routes cannot
+# drift about which names are reserved.
+from app.routes.v1.workspace_catalog import IMPLICIT_WORKSPACES  # noqa: E402,F401
 
 FAVOURITES_LIB_MINIMUM = "0.4.165"
 

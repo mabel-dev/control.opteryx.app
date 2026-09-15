@@ -100,6 +100,7 @@ from app.postgres_dsn import expand as expand_postgres_dsn
 from app.core import _get_firestore_client
 from opteryx_shared_services.config import get_config
 from opteryx_shared_services.logging import get_logger
+from opteryx_access import RESERVED_WORKSPACES
 from app.routes.v1.catalog_kinds import AUTH_MODES_BY_KIND
 from app.routes.v1.catalog_kinds import KNOWN_CATALOG_KINDS
 from app.workspaces import CATALOG_RESERVED_MARKER
@@ -115,6 +116,26 @@ router = APIRouter(tags=["Workspace Catalog"])
 # the names the create form renders cannot disagree. Names only: the mapping
 # from a name to connector/catalog classes lives in the worker's own allowlist
 # (worker.opteryx/app/catalog_resolver.py) and never in a registry value.
+
+# Workspaces whose catalog is a CONSTANT, not a lookup.
+#
+# `opteryx_access.RESERVED_WORKSPACES` is the single declaration of these, and
+# `validate_pattern` refuses to write a policy naming one - so their
+# `$policies/access` collection is empty BY CONSTRUCTION and every
+# grant-reading authority check answers "no" for every caller, forever. Their
+# real permissions are the hardcoded ones in `implicit_grants`: everyone reads
+# `public.*`, and each identity owns its own `personal.<identity>.*`.
+#
+# They are also Opteryx storage and cannot be anything else - binding one to an
+# external catalog is not a thing the product offers - so "what backs this
+# workspace?" has a fixed answer that needs no store consulted and no authority
+# resolved. Deriving the set from the library rather than restating it keeps
+# the one place that decides what is reserved.
+IMPLICIT_WORKSPACES = frozenset(RESERVED_WORKSPACES)
+
+# The whole of that answer. Byte-identical to what the route returns for any
+# other unbound workspace, so a client needs no special case for these names.
+NATIVE_BINDING_KIND = "native"
 
 AUTH_MODES = ("ambient", "stored")
 
@@ -2562,13 +2583,28 @@ def get_catalog_binding(
     claims: Dict[str, Any] = Depends(require_bearer_token),
 ) -> dict:
     """The workspace's binding, ciphertext redacted; kind "native" if unbound."""
+    if name in IMPLICIT_WORKSPACES:
+        # Answered without touching a store or resolving authority, because
+        # neither can change the answer. Before this, these two 404'd for every
+        # caller including their own owners: the check below reads stored
+        # grants, and a reserved workspace can never have one (see
+        # IMPLICIT_WORKSPACES). The UI's catalog-mark fallback treats a 404 as
+        # "not looked up yet" and never caches it, so the two names were
+        # re-requested on every page load, forever, to be refused again.
+        #
+        # Nothing here is privileged: it is a constant, and these workspaces'
+        # existence is already public - opteryx_access declares them, odata's
+        # service document special-cases them, and every session holds an
+        # implicit grant on them.
+        return {"workspace": name, "bound": False, "kind": NATIVE_BINDING_KIND}
+
     identity, _ = extract_identity_and_scopes_from_claims(claims)
     ws = _get_workspace_or_404(_get_firestore_client(), name)
     _require_owner_or_admin(ws, identity, name)
 
     binding = _binding_lib().read_catalog_binding(_catalogs_db(), name)
     if binding is None:
-        return {"workspace": name, "bound": False, "kind": "native"}
+        return {"workspace": name, "bound": False, "kind": NATIVE_BINDING_KIND}
     return {
         "workspace": name,
         "bound": True,
