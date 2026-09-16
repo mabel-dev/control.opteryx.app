@@ -9,8 +9,16 @@ import requests
 from fastapi import Header
 from fastapi import HTTPException
 from fastapi import status
-from jose import JWTError
 from jose import jwt as jose_jwt
+
+# `JOSEError`, not `JWTError`. python-jose's hierarchy is flat: `JWTError`,
+# `JWKError` and `JWSError` are all siblings under `JOSEError`, so catching
+# only `JWTError` let a malformed *key or signature* escape as an unhandled
+# exception -- a 500 on an authenticated route, reachable by any anonymous
+# caller with a crafted `alg` header (`alg: none`, or `HS256` against the RSA
+# public key). The token was still refused either way; the bug was the status
+# code and the unauthenticated error surface, not a bypass.
+from jose.exceptions import JOSEError
 
 from opteryx_shared_services.config import get_config
 from opteryx_shared_services.logging import get_logger
@@ -64,7 +72,7 @@ async def require_bearer_token(authorization: Optional[str] = Header(None)) -> D
 
     try:
         headers = jose_jwt.get_unverified_header(token)
-    except JWTError as exc:
+    except JOSEError as exc:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token header"
         ) from exc
@@ -74,7 +82,7 @@ async def require_bearer_token(authorization: Optional[str] = Header(None)) -> D
     # Check issuer/audience in the token claims (unverified) first
     try:
         claims_unverified = jose_jwt.get_unverified_claims(token)
-    except JWTError as exc:
+    except JOSEError as exc:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token claims"
         ) from exc
@@ -111,7 +119,7 @@ async def require_bearer_token(authorization: Optional[str] = Header(None)) -> D
             # Add token_type to indicate this is a user token
             claims["token_type"] = "user"
             return claims
-        except JWTError as exc:
+        except JOSEError as exc:
             logger.info(f"Token verification failed with secret store key: {exc}")
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token"

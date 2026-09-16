@@ -4,18 +4,47 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.main import service
+from app.routes import health as health_route
 
 client = TestClient(service)
 
 
-def test_health_endpoint():
+def test_health_endpoint(monkeypatch):
     """`/health` reports whether the dependencies are reachable, not just that
     the process is up -- so the body carries the per-check results (or
     `"disabled"` when `HEALTH_DEPENDENCY_CHECKS=false`), and the status code is
-    503 when one of them fails."""
+    503 when one of them fails.
+
+    The probe result is STUBBED. This test used to call the real
+    `preflight.readiness()`, which opens Secret Manager and Firestore: it
+    passed on a laptop holding application default credentials and returned
+    503 anywhere without them, so it would have failed on the first CI run
+    while testing nothing about this service. What is worth asserting here is
+    the wiring -- that a healthy probe becomes a 200 and the payload is passed
+    through -- and that is exactly what a stub can say.
+    """
+    monkeypatch.setattr(
+        health_route.preflight, "readiness", lambda: (True, {"status": "ok", "checks": "disabled"})
+    )
+
     response = client.get("/health")
     assert response.status_code == 200
     assert response.json()["status"] == "ok"
+
+
+def test_health_endpoint_is_503_when_a_dependency_is_unreachable(monkeypatch):
+    """The half that matters operationally: an instance whose dependencies have
+    gone away must stop claiming to be servable. Never exercised before, because
+    the live probe it depended on was (on a developer laptop) always healthy."""
+    monkeypatch.setattr(
+        health_route.preflight,
+        "readiness",
+        lambda: (False, {"status": "unhealthy", "checks": {"firestore-clients": "failed"}}),
+    )
+
+    response = client.get("/health")
+    assert response.status_code == 503
+    assert response.json()["status"] == "unhealthy"
 
 
 def test_liveness_endpoint_touches_nothing():

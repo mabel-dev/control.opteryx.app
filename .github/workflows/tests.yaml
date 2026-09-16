@@ -1,0 +1,52 @@
+name: Tests
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  # Lets another workflow gate on this exact suite, so that check can never
+  # drift from the one that runs on PRs.
+  workflow_call:
+
+# A newer push to the same branch makes the in-flight run irrelevant.
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+
+  pytest:
+    name: pytest (py${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      # Don't let one version failing hide the result on the others.
+      fail-fast: false
+      matrix:
+        # 3.14 only, deliberately -- NOT the 3.11-3.14 matrix the other repos
+        # in the fleet run. `pyproject.toml` declares `requires-python =
+        # ">=3.14"` and ruff targets `py314`; this service is deployed from one
+        # Dockerfile onto one runtime, so the older versions would be testing a
+        # configuration that is never built and cannot be installed anyway.
+        python-version: ["3.14"]
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - uses: actions/setup-python@v5
+      with:
+        python-version: ${{ matrix.python-version }}
+        cache: pip
+
+    - name: deps
+      run: |
+        python -m pip install -U pip
+        python -m pip install -e ".[dev]"
+
+    # No GCP credentials are configured for this job, and none are needed: the
+    # suite mocks Firestore, Secret Manager, Stripe and register.opteryx at the
+    # boundary, and `tests/conftest.py` fails any test that tries to open a
+    # live Firestore client or make an outbound HTTP request. Testing against
+    # the running services is the RTL suite's job, not this one's.
+    - name: test
+      run: python -m pytest tests/ -v --durations=10

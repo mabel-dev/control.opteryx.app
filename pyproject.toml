@@ -33,6 +33,22 @@ dependencies = [
     "google-api-core<2.36.0",
 ]
 
+[project.optional-dependencies]
+# What `python -m pytest tests/` needs on top of the runtime dependencies, so
+# CI installs one thing (`pip install -e ".[dev]"`) rather than carrying its own
+# drifting list.
+#
+# `httpx2` is not optional despite looking it: `fastapi.testclient.TestClient`
+# is `starlette.testclient.TestClient`, and this Starlette release raises
+# `RuntimeError: The starlette.testclient module requires the httpx2 package`
+# at IMPORT time without it. Every endpoint test in `tests/` fails to collect
+# -- not fail, fail to COLLECT -- if it is missing, which is how a suite of
+# 600+ tests can look like 14 import errors.
+dev = [
+    "pytest>=8",
+    "httpx2",
+]
+
 [tool.setuptools.packages.find]
 # Without this, setuptools' flat-layout autodiscovery sees both `app` and
 # `cloudbuild` as top-level packages and refuses to build. billing.opteryx and
