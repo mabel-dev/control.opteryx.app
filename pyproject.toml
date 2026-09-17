@@ -14,7 +14,7 @@ dependencies = [
     "fastapi==0.141.1",
     "google-cloud-firestore==2.30.0",
     "google-cloud-secret-manager==2.30.0",
-    "opteryx-catalog[kms]>=0.4.167",
+    "opteryx-catalog[kms]>=0.4.168",
     "opteryx-shared-services[web,storage,secrets]>=0.2.2",
     "opteryx-core>=0.9.120",
     "opteryx-access>=0.2.12",

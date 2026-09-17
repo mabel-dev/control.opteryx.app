@@ -703,7 +703,10 @@ def _postgres_projection(binding, stub_lib, workspace: str, analyze: bool = Fals
         table_keys = keys.get((schema_name, table_name))
         detail: dict = {
             "schema": _postgres_columns(
-                relation, nullability.get((schema_name, table_name), {}), table_keys
+                relation,
+                nullability.get((schema_name, table_name), {}),
+                table_keys,
+                table,
             )
         }
         table_stats = column_stats.get((schema_name, table_name), {})
@@ -1813,7 +1816,7 @@ def _postgres_sort_order(
     return _sort_order_entry(relation_schema, clustered)
 
 
-def _postgres_columns(relation_schema, nullability: dict, keys=None) -> list:
+def _postgres_columns(relation_schema, nullability: dict, keys=None, table=None) -> list:
     """A bound PostgreSQL relation's columns in the catalog's stored spelling.
 
     `str(ColumnType)` IS the canonical display spelling (draken owns it), so a
@@ -1835,6 +1838,16 @@ def _postgres_columns(relation_schema, nullability: dict, keys=None) -> list:
     For a composite key the order is the fact worth having - it is the order the
     rows are stored in on an engine that clusters by the primary index - and a
     boolean per column throws it away.
+
+    `remote-type` is the SERVER's own type identity for the column - its OID and
+    typmod - and it is why the engine can plan this relation without asking the
+    server anything. It is not derivable from `type` in the direction that
+    matters: `text`, `varchar`, `bpchar` and `name` all bind to VARCHAR, and the
+    wire decoder is chosen by OID, so a stored VARCHAR alone would make the
+    engine guess and decode some relations as the wrong thing. `table` is the
+    bound relation the schema came from - the only thing that has seen the
+    server - and when it is absent the key is simply not written, which the
+    engine reports as a catalog entry needing a refresh rather than guessing.
 
     `unique` means distinct in every row, which is the form the planner can use:
     a column carrying it has an exact NDV of the relation's non-null row count,
@@ -1861,6 +1874,8 @@ def _postgres_columns(relation_schema, nullability: dict, keys=None) -> list:
             entry["primary-key"] = primary_key.index(column.name) + 1
         if column.name in unique_columns:
             entry["unique"] = True
+        if table is not None:
+            entry["remote-type"] = table.remote_type(column)
         columns.append(entry)
     return columns
 
