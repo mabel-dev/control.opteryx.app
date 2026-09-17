@@ -103,7 +103,7 @@ def test_a_password_in_the_string_is_expanded_like_any_other_part():
 def test_an_explicit_secret_still_wins_over_one_in_the_string():
     """`auth.secret` is injected after this expansion, by the binding writer.
     A config key beside the string also overrides it, by the ordinary rule."""
-    assert expand({"dsn": "postgres://u:fromstring@h/app", "password": "explicit"})[
+    assert expand({"dsn": "postgres://u:hunter2@h/app", "password": "explicit"})[
         "password"
     ] == "explicit"
 
