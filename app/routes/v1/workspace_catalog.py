@@ -490,6 +490,66 @@ _POSTGRES_SYSTEM_SCHEMAS = (
 _EXACT_COUNT_CAP = 100_000
 
 
+def _firestore_projection(binding, stub_lib, workspace: str) -> tuple:
+    """`(entries, notes)` for every Firestore collection the binding exposes.
+
+    The workspace is the Firestore DATABASE and each top-level collection is an
+    Opteryx collection holding one dataset, `documents` - so `/clients/*` lists
+    as `clients.documents`, which is exactly how a query addresses it
+    (`<workspace>.clients.documents`).
+
+    The listing is one `listCollectionIds` walk (it names collections without
+    reading them), filtered by the binding's `collections` allowlist inside the
+    connector. Each collection then costs ONE billed document read: binding the
+    relation through the engine's own connector proves it still holds a
+    document, and the schema it returns is the fixed four columns every
+    Firestore relation has. A collection id the catalog cannot spell (a dot, a
+    leading `$`) is left out and counted in `notes["unlistable"]`.
+    """
+    try:
+        from opteryx.connectors.firestore_connector import DOCUMENTS_DATASET
+        from opteryx.connectors.firestore_connector import FirestoreConnector
+    except ImportError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_501_NOT_IMPLEMENTED,
+            detail="refreshing a Firestore dataset list needs an opteryx-core release "
+            "with the Firestore connector installed here",
+        ) from exc
+
+    gateway = FirestoreConnector(
+        preserve_sql_case=binding.preserve_sql_case, prefix=workspace, **_binding_config(binding)
+    )
+    entries = []
+    notes = {"listed": 0, "unreadable": 0, "unlistable": 0}
+    for collection_id in gateway.list_collection_ids():
+        if "." in collection_id or collection_id.startswith("$"):
+            notes["unlistable"] += 1
+            continue
+        notes["listed"] += 1
+        relation = f"{workspace}.{collection_id}.{DOCUMENTS_DATASET}"
+        try:
+            schema = gateway.table_engine(
+                relation, telemetry=None, original_relation=relation
+            ).get_dataset_schema()
+        except Exception as exc:
+            notes["unreadable"] += 1
+            logger.info("catalog sync: firestore collection could not be read (%s)", type(exc).__name__)
+            entries.append((collection_id, DOCUMENTS_DATASET, {stub_lib.RETAIN_DETAIL: True}))
+            continue
+        columns = [
+            {
+                "id": position,
+                "name": column.name,
+                "type": str(column.column_type),
+                # The document id is always present; the rest is what Firestore sent.
+                "nullable": column.name != "id",
+            }
+            for position, column in enumerate(schema.columns, start=1)
+        ]
+        entries.append((collection_id, DOCUMENTS_DATASET, {"schema": columns}))
+    return entries, notes
+
+
 def _postgres_projection(binding, stub_lib, workspace: str, analyze: bool = False) -> tuple:
     """`(entries, notes)` for every table and view the PostgreSQL server lists.
 
@@ -2867,6 +2927,8 @@ def sync_catalog_dataset_list(
         # so the projection is a different function, not a different constructor.
         if binding.kind == "postgres":
             listing, notes = _postgres_projection(binding, stub_lib, name, analyze=analyze)
+        elif binding.kind == "firestore":
+            listing, notes = _firestore_projection(binding, stub_lib, name)
         else:
             listing, notes = _external_projection(_metastore_for(binding, name), stub_lib)
     except HTTPException:

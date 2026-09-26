@@ -2915,3 +2915,35 @@ def test_a_view_is_never_asked_for_cockroach_statistics():
 
     route_module._cockroach_statistics(_rows, _Gateway(), [("public", "a_table")])
     assert len(asked) == 1, "the caller passes tables only; views never reach here"
+
+
+def test_firestore_projection_lists_each_collection_as_its_documents_dataset(monkeypatch):
+    """Workspace = database, Firestore collection = Opteryx collection, and its
+    documents are the `documents` dataset - the same spelling a query uses. A
+    collection id the catalog cannot spell is left out, not written."""
+    firestore_module = pytest.importorskip("opteryx.connectors.firestore_connector")
+    connector = firestore_module.FirestoreConnector
+    monkeypatch.setattr(connector, "list_collection_ids", lambda self: ["clients", "jobs", "a.b"])
+    monkeypatch.setattr(
+        connector,
+        "list_page",
+        lambda self, collection, page_size, token: (
+            {"documents": [{"name": "x"}]} if collection == "jobs" else {}
+        ),
+    )
+    binding = _Binding("firestore", {"project": "p", "database": "(default)"})
+    binding.preserve_sql_case = False
+
+    entries, notes = route_module._firestore_projection(binding, FakeStubLib(), "ws")
+
+    by_name = {(collection, name): detail for collection, name, detail in entries}
+    assert set(by_name) == {("clients", "documents"), ("jobs", "documents")}
+    assert [column["name"] for column in by_name[("jobs", "documents")]["schema"]] == [
+        "id",
+        "doc",
+        "created_at",
+        "updated_at",
+    ]
+    # `clients` listed but held no document by the time it was bound.
+    assert by_name[("clients", "documents")] == {FakeStubLib.RETAIN_DETAIL: True}
+    assert notes == {"listed": 2, "unreadable": 1, "unlistable": 1}
