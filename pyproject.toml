@@ -12,7 +12,7 @@ dependencies = [
     "cryptography==50.0.1",
     "dnspython==2.8.0",
     "fastapi==0.142.0",
-    "google-cloud-firestore==2.32.0",
+    "google-cloud-firestore==2.33.0",
     "google-cloud-secret-manager==2.30.0",
     "opteryx-catalog[kms]>=0.4.168",
     "opteryx-shared-services[web,storage,secrets]>=0.2.3",
@@ -30,7 +30,7 @@ dependencies = [
     # %28default%29 and every gRPC read fails with INVALID_ARGUMENT
     # "Invalid database id %28default%29". Named databases are unaffected.
     # Remove the cap once upstream ships a fixed release.
-    "google-api-core<2.39.0",
+    "google-api-core<2.40.0",
 ]
 
 [project.optional-dependencies]
