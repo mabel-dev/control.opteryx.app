@@ -238,8 +238,74 @@ CATALOG_KINDS = [
     },
 ]
 
-# Derived, never written twice. `workspace_catalog.py` imports this.
+# Kinds the house binds by hand and nobody can CHOOSE. They are never offered
+# at creation - the chooser reads `kinds`, and `KNOWN_CATALOG_KINDS` (what the
+# create path and the open draft test accept) is derived from that list alone.
+# What they get is the rest of the lifecycle: a workspace already bound to one
+# can be edited and tested like any other, so the descriptor still has to say
+# what its form looks like. Firestore is bound by
+# opteryx-catalog/scripts/bind_firestore_workspace.py.
+HOUSE_CATALOG_KINDS = [
+    {
+        "kind": "firestore",
+        "label": "Firestore",
+        "sublabel": "Google Cloud",
+        "icon": "catalog-firestore",
+        "description": "A Firestore database. Each top-level collection reads as one dataset.",
+        "docs_url": "https://opteryx.dev/",
+        "fields": [
+            {
+                "path": "project",
+                "label": "Project",
+                "type": "string",
+                "required": True,
+                "placeholder": "my-gcp-project",
+            },
+            {
+                "path": "database",
+                "label": "Database",
+                "type": "string",
+                "required": False,
+                "default": "(default)",
+            },
+            {
+                # Absent means every collection, including ones added later; a
+                # list means exactly those. A `collection_choice` is filled from
+                # `POST /v1/workspaces/{name}/catalog/collections`, which lists
+                # what the database actually holds.
+                "path": "collections",
+                "label": "Collections",
+                "type": "collection_choice",
+                "required": False,
+            },
+        ],
+        "auth_modes": [
+            {
+                "mode": "ambient",
+                "label": "Use Opteryx's own identity",
+                "help": (
+                    "Grant the identity above roles/datastore.viewer on the project. "
+                    "No secret is stored."
+                ),
+            },
+            {
+                "mode": "stored",
+                "label": "Store a service-account key",
+                # The connector's own keyword: it builds credentials from the
+                # key's JSON text, so nothing else would reach it.
+                "inject_as_options": [
+                    {"path": "credentials", "label": "Service-account key (JSON)"}
+                ],
+                "inject_as_default": "credentials",
+                "inject_as_custom": False,
+            },
+        ],
+    },
+]
+
+# Derived, never written twice. `workspace_catalog.py` imports these.
 KNOWN_CATALOG_KINDS = tuple(entry["kind"] for entry in CATALOG_KINDS)
+HOUSE_KINDS = tuple(entry["kind"] for entry in HOUSE_CATALOG_KINDS)
 
 # Also derived: the auth modes each kind actually offers. A binding request is
 # validated against THIS, not the global list of modes that exist somewhere.
@@ -247,7 +313,8 @@ KNOWN_CATALOG_KINDS = tuple(entry["kind"] for entry in CATALOG_KINDS)
 # has no ambient form - arrived: an ambient postgres binding would pass a global
 # check, be written with no password, and fail at query time in the worker.
 AUTH_MODES_BY_KIND = {
-    entry["kind"]: tuple(mode["mode"] for mode in entry["auth_modes"]) for entry in CATALOG_KINDS
+    entry["kind"]: tuple(mode["mode"] for mode in entry["auth_modes"])
+    for entry in CATALOG_KINDS + HOUSE_CATALOG_KINDS
 }
 
 
@@ -385,6 +452,8 @@ def build_descriptor() -> dict:
         "reserved_config_keys": list(RESERVED_CONFIG_KEYS),
         "sensitive_config_keys": list(SENSITIVE_CONFIG_KEYS),
         "kinds": CATALOG_KINDS,
+        # Forms for bindings that already exist; never a creation choice.
+        "house_kinds": HOUSE_CATALOG_KINDS,
     }
     identity = get_config(AMBIENT_IDENTITY_CONFIG)
     if identity:

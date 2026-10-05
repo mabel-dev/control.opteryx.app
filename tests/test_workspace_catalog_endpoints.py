@@ -2947,3 +2947,257 @@ def test_firestore_projection_lists_each_collection_as_its_documents_dataset(mon
     # `clients` listed but held no document by the time it was bound.
     assert by_name[("clients", "documents")] == {FakeStubLib.RETAIN_DETAIL: True}
     assert notes == {"listed": 2, "unreadable": 1, "unlistable": 1}
+
+
+# ---------------------------------------------------------------------------
+# Firestore: a house kind. Never created through these routes, but a workspace
+# already bound to it is edited, tested and has its collections listed.
+# ---------------------------------------------------------------------------
+
+
+FIRESTORE_BODY = {
+    "kind": "firestore",
+    "config": {"project": "customer-project", "database": "(default)"},
+    "auth": {"mode": "ambient"},
+}
+
+
+def test_put_firestore_edits_a_workspace_already_bound_to_it(db, binding_lib, as_identity):
+    _seed_workspace(db)
+    _bind(binding_lib, kind="firestore", config={"project": "old"})
+    as_identity("olive")
+    body = dict(FIRESTORE_BODY, config={"project": "customer-project", "collections": ["jobs"]})
+    response = client.put(f"/v1/workspaces/{WS}/catalog", json=body)
+    assert response.status_code == 200, response.text
+    assert binding_lib.bindings[WS].config["collections"] == ["jobs"]
+
+
+@pytest.mark.parametrize("existing", [None, "iceberg"])
+def test_put_firestore_cannot_bind_anything_else(db, binding_lib, as_identity, existing):
+    _seed_workspace(db)
+    if existing:
+        _bind(binding_lib, kind=existing)
+    as_identity("olive")
+    response = client.put(f"/v1/workspaces/{WS}/catalog", json=FIRESTORE_BODY)
+    assert response.status_code == 400
+    assert binding_lib.write_calls == []
+
+
+def test_an_edit_without_a_secret_keeps_the_saved_credential(
+    db, binding_lib, kms_lib, kms_configured, as_identity
+):
+    _seed_workspace(db)
+    _bind(
+        binding_lib,
+        kind="firestore",
+        config={"project": "p"},
+        auth_mode="stored",
+        ciphertext="saved-envelope",
+        kms_key=KMS_KEY,
+        inject_as="credentials",
+    )
+    as_identity("olive")
+    body = {
+        "kind": "firestore",
+        "config": {"project": "p", "collections": ["jobs"]},
+        "auth": {"mode": "stored", "inject_as": "credentials"},
+    }
+    response = client.put(f"/v1/workspaces/{WS}/catalog", json=body)
+    assert response.status_code == 200, response.text
+    stored = binding_lib.bindings[WS]
+    assert stored.ciphertext == "saved-envelope"
+    assert stored.kms_key == KMS_KEY
+    assert kms_lib.encrypted == [] and kms_lib.decrypted == []
+
+
+def test_a_saved_credential_is_not_redelivered_somewhere_else(
+    db, binding_lib, kms_configured, as_identity
+):
+    _seed_workspace(db)
+    _bind(binding_lib, auth_mode="stored", ciphertext="saved", kms_key=KMS_KEY, inject_as="token")
+    as_identity("olive")
+    body = {
+        "kind": "iceberg",
+        "config": {"uri": "https://example"},
+        "auth": {"mode": "stored", "inject_as": "credential"},
+    }
+    assert client.put(f"/v1/workspaces/{WS}/catalog", json=body).status_code == 400
+
+
+def test_the_open_draft_test_refuses_a_house_kind(db, probe_result, as_identity):
+    """Ambient here would be control listing any project a member names."""
+    _seed_account_member(db)
+    as_identity("olive")
+    response = client.post("/v1/catalog-connections/test", json=FIRESTORE_BODY)
+    assert response.status_code == 200
+    assert response.json()["error_code"] == "unsupported"
+    assert probe_result.seen == []
+
+
+@pytest.fixture
+def firestore_probe(monkeypatch):
+    seen = []
+
+    def _probe(config, auth_mode):
+        seen.append({"config": dict(config), "auth_mode": auth_mode})
+        return {
+            "ok": True,
+            "checked": "collections_listed",
+            "collections": ["clients", "jobs"],
+            "collection_count": 2,
+            "latency_ms": 3,
+            "conclusive": auth_mode != "ambient",
+        }
+
+    monkeypatch.setattr(route_module, "_probe_firestore", _probe)
+    return seen
+
+
+def _collections(body):
+    return client.post(f"/v1/workspaces/{WS}/catalog/collections", json=body)
+
+
+def test_collections_lists_for_the_owner(db, binding_lib, firestore_probe, as_identity):
+    _seed_workspace(db)
+    _bind(binding_lib, kind="firestore", config={"project": "p"})
+    as_identity("olive")
+    response = _collections(FIRESTORE_BODY)
+    assert response.status_code == 200, response.text
+    assert response.json()["collections"] == ["clients", "jobs"]
+    # Ambient carries no credential at all.
+    assert "credentials" not in firestore_probe[0]["config"]
+    assert firestore_probe[0]["config"]["project"] == "customer-project"
+
+
+@pytest.mark.parametrize("identity", ["adam", "wren", "stranger"])
+def test_collections_is_owner_only(db, binding_lib, firestore_probe, as_identity, identity):
+    _seed_workspace(db)
+    _bind(binding_lib, kind="firestore", config={"project": "p"})
+    as_identity(identity)
+    assert _collections(FIRESTORE_BODY).status_code == 404
+    assert firestore_probe == []
+
+
+def test_collections_needs_a_firestore_binding(db, binding_lib, firestore_probe, as_identity):
+    _seed_workspace(db)
+    _bind(binding_lib)  # iceberg
+    as_identity("olive")
+    assert _collections(FIRESTORE_BODY).status_code == 409
+    assert firestore_probe == []
+
+
+def test_collections_needs_a_project(db, binding_lib, firestore_probe, as_identity):
+    _seed_workspace(db)
+    _bind(binding_lib, kind="firestore", config={"project": "p"})
+    as_identity("olive")
+    assert _collections(dict(FIRESTORE_BODY, config={})).status_code == 400
+
+
+def test_collections_uses_the_saved_key_when_none_is_typed(
+    db, binding_lib, firestore_probe, kms_lib, as_identity
+):
+    _seed_workspace(db)
+    _bind(
+        binding_lib,
+        kind="firestore",
+        config={"project": "p"},
+        auth_mode="stored",
+        ciphertext="saved",
+        kms_key=KMS_KEY,
+        inject_as="credentials",
+    )
+    as_identity("olive")
+    body = dict(FIRESTORE_BODY, auth={"mode": "stored", "inject_as": "credentials"})
+    assert _collections(body).status_code == 200
+    assert kms_lib.decrypted == [("saved", KMS_KEY)]
+    assert firestore_probe[0]["config"]["credentials"] == DECRYPTED.decode("utf-8")
+
+
+def test_collections_uses_a_typed_key_and_never_one_from_config(
+    db, binding_lib, firestore_probe, kms_lib, as_identity, caplog
+):
+    _seed_workspace(db)
+    _bind(binding_lib, kind="firestore", config={"project": "p"})
+    as_identity("olive")
+    body = {
+        "kind": "firestore",
+        "config": {"project": "p", "credentials": "smuggled"},
+        "auth": {"mode": "stored", "secret": SECRET, "inject_as": "credentials"},
+    }
+    assert _collections(body).status_code == 200
+    assert firestore_probe[0]["config"]["credentials"] == SECRET
+    assert kms_lib.decrypted == []
+    assert SECRET not in caplog.text
+
+
+def test_collections_stored_with_no_key_anywhere_is_400(
+    db, binding_lib, firestore_probe, as_identity
+):
+    _seed_workspace(db)
+    _bind(binding_lib, kind="firestore", config={"project": "p"})
+    as_identity("olive")
+    body = dict(FIRESTORE_BODY, auth={"mode": "stored", "inject_as": "credentials"})
+    assert _collections(body).status_code == 400
+    assert firestore_probe == []
+
+
+# --- the Firestore probe itself ---------------------------------------------
+
+
+class _FakeFirestoreConnector:
+    listed = ["clients", "jobs"]
+    failure = None
+    built = []
+
+    def __init__(self, **kwargs):
+        type(self).built.append(kwargs)
+
+    def list_collection_ids(self):
+        if type(self).failure is not None:
+            raise type(self).failure
+        return list(type(self).listed)
+
+
+@pytest.fixture
+def fake_connector(monkeypatch):
+    _FakeFirestoreConnector.failure = None
+    _FakeFirestoreConnector.built = []
+    monkeypatch.setattr(route_module, "_firestore_connector_class", lambda: _FakeFirestoreConnector)
+    return _FakeFirestoreConnector
+
+
+def test_the_firestore_probe_returns_every_collection(fake_connector):
+    result = route_module._probe_firestore({"project": "p"}, "ambient")
+    assert result["ok"] is True
+    assert result["collections"] == ["clients", "jobs"]
+    assert result["collection_count"] == 2
+    assert result["conclusive"] is False
+    # Unfiltered: the editor is choosing the allowlist from this.
+    assert "collections" not in fake_connector.built[0]
+    assert fake_connector.built[0]["database"] == "(default)"
+
+
+def test_a_firestore_403_is_auth_failed_not_unreachable(fake_connector):
+    import urllib.error
+
+    refusal = urllib.error.HTTPError("https://firestore", 403, "Forbidden", {}, None)
+    try:
+        raise RuntimeError("Firestore refused the read of project 'p'") from refusal
+    except RuntimeError as wrapped:
+        fake_connector.failure = wrapped
+    result = route_module._probe_firestore({"project": "p"}, "ambient")
+    assert result["ok"] is False
+    assert result["error_code"] == "auth_failed"
+
+
+def test_a_key_that_is_not_a_key_fails_without_connecting(fake_connector):
+    result = route_module._probe_firestore(
+        {"project": "p", "credentials": '{"type": "authorized_user"}'}, "stored"
+    )
+    assert result["error_code"] == "auth_failed"
+    assert fake_connector.built == []
+
+
+def test_the_firestore_probe_reports_unsupported_without_the_connector(monkeypatch):
+    monkeypatch.setattr(route_module, "_firestore_connector_class", lambda: None)
+    assert route_module._probe_firestore({"project": "p"}, "ambient")["error_code"] == "unsupported"

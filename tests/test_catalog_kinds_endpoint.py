@@ -221,3 +221,25 @@ def test_either_client_alone_keeps_the_connection_test_available(deployment):
     deployment(iceberg=True, postgres=False)
     caps = client.get("/v1/catalog-kinds").json()["capabilities"]
     assert caps["test_connection"]["available"] is True
+
+
+def test_firestore_is_a_house_kind_and_never_a_creation_choice(deployment):
+    """Bound by hand, so the chooser (which reads `kinds`) never offers it; the
+    editor still needs its form, so it is described under `house_kinds`."""
+    body = client.get("/v1/catalog-kinds").json()
+    assert "firestore" not in {entry["kind"] for entry in body["kinds"]}
+    house = {entry["kind"]: entry for entry in body["house_kinds"]}
+    firestore = house["firestore"]
+    assert [field["path"] for field in firestore["fields"]] == ["project", "database", "collections"]
+    assert {mode["mode"] for mode in firestore["auth_modes"]} == {"ambient", "stored"}
+    stored = next(mode for mode in firestore["auth_modes"] if mode["mode"] == "stored")
+    # The connector's own keyword - nothing else reaches it.
+    assert [option["path"] for option in stored["inject_as_options"]] == ["credentials"]
+    assert stored["inject_as_custom"] is False
+
+
+def test_house_kinds_stay_out_of_known_catalog_kinds():
+    from app.routes.v1.workspace_catalog import KNOWN_CATALOG_KINDS
+
+    assert "firestore" not in KNOWN_CATALOG_KINDS
+    assert route_module.AUTH_MODES_BY_KIND["firestore"] == ("ambient", "stored")

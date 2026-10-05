@@ -72,6 +72,7 @@ local to the module.
 """
 
 import datetime
+import json
 import threading
 import time
 from collections import deque
@@ -103,6 +104,7 @@ from opteryx_shared_services.logging import get_logger
 from app.routes.v1.access import IMPLICIT_WORKSPACES as _access_implicit_workspaces
 from app.routes.v1.access import can_read_workspace
 from app.routes.v1.catalog_kinds import AUTH_MODES_BY_KIND
+from app.routes.v1.catalog_kinds import HOUSE_KINDS
 from app.routes.v1.catalog_kinds import KNOWN_CATALOG_KINDS
 from app.workspaces import CATALOG_RESERVED_MARKER
 from app.workspaces import _catalog_database
@@ -2456,6 +2458,117 @@ def _probe_postgres(config: dict) -> dict:
     return result
 
 
+def _firestore_connector_class():
+    """opteryx-core's Firestore connector, or None on a core that predates it."""
+    try:
+        from opteryx.connectors.firestore_connector import FirestoreConnector
+    except ImportError:
+        return None
+    return FirestoreConnector
+
+
+class _UpstreamStatus(Exception):
+    """A Firestore HTTP refusal, re-raised with the status `classify` reads.
+
+    The connector wraps every HTTP failure in one DatasetReadError whose text
+    says "refused" for a 403 - which `classify` would read as `unreachable`.
+    The status is on the urllib error it chains from, so it is lifted out
+    rather than leaving the code to be guessed from the wording."""
+
+    def __init__(self, status_code: int):
+        super().__init__(f"upstream status {status_code}")
+        self.status_code = status_code
+
+
+def _firestore_failure(exc: BaseException) -> BaseException:
+    """`exc` as something `classify` reads correctly."""
+    import urllib.error
+
+    cause = exc
+    while cause is not None:
+        if isinstance(cause, urllib.error.HTTPError):
+            return _UpstreamStatus(cause.code)
+        if isinstance(cause, urllib.error.URLError):
+            return ConnectionError("unreachable")
+        cause = cause.__cause__
+    return exc
+
+
+def _service_account_key_problem(text: str) -> bool:
+    """True when `text` cannot be a service-account key. Checked before the
+    connector sees it: google-auth's complaint about a malformed key is a
+    ValueError that `classify` would report as `unsupported`, and a key that
+    is not a key is a credential failure. The text is never echoed."""
+    try:
+        info = json.loads(text)
+    except ValueError:
+        return True
+    return not (
+        isinstance(info, dict)
+        and info.get("type") == "service_account"
+        and info.get("client_email")
+        and info.get("private_key")
+    )
+
+
+def _probe_firestore(config: dict, auth_mode: str) -> dict:
+    """List the database's top-level collections, as the 2.4 result object.
+
+    `listCollectionIds` names collections without reading a document, so a test
+    costs the customer nothing billable. The list is returned WHOLE and
+    unfiltered by the binding's `collections` allowlist - the editor is choosing
+    that allowlist from it. Owner-tier callers only: see
+    `list_firestore_collections` for why this never runs on the open draft
+    route.
+
+    No address to SSRF-check: the connector only ever speaks to Google's fixed
+    endpoint. Ambient is inconclusive for the usual reason - this runs as
+    control's identity, and the query engine reads as its own.
+    """
+    connector_class = _firestore_connector_class()
+    if connector_class is None:
+        return {
+            "ok": False,
+            "error_code": "unsupported",
+            "upstream_status": None,
+            "latency_ms": 0,
+            "conclusive": True,
+        }
+    credentials = config.get("credentials") or None
+    if credentials is not None and (
+        not isinstance(credentials, str) or _service_account_key_problem(credentials)
+    ):
+        return {
+            "ok": False,
+            "error_code": "auth_failed",
+            "upstream_status": None,
+            "latency_ms": 0,
+            "conclusive": True,
+        }
+
+    seen = {}
+
+    def _list():
+        try:
+            gateway = connector_class(
+                project=config.get("project"),
+                database=config.get("database") or "(default)",
+                credentials=credentials,
+                timeout_s=PROBE_TIMEOUT_SECONDS,
+            )
+            seen["collections"] = gateway.list_collection_ids()
+        except Exception as exc:  # noqa: BLE001 - reclassified, then re-raised
+            raise _firestore_failure(exc) from exc
+        return seen["collections"]
+
+    result = probe(_list, None, conclusive=(auth_mode != "ambient"))
+    if result.get("ok"):
+        result["checked"] = "collections_listed"
+        result["collections"] = list(seen.get("collections") or [])
+        result["collection_count"] = len(result["collections"])
+    return result
+
+
 def _probe_binding(kind: str, config: dict, auth_mode: str, workspace: str) -> dict:
     """Run one test against `config`, as the 2.4 result object.
 
@@ -2463,7 +2576,7 @@ def _probe_binding(kind: str, config: dict, auth_mode: str, workspace: str) -> d
     engine's - see the module docstring. The uri is handed to the probe so its
     SSRF pre-flight runs BEFORE pyiceberg is allowed to open anything.
     """
-    if kind not in KNOWN_CATALOG_KINDS:
+    if kind not in KNOWN_CATALOG_KINDS and kind not in HOUSE_KINDS:
         return {
             "ok": False,
             "error_code": "unsupported",
@@ -2473,6 +2586,8 @@ def _probe_binding(kind: str, config: dict, auth_mode: str, workspace: str) -> d
         }
     if kind == "postgres":
         return _probe_postgres(_normalized_config(kind, config))
+    if kind == "firestore":
+        return _probe_firestore(config, auth_mode)
     metastore_class = _iceberg_metastore_class()
 
     probe_config = dict(config)
@@ -2763,7 +2878,17 @@ def put_catalog_binding(
     _require_workspace_has_owner(name)
     _require_workspace_owner(ws, identity, name)
 
-    if body.kind not in KNOWN_CATALOG_KINDS:
+    try:
+        existing = _binding_lib().read_catalog_binding(_catalogs_db(), name)
+    except KeyError:
+        existing = None
+
+    # A house kind is never CHOSEN here - it is bound by hand - but a workspace
+    # already bound to one is edited through this route like any other.
+    house_edit = (
+        body.kind in HOUSE_KINDS and existing is not None and existing.kind == body.kind
+    )
+    if body.kind not in KNOWN_CATALOG_KINDS and not house_edit:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"unknown catalog kind {body.kind!r}, must be one of "
@@ -2791,7 +2916,24 @@ def put_catalog_binding(
 
     ciphertext = None
     kms_key = None
-    if body.auth.mode == "stored":
+    # An edit that leaves the credential alone sends no secret - the UI cannot
+    # send one back, because it never had it. The saved ciphertext carries over
+    # unread, but only to the same kind and the same destination: a key that
+    # was delivered as `token` is not silently re-delivered somewhere else.
+    keeps_saved_secret = (
+        body.auth.mode == "stored"
+        and not body.auth.secret
+        and existing is not None
+        and existing.kind == body.kind
+        and existing.auth_mode == "stored"
+        and bool(existing.ciphertext)
+        and bool(body.auth.inject_as)
+        and existing.inject_as == body.auth.inject_as
+    )
+    if keeps_saved_secret:
+        ciphertext = existing.ciphertext
+        kms_key = existing.kms_key
+    elif body.auth.mode == "stored":
         if not body.auth.secret or not body.auth.inject_as:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -3034,6 +3176,21 @@ def test_draft_catalog_connection(
     )
     _check_rate_limit(identity)
 
+    # A house kind is tested only through the owner-tier
+    # `/v1/workspaces/{name}/catalog/collections`. Here, ambient would run as
+    # CONTROL's identity against any project a caller names - control can read
+    # our own Firestore databases, so any account member could list them.
+    if body.kind in HOUSE_KINDS:
+        result = {
+            "ok": False,
+            "error_code": "unsupported",
+            "upstream_status": None,
+            "latency_ms": 0,
+            "conclusive": True,
+        }
+        _audit_test(identity, "draft", body.kind, result)
+        return result
+
     if body.auth.mode not in AUTH_MODES:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -3128,4 +3285,91 @@ def test_saved_catalog_connection(
         # there is no workspace yet to annotate.
         _record_server_identity(name, result["server_flavour"], result.get("server_version"))
     _audit_test(identity, name, binding.kind, result)
+    return result
+
+
+@router.post("/v1/workspaces/{name}/catalog/collections")
+def list_firestore_collections(
+    name: str,
+    body: CatalogTestRequest,
+    claims: Dict[str, Any] = Depends(require_bearer_token),
+) -> dict:
+    """Test UNSAVED settings for a Firestore-bound workspace and list its collections.
+
+    What the editor's collection picker is filled from, and its Test button: the
+    result is the 2.4 object plus `collections`, every top-level collection id
+    in the database the body names, unfiltered.
+
+    Owner-only, and only on a workspace already bound to Firestore, because of
+    what ambient means here: control's own identity listing a project the
+    caller names. On the open draft route that would hand every account member
+    the collection names of every database control can read, ours included.
+    Here it is held by someone who could already point this workspace at that
+    project and query it, so it grants nothing new.
+
+    The credential: a secret in the body is used for this one probe and never
+    stored. A stored-mode body with NO secret uses the saved one - an edit that
+    is only changing the project or the collections must not need the key
+    pasted again just to see the list.
+    """
+    identity, _ = extract_identity_and_scopes_from_claims(claims)
+    ws = _get_workspace_or_404(_get_firestore_client(), name)
+    _require_workspace_owner(ws, identity, name)
+    _check_rate_limit(identity)
+
+    binding = _binding_lib().read_catalog_binding(_catalogs_db(), name)
+    if binding is None or binding.kind != "firestore" or body.kind != "firestore":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="collections are listed only for a workspace bound to Firestore",
+        )
+    if body.auth.mode not in AUTH_MODES_BY_KIND["firestore"]:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"unknown auth mode {body.auth.mode!r}, must be one of "
+            f"{sorted(AUTH_MODES_BY_KIND['firestore'])}",
+        )
+    if not isinstance(body.config.get("project"), str) or not body.config.get("project"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="a Firestore connection needs `project`",
+        )
+
+    config = dict(body.config)
+    # Never from the body's config: a credential arrives as `auth.secret` or
+    # not at all, so the plain-text settings cannot smuggle one past the rules.
+    config.pop("credentials", None)
+    if body.auth.mode == "stored":
+        if body.auth.secret:
+            config["credentials"] = body.auth.secret
+        elif binding.auth_mode == "stored" and binding.ciphertext:
+            try:
+                plaintext = _kms_lib().decrypt_secret(binding.ciphertext, binding.kms_key)
+            except HTTPException:
+                raise
+            except Exception:
+                result = {
+                    "ok": False,
+                    "error_code": "auth_failed",
+                    "upstream_status": None,
+                    "latency_ms": 0,
+                    "conclusive": True,
+                }
+                _audit_test(identity, name, "firestore", result)
+                return result
+            config["credentials"] = plaintext.decode("utf-8")
+        else:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="auth mode 'stored' needs a `secret` - this workspace has none saved",
+            )
+    elif body.auth.secret is not None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="auth mode 'ambient' must not carry a secret - ambient means the "
+            "engine's own identity",
+        )
+
+    result = _probe_firestore(config, body.auth.mode)
+    _audit_test(identity, name, "firestore", result)
     return result
