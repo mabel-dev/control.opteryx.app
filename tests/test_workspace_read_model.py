@@ -95,32 +95,31 @@ def test_a_grant_on_one_workspace_does_not_confer_access_to_another(db):
     assert access.can_read_workspace(db, "landing", "ginny") is False
 
 
-def test_the_policy_list_is_scoped_by_the_caller_not_by_read_capable(db):
-    """`read_capable` matches on principal and role and NEVER compares the
-    policy's pattern to `name`.
+def test_a_foreign_policy_confers_nothing_even_handed_over_directly(db):
+    """`read_capable` now asks `opteryx_access.workspace_roles`, which counts a
+    grant only when its pattern names THIS workspace.
 
-    That is safe only because every caller feeds it `policies_for(db, name)`,
-    which reads that one workspace's own subcollection. Pinned explicitly so
-    the invariant is written down where a future caller tempted to pass a
-    pre-fetched, cross-workspace policy list will trip over it: handed a
-    foreign policy directly, the function says yes.
+    It used to match on principal and role alone and never compare the
+    policy's pattern to `name` - safe only because every caller fed it
+    `policies_for(db, name)`, and this test pinned that a foreign policy handed
+    over directly was a yes. The library closes that by construction, so the
+    isolation no longer rests on which subcollection a caller happened to read.
     """
     from opteryx_access import Policy
 
     foreign = Policy(
         principal="ginny",
         role="reader",
-        pattern="somewhere-else.*",
+        pattern="somewhere_else.*",
         policy_id="p1",
-        workspace="somewhere-else",
+        workspace="somewhere_else",
     )
 
-    # Called directly with an unscoped list, it cannot tell -- it has no
-    # pattern check to catch this.
-    assert access.read_capable([foreign], "ichnos", "ginny") is True
+    assert access.read_capable([foreign], "ichnos", "ginny") is False
+    assert access.read_capable([foreign], "somewhere_else", "ginny") is True
 
-    # Reached the supported way, through the store, it is correctly False:
-    # nothing is stored under `ichnos`.
+    # Reached the supported way, through the store, it is False too: nothing
+    # is stored under `ichnos`.
     assert access.can_read_workspace(db, "ichnos", "ginny") is False
 
 
@@ -203,12 +202,40 @@ def test_personal_is_visible_to_every_authenticated_identity(db):
     assert access.can_read_workspace(db, "personal", "ginny") is True
 
 
-def test_an_unauthenticated_identity_sees_public_but_not_personal(db):
-    """With no identity there is no `personal.<identity>.*` grant, so the
-    `IMPLICIT_WORKSPACES` guard is what answers -- and it answers no. `public`
-    still resolves, from the implicit reader grant that needs no identity."""
-    assert access.read_capable([], "public", None) is True
+def test_an_unauthenticated_identity_is_answered_by_the_library(db):
+    """With no identity there is no `personal.<identity>.*` grant, so
+    `personal` answers no. What an anonymous session reads elsewhere is
+    opteryx-access's to say: `demo` (the one workspace readable without
+    signing in), `public` only for the library's transitional anonymous
+    collections, and never `samples`. Asserted against the library rather
+    than as literals, so this follows it when the transitional grants go."""
+    from opteryx_access import implicitly_readable_workspaces
+
+    anonymous = implicitly_readable_workspaces(None)
     assert access.read_capable([], "personal", None) is False
+    assert access.read_capable([], "demo", None) is True
+    assert access.read_capable([], "samples", None) is False
+    assert access.read_capable([], "public", None) is ("public" in anonymous)
+
+
+@pytest.mark.parametrize("workspace", ["public", "samples", "demo"])
+def test_every_signed_in_identity_sees_the_shared_reserved_workspaces(db, workspace):
+    """`public` and `samples` are readable by every signed-in identity and
+    `demo` by everyone, all through implicit grants and with no policy. This
+    service used to know only about `public`; it now asks the library."""
+    assert access.can_read_workspace(db, workspace, "a-stranger") is True
+
+
+def test_a_planted_policy_on_a_reserved_workspace_confers_nothing(db):
+    """`read_capable` hands no stored policy to the library for a reserved
+    workspace, matching `can_perform_action`'s rule that one is decided by
+    implicit grants alone (`workspace_roles` does not apply that cap itself).
+    A wildcard-principal reader policy planted under `samples` would otherwise
+    open it to an anonymous session, which the library does not."""
+    from opteryx_access import Policy
+
+    planted = Policy(principal="*", role="reader", pattern="samples.*")
+    assert access.read_capable([planted], "samples", None) is False
 
 
 # --------------------------------------------------------------------------

@@ -552,6 +552,33 @@ def test_create_refuses_a_name_reserved_in_the_catalog(db, as_identity, catalog_
     }
 
 
+@pytest.mark.parametrize("name", ["demo", "samples", "my-team", "1st_workspace"])
+def test_create_refuses_a_name_genesis_could_not_grant_before_writing_anything(
+    db, as_identity, catalog_registry, name
+):
+    """Genesis refuses a workspace opteryx-access will not issue a policy over -
+    a reserved one (`demo`, `samples`, unheld here so the reservation document
+    is not what stops it) or a name that is not a usable pattern segment. By
+    the time genesis runs, the namespace and the billing record have landed,
+    so the same refusal is asked first and leaves nothing behind.
+    """
+    _seed_account(db)
+    _seed_member(db, "acct1", "admin1")
+    as_identity("admin1")
+
+    with patch(GENESIS) as mock_genesis:
+        r = client.put(
+            f"/v1/workspaces/{name}",
+            json={"billing_account": "acct1", "members": [{"identity": "admin1", "role": "owner"}]},
+            headers={"Authorization": "Bearer t"},
+        )
+
+    assert r.status_code == 400
+    mock_genesis.assert_not_called()
+    assert f"workspaces/{name}" not in db._store
+    assert name not in catalog_registry
+
+
 def test_create_refuses_a_name_claimed_by_another_billing_account(db, as_identity, catalog_registry):
     """The namespace claim is what makes a name taken across accounts, and it
     is readable before anything is written, so the refusal costs no grants."""

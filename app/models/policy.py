@@ -1,7 +1,7 @@
 """Policy models for the service."""
 
-import fnmatch
-
+from opteryx_access import InvalidPatternError
+from opteryx_access import validate_pattern
 from pydantic import BaseModel
 from pydantic import Field
 
@@ -63,51 +63,36 @@ def validate_wildcard_rule(principal: str, pattern: str) -> None:
         )
 
 
-# Workspaces that are never grantable through a policy: access to them is decided
-# by a mechanism other than the access-policy documents this service manages.
-_RESERVED_WORKSPACES = ("public", "personal")
-
-# Synthetic per-workspace collection that odata.opteryx generates on the fly for
-# whoever already has access to that workspace (see is_virtual_information_schema
-# in odata.opteryx). It has no real catalog entry of its own, so it can't be
-# granted as an independent resource.
-_INFORMATION_SCHEMA_COLLECTION = "information_schema"
-
-
 def validate_pattern_does_not_target_reserved_resource(pattern: str) -> None:
-    """Reject patterns that grant access to a reserved, non-grantable resource.
+    """Reject a pattern opteryx-access would refuse to issue a policy over.
 
-    - "public.*": public-workspace access is curated via a hardcoded anonymous
-      allowlist (odata.opteryx's ANONYMOUS_EXEMPT_PAIRS), not ad-hoc policies.
-    - "personal.*": odata.opteryx hardcodes every personal dataset as owner-only
-      regardless of policy documents, so a grant here would be misleading at
-      best -- it lets someone believe they've shared access that was never used.
-    - "*.information_schema.*": a synthetic per-workspace view, not a real
-      catalog entry -- see _INFORMATION_SCHEMA_COLLECTION above.
+    A thin adapter, not a rule of this service's own. Which workspaces are
+    reserved (`opteryx_access.RESERVED_WORKSPACES`: public, personal, samples
+    and demo, each decided by the library's implicit grants and never by a
+    policy document), that a workspace segment must be literal (so `*`, `pub*`
+    and `d?mo` cannot route around the reservation), and that the synthetic
+    per-workspace `information_schema` collection is not grantable on its own
+    are all `opteryx_access.validate_pattern`'s to decide. This service kept
+    its own copy of that list, and it drifted -- it never learned `samples`,
+    and would not have learned `demo` -- so the copy is gone.
 
-    A workspace segment that merely *could* match one of these via a wildcard
-    (e.g. "*" or "pub*") is rejected too, not just an exact "public"/"personal" --
-    otherwise the restriction is trivial to route around.
+    It also brings the library's SHAPE rules with it: a segment must be `*` or
+    a name starting with a letter and using only letters, digits and
+    underscores. That is the same check `GRANT` applies to every later policy
+    on the workspace, so a genesis grant the SQL surface could never have
+    written is refused here rather than stored.
+
+    The library raises `InvalidPatternError`, which is not a `ValueError`; it
+    is re-raised as one so the routes that turn a `ValueError` into a 400 keep
+    doing so.
 
     Raises:
-        ValueError: if the pattern targets a reserved resource.
+        ValueError: if opteryx-access refuses the pattern, with its message.
     """
-    parts = pattern.split(".", 2)
-    workspace = parts[0] if parts else ""
-    collection = parts[1] if len(parts) > 1 else None
-
-    for reserved in _RESERVED_WORKSPACES:
-        if workspace and fnmatch.fnmatch(reserved, workspace):
-            raise ValueError(
-                f"pattern {pattern!r} is not allowed: the {reserved!r} workspace cannot be "
-                "granted through a policy"
-            )
-
-    if collection == _INFORMATION_SCHEMA_COLLECTION:
-        raise ValueError(
-            f"pattern {pattern!r} is not allowed: {_INFORMATION_SCHEMA_COLLECTION!r} is a "
-            "synthetic per-workspace resource and cannot be granted independently"
-        )
+    try:
+        validate_pattern(pattern)
+    except InvalidPatternError as exc:
+        raise ValueError(str(exc)) from exc
 
 
 class GenesisGrant(BaseModel):

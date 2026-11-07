@@ -126,8 +126,9 @@ router = APIRouter(tags=["Workspace Catalog"])
 # `validate_pattern` refuses to write a policy naming one - so their
 # `$policies/access` collection is empty BY CONSTRUCTION and every
 # grant-reading authority check answers "no" for every caller, forever. Their
-# real permissions are the hardcoded ones in `implicit_grants`: everyone reads
-# `public.*`, and each identity owns its own `personal.<identity>.*`.
+# real permissions are the library's `implicit_grants`: every signed-in
+# identity reads `public` and `samples`, every session reads `demo`, and each
+# identity owns its own `personal.<identity>.*`.
 #
 # They are also Opteryx storage and cannot be anything else - binding one to an
 # external catalog is not a thing the product offers - so "what backs this

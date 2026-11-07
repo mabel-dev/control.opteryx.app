@@ -56,14 +56,19 @@ PROPERTIES_DOC = "$properties"
 RESERVATIONS: dict[str, dict] = {
     "non_grantable": {
         # A customer holding one of these would own a name whose grants can
-        # never be written. policy.opteryx enforces the same two in
-        # `_RESERVED_WORKSPACES` (app/models/policy.py) — the two lists must
-        # not drift apart.
+        # never be written. The list that decides that is
+        # `opteryx_access.RESERVED_WORKSPACES` - `validate_pattern` refuses a
+        # policy over any of them, and their access is the library's implicit
+        # grants - so this group must name exactly those workspaces. It is
+        # spelled out rather than imported so a dry run reads as the list it
+        # will write; `test_non_grantable_reservations_match_the_library`
+        # holds the two together.
         "reason": (
-            "access to it is decided outside access policies, so a grant on it can never "
-            "be written (policy.opteryx _RESERVED_WORKSPACES)"
+            "access to it is decided by opteryx-access's implicit grants, not access "
+            "policies, so a grant on it can never be written "
+            "(opteryx_access.RESERVED_WORKSPACES)"
         ),
-        "names": ("public", "personal"),
+        "names": ("public", "personal", "samples", "demo"),
     },
     "system_owned": {
         # Existing in the *catalog* is not the same as having a document here,
@@ -100,7 +105,6 @@ RESERVATIONS: dict[str, dict] = {
             "agent",
             "authenticate",
             "control",
-            "demo",
             "docs",
             "flight",
             "jobs",
@@ -114,12 +118,13 @@ RESERVATIONS: dict[str, dict] = {
         ),
     },
     "impersonation": {
-        # The category worth being liberal about: `public.*` datasets are
-        # readable anonymously, so a dataset under a convincingly official
-        # workspace reaches people with no relationship to its owner.
+        # The category worth being liberal about: a workspace can be shared
+        # with every signed-in user, so a dataset under a convincingly
+        # official workspace reaches people with no relationship to its owner.
         "reason": (
-            "it reads as first-party, and public datasets are anonymously readable, so a "
-            "tenant holding it could publish data that appears to come from us"
+            "it reads as first-party, and a tenant can share a workspace with every "
+            "signed-in user, so one holding it could publish data that appears to come "
+            "from us"
         ),
         "names": (
             "admin",
@@ -179,7 +184,6 @@ RESERVATIONS: dict[str, dict] = {
             "example",
             "examples",
             "sample",
-            "samples",
             "sandbox",
             "playground",
             "tutorial",
@@ -222,12 +226,24 @@ RESERVATIONS: dict[str, dict] = {
 # Names whose reason is more specific than their group's.
 REASONS: dict[str, str] = {
     "public": (
-        "public-workspace access is curated through odata.opteryx's anonymous allowlist, "
-        "not through access policies, so a grant on it can never be written"
+        "it is the platform's curated open data, readable by every signed-in identity "
+        "through opteryx-access's implicit grants rather than through access policies, so "
+        "a grant on it can never be written"
     ),
     "personal": (
-        "every personal dataset is hardcoded owner-only regardless of policy documents, "
-        "so a grant on it would be misleading rather than effective"
+        "every personal dataset is owner-only through opteryx-access's implicit grants "
+        "regardless of policy documents, so a grant on it would be misleading rather than "
+        "effective"
+    ),
+    "samples": (
+        "it holds the platform's sample datasets, readable by every signed-in identity "
+        "through opteryx-access's implicit grants rather than through access policies, so "
+        "a grant on it can never be written"
+    ),
+    "demo": (
+        "it is the one workspace readable without signing in - opteryx-access grants every "
+        "session, anonymous or not, read on it - so it is the platform's to fill, and a "
+        "grant on it can never be written"
     ),
     "opteryx": (
         "it is the house billing account and the ops namespace it owns, including "
@@ -242,7 +258,7 @@ REASONS: dict[str, str] = {
     "ops": "it is the collection holding system data under the house workspace (opteryx.ops.*)",
     "security": (
         "it reads as first-party on a subject where being impersonated is most damaging, "
-        "and public datasets are anonymously readable"
+        "and data under it would be taken as an advisory from us"
     ),
 }
 

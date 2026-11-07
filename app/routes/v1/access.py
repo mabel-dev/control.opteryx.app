@@ -234,44 +234,49 @@ def read_capable(policies, name: str, identity: str) -> bool:
     Neither is what "may this caller look at this" means, and using one of them
     to gate a read refuses every reader the workspace has.
 
-    DECIDED BY `opteryx_access` where it can be: which roles may READ is
-    `action_allowed_for_role`, and what everyone implicitly holds is
-    `implicit_grants` - the same declarations the engine enforces with.
-
-    The implicit pass comes first and is the whole answer for
-    `IMPLICIT_WORKSPACES`. It matches the FIRST SEGMENT of the implicit
-    pattern, which is what makes `personal` work: every identity holds owner on
+    DECIDED BY `opteryx_access`: `workspace_roles` is every role the identity
+    holds anywhere in the workspace - its implicit grants first, then the
+    issued ones handed to it - and `action_allowed_for_role` is which of those
+    may READ. The same declarations the engine enforces with, so this service
+    holds no list of its own of who implicitly reads what (`public` and
+    `samples` for every signed-in identity, `demo` for everyone, each identity
+    its own `personal.<identity>`). Matching on the workspace segment is what
+    makes `personal` work: every identity holds owner on
     `personal.<identity>.*` and never on `personal.*`, so a check for the
     latter is unanswerable by design.
 
-    An issued grant qualifies wherever in the workspace it points: a reader
-    granted `ws.coll.*` sees `ws`. A wildcard-principal grant counts, because a
-    human's token carries wildcard grants and the tree shows them the
-    workspace.
+    What stays here is only which stored POLICIES are this identity's: its
+    own, plus any wildcard-principal policy, because a human's token carries
+    wildcard grants and the tree shows them the workspace. An issued grant
+    qualifies wherever in the workspace it points: a reader granted
+    `ws.coll.*` sees `ws`.
+
+    No issued policy is consulted for an `IMPLICIT_WORKSPACES` name, matching
+    `can_perform_action`'s rule that a reserved workspace is decided by
+    implicit grants alone: `workspace_roles` does not apply that cap itself,
+    and a policy over one could only be one written before the name was
+    reserved, or straight into the store.
 
     Takes policies rather than reading them, so a caller testing N principals
     against one workspace pays for one read.
     """
     from opteryx_access import action_allowed_for_role
-    from opteryx_access import implicit_grants
+    from opteryx_access import workspace_roles
     from opteryx_access.patterns import normalize
 
-    for implicit in implicit_grants(identity):
-        if implicit.pattern.split(".", 1)[0] == name and action_allowed_for_role(
-            implicit.role, "READ"
-        ):
-            return True
+    issued = []
+    if name not in IMPLICIT_WORKSPACES:
+        me = normalize(identity)
+        issued = [
+            policy.as_grant()
+            for policy in policies
+            if normalize(policy.principal) in (me, WILDCARD_PRINCIPAL)
+        ]
 
-    if name in IMPLICIT_WORKSPACES:
-        return False
-
-    me = normalize(identity)
-    for policy in policies:
-        if normalize(policy.principal) in (me, "*") and action_allowed_for_role(
-            policy.role, "READ"
-        ):
-            return True
-    return False
+    return any(
+        action_allowed_for_role(role, "READ")
+        for role in workspace_roles(name, identity, issued)
+    )
 
 
 def policies_for(db, name: str):

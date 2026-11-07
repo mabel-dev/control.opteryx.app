@@ -8,6 +8,8 @@ with the policy CRUD endpoints -- that surface is SQL now (`GRANT`/`REVOKE`/
 """
 
 import pytest
+from opteryx_access import RESERVED_WORKSPACES
+from opteryx_access import InvalidPatternError
 
 from app.models.policy import validate_pattern_does_not_target_reserved_resource
 from app.models.policy import validate_wildcard_rule
@@ -32,6 +34,10 @@ def test_named_principal_may_use_a_wildcard_pattern():
 
 
 # --- validate_pattern_does_not_target_reserved_resource ----------------------
+#
+# A thin adapter over `opteryx_access.validate_pattern`: the rules are the
+# library's, and what this service owns is only that a refusal surfaces as the
+# `ValueError` its routes turn into a 400.
 
 
 @pytest.mark.parametrize(
@@ -41,7 +47,16 @@ def test_named_principal_may_use_a_wildcard_pattern():
         "public.security",
         "personal.*",
         "personal.alice.dataset",
+        # Reserved by the library but never by this service's old local copy,
+        # which had drifted to ("public", "personal").
+        "samples.*",
+        "samples.tpch_sf1.lineitem",
+        "demo.*",
+        "demo.planets",
+        # A non-literal workspace segment could route around the reservation.
         "*.*",
+        "pub*.*",
+        "d?mo.*",
         "*.information_schema.*",
         "analytics.information_schema.tables",
     ],
@@ -51,9 +66,45 @@ def test_reserved_patterns_are_rejected(pattern):
         validate_pattern_does_not_target_reserved_resource(pattern)
 
 
+@pytest.mark.parametrize("workspace", RESERVED_WORKSPACES)
+def test_every_library_reserved_workspace_is_rejected(workspace):
+    # Pinned to the library's tuple rather than a transcription, so a
+    # workspace the library reserves later is refused here without an edit.
+    with pytest.raises(ValueError):
+        validate_pattern_does_not_target_reserved_resource(f"{workspace}.*")
+
+
+def test_refusal_is_the_librarys_and_keeps_its_message():
+    with pytest.raises(ValueError) as caught:
+        validate_pattern_does_not_target_reserved_resource("demo.*")
+    assert isinstance(caught.value.__cause__, InvalidPatternError)
+    assert "'demo'" in str(caught.value)
+
+
 @pytest.mark.parametrize("pattern", ["analytics.*", "analytics.sales.revenue", "opteryx.ops.billing"])
 def test_ordinary_patterns_are_allowed(pattern):
     validate_pattern_does_not_target_reserved_resource(pattern)  # no raise
+
+
+def test_non_grantable_reservations_match_the_library():
+    # scripts/reserve_workspace_names.py holds every name a customer must never
+    # own because no grant on it can be written. That is exactly the library's
+    # reserved set; the script's copy is spelled out for readability, and this
+    # is what stops it drifting the way the old `_RESERVED_WORKSPACES` did.
+    import importlib.util
+    import pathlib
+
+    path = pathlib.Path(__file__).resolve().parents[1] / "scripts" / "reserve_workspace_names.py"
+    spec = importlib.util.spec_from_file_location("reserve_workspace_names", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    assert set(module.RESERVATIONS["non_grantable"]["names"]) == set(RESERVED_WORKSPACES)
+    statuses = module._resolved()  # also rejects a name listed in two groups
+    for workspace in RESERVED_WORKSPACES:
+        assert workspace in module.REASONS, workspace
+    assert "anonymous" not in module.REASONS["public"]
+    assert "without signing in" in statuses["demo"]
 
 
 # --- _lookup_user_record ------------------------------------------------------
