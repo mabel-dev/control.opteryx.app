@@ -10,14 +10,14 @@ requires-python = '>=3.14'
 dependencies = [
     "brotli-asgi==1.7.0",
     "cryptography==50.0.2",
-    "dnspython==2.9.1",
-    "fastapi==0.162.0",
+    "dnspython==2.9.2",
+    "fastapi==0.162.2",
     "google-cloud-firestore==2.34.1",
-    "google-cloud-secret-manager==2.31.0",
+    "google-cloud-secret-manager==2.32.0",
     "opteryx-catalog[kms]>=0.4.168",
     "opteryx-shared-services[web,storage,secrets]>=0.2.3",
-    "opteryx-core>=0.9.181",
-    "opteryx-access>=0.2.16",
+    "opteryx-core>=0.9.195",
+    "opteryx-access>=0.2.18",
     "opteryx-iceberg>=0.1.23",
     "python-jose[cryptography]==3.5.0",
     "python-multipart==0.0.33",
@@ -30,7 +30,7 @@ dependencies = [
     # %28default%29 and every gRPC read fails with INVALID_ARGUMENT
     # "Invalid database id %28default%29". Named databases are unaffected.
     # Remove the cap once upstream ships a fixed release.
-    "google-api-core<2.43.2",
+    "google-api-core<2.44.0",
 ]
 
 [project.optional-dependencies]
