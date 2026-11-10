@@ -376,7 +376,7 @@ is not penalised:
 |---|---|---|---|
 | `query_execution` | 100 per day | 500 per day | daily total |
 | `data_storage` | 5 GB threshold | 25 GB threshold | **per hourly sample** |
-| `data_processed` | 0.167 GB per day | 0.835 GB per day | daily total |
+| `data_processed` | 1 GB per day | 5 GB per day | daily total |
 
 Allowances above are a change of *shape*. `data_processed` is also a change of
 *price* — see [Prices](#prices-and-what-each-meter-is-for). Query and storage
@@ -418,7 +418,7 @@ match. See Migration.
 
 Queries and queried data are **flows**: a quantity consumed over a period, so a
 daily allowance is a quota in the same unit the meter counts. 100 queries a
-day; 0.167 GB of scanned data a day. `included_units` and `unit` agree.
+day; 1 GB of scanned data a day. `included_units` and `unit` agree.
 
 Storage is a **stock**: an amount held, not consumed. The meter counts
 GB-hours, but the allowance customers are sold is 5 GB *held at any time*.
@@ -643,7 +643,13 @@ cheap to revisit now and expensive later.
   `_gbp`-suffixed and single-currency. The column costs nothing now and is a
   migration of every historical row later.
 
-- **The daily queried-data allowance is 0.167 GB**, from a fixed 30-day month
+- **The daily queried-data allowance is 1 GB** (5 GB on a billing account),
+  raised on 2026-11-10 from 0.167 GB: at 0.167 GB a free user could not run
+  one ordinary query against the sample datasets. Published as
+  `1 GB a day (about 30 GB a month)`. The reasoning below was written for the
+  original figure and still holds for the shape of the rule — a fixed daily
+  number, the monthly one an approximation of it.
+- *(Original, superseded figure.)* **The daily queried-data allowance is 0.167 GB**, from a fixed 30-day month
   (`5 GB ÷ 30`), rounded up. Not `÷ actual days in month`: that preserves the
   5 GB monthly total exactly but makes the daily figure different in February,
   April and May, which is harder to publish, explain and assert. The fixed
@@ -667,7 +673,7 @@ allowance differs.
 |---|---|---|---|---|---|
 | `query_execution` | 100 | query | daily_total | £0.0001 | query |
 | `data_storage` | 5 | gigabyte | **per_sample** | £0.00003 | gigabyte_hour |
-| `data_processed` | 0.167 | gigabyte | daily_total | £0.004 | gigabyte |
+| `data_processed` | 1 | gigabyte | daily_total | £0.004 | gigabyte |
 
 `standard-account` (billing configured, `on_exceed = 'bill'`):
 
@@ -675,7 +681,7 @@ allowance differs.
 |---|---|---|---|---|---|
 | `query_execution` | 500 | query | daily_total | £0.0001 | query |
 | `data_storage` | 25 | gigabyte | **per_sample** | £0.00003 | gigabyte_hour |
-| `data_processed` | 0.835 | gigabyte | daily_total | £0.004 | gigabyte |
+| `data_processed` | 5 | gigabyte | daily_total | £0.004 | gigabyte |
 
 (£0.10 per 1000 queries expressed per query — a lever, not cost recovery, see
 [Prices](#query_execution-at-010-per-1000-is-a-lever-not-a-cost). Whether the
