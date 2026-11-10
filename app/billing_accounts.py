@@ -6,11 +6,26 @@ module only provides refs and doc-shape constructors - the actual
 separate work (BILL-2/3/4 in docs/design/implementation-tickets.md).
 """
 
-import datetime
 import time
 from typing import Any
 from typing import Iterable
 from typing import Optional
+
+# The rules every query front door enforces live in the shared package, so
+# control, jobs, flight and odata cannot disagree about an account. control owns
+# the account document and what its fields mean; these are re-exported here so
+# the rest of this service keeps importing them from `app.billing_accounts`.
+from opteryx_shared_services.billing.block import BLOCK_PAYMENT_FAILED  # noqa: F401
+from opteryx_shared_services.billing.block import BLOCK_SPEND_CAP  # noqa: F401
+from opteryx_shared_services.billing.block import billing_block_reason  # noqa: F401
+from opteryx_shared_services.billing.block import billing_period  # noqa: F401
+from opteryx_shared_services.billing.plans import HOUSE_ACCOUNT_ID  # noqa: F401
+from opteryx_shared_services.billing.plans import PLAN_FREE
+from opteryx_shared_services.billing.plans import PLAN_HOUSE
+from opteryx_shared_services.billing.plans import PLAN_PAYG
+from opteryx_shared_services.billing.plans import PLAN_PREPAID
+from opteryx_shared_services.billing.plans import PLANS  # noqa: F401
+from opteryx_shared_services.billing.plans import effective_plan  # noqa: F401
 
 ACCOUNTS_COLLECTION = "billing_accounts"
 MEMBERS_SUBCOLLECTION = "members"
@@ -44,9 +59,6 @@ INVOICE_NOTHING_DUE = "nothing_due"
 #: rolls over or the cap is raised.
 SPEND_ALERT_THRESHOLDS = (50, 90, 100)
 
-BLOCK_PAYMENT_FAILED = "payment_failed"
-BLOCK_SPEND_CAP = "spend_cap_reached"
-
 DEFAULT_MEMBER_MIN_AGE_MS = 24 * 60 * 60 * 1000  # 24h, see api-v2.md's age gate
 INVITE_TTL_MS = 7 * 24 * 60 * 60 * 1000  # 7 days, see api-v2.md's Members section
 
@@ -56,28 +68,16 @@ INVITE_TTL_MS = 7 * 24 * 60 * 60 * 1000  # 7 days, see api-v2.md's Members secti
 # including `house` (opteryx-core's `write_billing_event` has no exemption
 # path, and shouldn't gain one: house usage still needs to be visible). What
 # the plan decides is whether *limits* are enforced, and who gets charged.
-PLAN_FREE = "free"
-PLAN_PREPAID = "prepaid"
-PLAN_PAYG = "payg"
-PLAN_HOUSE = "house"
-
-PLANS = (PLAN_FREE, PLAN_PREPAID, PLAN_PAYG, PLAN_HOUSE)
+# The plan names and `effective_plan` are imported above from the shared package.
 
 #: Plans whose usage is capped. The complement (`payg`, `house`) is uncapped.
 LIMITED_PLANS = frozenset({PLAN_FREE, PLAN_PREPAID})
 
-#: The house account: internal queries, system tasks, and any usage that
-#: arrives without an identified billing account. Must match opteryx-core's
-#: `opteryx.managers.billing.DEFAULT_BILLING_ACCOUNT` - that constant is the
-#: fallback `billing_account` stamped onto unattributed billing events, so the
-#: house account document uses it as its Firestore document ID rather than an
-#: auto-generated one.
-#:
-#: The document already exists, on `plan: "house"`. It was not created through
-#: `POST /v1/accounts` (that allocates an auto-ID and starts on `free`), so it
-#: may predate fields `new_account_doc` writes - `effective_plan` resolves the
-#: house branch before touching `payment_method` for exactly that reason.
-HOUSE_ACCOUNT_ID = "opteryx"
+#: The house account's id (`HOUSE_ACCOUNT_ID`, from the shared package) is
+#: opteryx-core's `DEFAULT_BILLING_ACCOUNT`. Its document already exists, on
+#: `plan: "house"`; it was not created through `POST /v1/accounts`, so it may
+#: predate fields `new_account_doc` writes - `effective_plan` resolves the house
+#: branch before touching `payment_method` for exactly that reason.
 
 
 # Roles on a member row. The first two are people; the third is not, and is
@@ -123,72 +123,6 @@ def plan_is_limited(plan: str) -> bool:
     alternative is handing out uncapped usage on a typo'd or absent field.
     """
     return plan not in (PLAN_PAYG, PLAN_HOUSE)
-
-
-def effective_plan(account_id: Optional[str], account: Optional[dict]) -> str:
-    """Resolve the plan actually in force for a caller.
-
-    The `plan` field on the account document is *intent*; this is what's
-    enforced. They differ because two of the transitions are driven by state
-    outside that field:
-
-    - **No billing account at all** (`account_id is None`, the common day-0
-      state per api-v2.md's free-plan default) resolves to `free`.
-    - **No payment method attached** resolves to `free`, whatever `plan`
-      says. This applies to `prepaid` too, not just `payg`: detaching the
-      card drops the account back to free-tier limits regardless of any
-      remaining credit balance.
-    - **`house` is reserved to the house account.** `plan: "house"` on any
-      other document is ignored and resolved normally, so an errant write to
-      some other account's `plan` field can't mint uncapped usage. The house
-      account is exempt from the payment-method rule - it is never charged,
-      so it never has a card attached.
-    """
-    if account_id is None or account is None:
-        return PLAN_FREE
-
-    plan = account.get("plan")
-
-    if plan == PLAN_HOUSE:
-        return PLAN_HOUSE if account_id == HOUSE_ACCOUNT_ID else PLAN_FREE
-
-    if account.get("payment_method") is None:
-        return PLAN_FREE
-
-    return plan if plan in (PLAN_PREPAID, PLAN_PAYG) else PLAN_FREE
-
-
-def billing_period(now: Optional[datetime.datetime] = None) -> str:
-    """The `YYYYMM` billing period `now` falls in. UTC, matching `charges_daily`'s day boundary."""
-    now = now or datetime.datetime.now(datetime.timezone.utc)
-    return now.astimezone(datetime.timezone.utc).strftime("%Y%m")
-
-
-def billing_block_reason(
-    account_id: Optional[str], account: Optional[dict], now: Optional[datetime.datetime] = None
-) -> Optional[str]:
-    """Why queries billed to this account must be refused, or None to allow them.
-
-    The query front doors (jobs, odata, flight) carry vendored copies of this
-    function; this is the original. Keep them in step.
-
-    - `suspended` - Stripe exhausted its retries on an invoice, or it was marked
-      uncollectible. Cleared when the invoice is paid.
-    - The spending cap was reached this period. `cap_reached_period` names the
-      period it was reached in, so the block lifts by itself at rollover without
-      anything having to run at midnight.
-
-    The house account is never blocked, and a caller with no account document
-    (an identity billing to itself) has nothing here to block on.
-    """
-    if account_id is None or account is None or account_id == HOUSE_ACCOUNT_ID:
-        return None
-    if account.get("billing_status") == BILLING_STATUS_SUSPENDED:
-        return BLOCK_PAYMENT_FAILED
-    reached = account.get("cap_reached_period")
-    if reached and reached == billing_period(now):
-        return BLOCK_SPEND_CAP
-    return None
 
 
 def billing_status_from_invoices(invoices: Iterable[dict]) -> str:
