@@ -40,17 +40,15 @@ def test_removed_routes_are_gone():
     assert client.post("/v1/subscriptions", json={}).status_code == 404
 
 
-def test_invoices_list():
-    r = client.get("/v1/invoices")
-    assert r.status_code == 200
-    assert r.json() == []
+def test_unscoped_invoice_placeholders_are_gone():
+    """Invoices belong to an account: `/v1/accounts/{id}/invoices`."""
+    assert client.get("/v1/invoices").status_code == 404
+    assert client.get("/v1/invoices/foo123").status_code == 404
 
 
-def test_invoice_get():
-    r = client.get("/v1/invoices/foo123")
-    assert r.status_code == 200
-    j = r.json()
-    assert j.get("invoice_id") == "foo123"
+def test_stripe_webhook_is_mounted():
+    """Unsigned requests are refused, but the route exists - Stripe must be able to reach it."""
+    assert client.post("/v1/stripe/webhook", content=b"{}").status_code != 404
 
 
 if __name__ == "__main__":

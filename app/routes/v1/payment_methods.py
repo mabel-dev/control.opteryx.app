@@ -1,55 +1,24 @@
-"""Payment methods & payments endpoints - BILL-3.
+"""Payment methods: saving a card that can be charged later, without the customer present.
 
-Shapes and semantics per docs/design/api-v2.md's "Payment methods &
-payments" endpoint table and the `billing_accounts/{account_id}.payment_method`
-data model section: a single embedded `payment_method` field on the account
-doc (no subcollection - "one payment method at a time"), replaced wholesale
-on re-attach.
+A card is saved in two steps so it carries the customer's consent to off-session
+charges (required for UK and EU cards under strong customer authentication):
 
-billing.opteryx never touches raw card data (PCI scope) - the client
-tokenizes a card into a Stripe `PaymentMethod` id via Stripe.js/Elements
-client-side, and only that opaque id (plus the display fields Stripe's API
-already handed the client - `brand`/`last4`) ever reaches this service.
+1. `POST /v1/accounts/{id}/setup-intents` makes sure the account has a Stripe
+   Customer and returns a SetupIntent client secret.
+2. The browser confirms that SetupIntent with Stripe.js (`confirmCardSetup`),
+   which runs any 3-D Secure challenge and attaches the card to the Customer.
+3. `POST /v1/accounts/{id}/payment-methods` with the resulting PaymentMethod id
+   records it and makes it the Customer's default for invoices.
 
-This is greenfield: no existing Stripe integration anywhere in this fleet to
-match conventions from. Judgment calls made here, to carry forward:
+This service never sees card data - only Stripe's opaque ids. The month's
+invoice is raised and charged by xb500's `issue_invoices`; Stripe's events about
+it arrive at `app/routes/v1/stripe_webhook.py`.
 
-- Real server-side Stripe SDK calls are used (not just trusting
-  client-supplied fields) - `stripe.PaymentMethod.retrieve()` to verify the
-  token is real before trusting it, `stripe.PaymentMethod.detach()` when
-  replacing/removing so the old method isn't orphaned on Stripe's side, and
-  a real `stripe.PaymentIntent.create(..., confirm=True)` for the ad hoc
-  charge endpoint - this moves real money, so a stubbed fake-success
-  response would be actively misleading.
-- Deliberately NOT building a Stripe Customer object / attaching the
-  payment method to a customer. That's the "full Stripe customer/subscription
-  system" this ticket explicitly warns against over-building - a
-  PaymentIntent can reference a PaymentMethod id directly for an immediate,
-  synchronous confirm without a Customer existing. `stripe_customer_id` on
-  the account doc (see billing_accounts.new_account_doc) is left for
-  whichever future ticket actually needs recurring/off-session billing.
-- Authorization: any *active* member (any role) of the account, not just
-  billing_admin - api-v2.md's accounts table explicitly restricts PATCH/
-  DELETE to billing_admin but says nothing of the sort for payment methods,
-  so this follows the narrower, explicitly-stated restriction rather than
-  inventing one.
-- The Stripe secret key is read from a plain `STRIPE_SECRET_KEY` env var,
-  not routed through app/secret_store.py. That module is purpose-built for
-  the JWT signing-key rotation scheme (date-keyed secret pairs, kid lookup,
-  public/private PEM shapes) - a structural mismatch for a single long-lived
-  opaque API key. A plain env var also matches how this same service already
-  reads other secrets-adjacent config (`AUTH_URL`/`JWT_ISSUER`/
-  `DATA_AUDIENCE` in app/auth/deps.py).
-
-Follows `app/routes/v1/accounts.py` (BILL-2)'s conventions: `Depends(require_bearer_token)`
-for auth, FastAPI's own `HTTPException`/`status` for errors, plain dict
-returns, Pydantic models only for request-body validation. Firestore access
-calls `_get_firestore_client()` directly inside each handler (not via a
-FastAPI `Depends`), so tests can monkeypatch
-`app.routes.v1.payment_methods._get_firestore_client` to inject a fake -
-see `tests/test_payment_methods_endpoints.py`, which reuses the shared
-`tests/fakes.py::FakeFirestore` double `tests/test_accounts_endpoints.py`
-introduced.
+Saving a card moves an account on `free` to `payg`: that is the act of choosing
+to be billed. Removing it does not move the plan back - `effective_plan` already
+treats a card-less account as free - so re-adding a card resumes billing without
+a second decision. Both are billing_admin-only, because both commit the account
+to being charged or stop it being chargeable.
 """
 
 import os
@@ -66,10 +35,19 @@ from pydantic import BaseModel
 
 from app.auth.deps import extract_identity_and_scopes_from_claims
 from app.auth.deps import require_bearer_token
+from app.billing_accounts import INVOICE_PAID
+from app.billing_accounts import INVOICE_PAST_DUE
+from app.billing_accounts import INVOICE_UNCOLLECTIBLE
+from app.billing_accounts import PLAN_FREE
+from app.billing_accounts import PLAN_PAYG
+from app.billing_accounts import ROLE_BILLING_ADMIN
 from app.billing_accounts import _account_ref
+from app.billing_accounts import _invoices_collection
 from app.billing_accounts import _member_ref
+from app.billing_accounts import identity_email
 from app.billing_accounts import member_is_person
 from app.billing_accounts import new_payment_method
+from app.billing_accounts import refresh_billing_status
 from app.core import _get_firestore_client
 from opteryx_shared_services.config import get_config
 from opteryx_shared_services.logging import get_logger
@@ -82,24 +60,14 @@ router = APIRouter(tags=["Payment Methods"])
 class AttachPaymentMethodRequest(BaseModel):
     """Body for POST /v1/accounts/{id}/payment-methods.
 
-    `brand`/`last4` are display-only fields Stripe's API already returned to
-    the client when the PaymentMethod was created via Stripe.js/Elements -
-    passed along here rather than this service re-deriving them, though the
-    id itself is independently verified server-side (see attach_payment_method).
+    Brand and last four are read back from Stripe rather than taken from the
+    body. The two optional fields are accepted only so an older Studio build
+    does not fail validation.
     """
 
     stripe_payment_method_id: str
-    brand: str
-    last4: str
-
-
-class CreatePaymentRequest(BaseModel):
-    """Body for POST /v1/accounts/{id}/payments. `amount` is in the smallest
-    currency unit (cents for USD), matching Stripe's own convention."""
-
-    amount: int
-    currency: str = "usd"
-    description: Optional[str] = None
+    brand: Optional[str] = None
+    last4: Optional[str] = None
 
 
 def _configure_stripe():
@@ -118,6 +86,15 @@ def _configure_stripe():
     return stripe
 
 
+def as_dict(obj) -> dict:
+    """A Stripe response as a plain dict. Since stripe-python 8 they are not dicts, and `.get` raises."""
+    return obj.to_dict() if hasattr(obj, "to_dict") else dict(obj or {})
+
+
+def _db():
+    return _get_firestore_client(database=get_config("ACCOUNTS_FIRESTORE_DATABASE", "(default)"))
+
+
 def _get_account_or_404(db, account_id: str) -> Dict[str, Any]:
     snap = _account_ref(db, account_id).get()
     if not snap.exists:
@@ -125,21 +102,116 @@ def _get_account_or_404(db, account_id: str) -> Dict[str, Any]:
     return snap.to_dict() or {}
 
 
-def _require_active_member(db, account_id: str, identity: str) -> None:
-    """Any active member (any role) may manage the account's payment method.
-
-    api-v2.md doesn't restrict payment-method management to billing_admins
-    the way it restricts account PATCH/DELETE, so this defaults to "any
-    active member" rather than inventing a stricter role check.
-
-    404, not 403, for a non-member - matching accounts.py's `get_account`:
-    an account another caller belongs to shouldn't be distinguishable from
-    one that doesn't exist.
-    """
-    member_snap = _member_ref(db, account_id, identity).get()
-    data = member_snap.to_dict() if member_snap.exists else None
+def _member(db, account_id: str, identity: str) -> Optional[dict]:
+    snap = _member_ref(db, account_id, identity).get()
+    data = snap.to_dict() if snap.exists else None
     if not data or data.get("status") != "active" or not member_is_person(data):
+        return None
+    return data
+
+
+def _require_active_member(db, account_id: str, identity: str) -> dict:
+    """404, not 403, for a non-member: an account someone else belongs to should
+    be indistinguishable from one that does not exist."""
+    member = _member(db, account_id, identity)
+    if member is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Account not found")
+    return member
+
+
+def _require_billing_admin(db, account_id: str, identity: str) -> None:
+    member = _require_active_member(db, account_id, identity)
+    if member.get("role") != ROLE_BILLING_ADMIN:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only a billing admin can change how this account pays",
+        )
+
+
+def _ensure_customer(sdk, db, account_id: str, account: dict, identity: str) -> str:
+    """The account's Stripe Customer id, creating the Customer on first use.
+
+    The idempotency key makes two concurrent first calls produce one Customer
+    rather than two, one of which would be orphaned.
+    """
+    existing = account.get("stripe_customer_id")
+    if existing:
+        return existing
+
+    email = account.get("billing_email") or identity_email(db, identity)
+    customer = sdk.Customer.create(
+        name=account.get("name") or account_id,
+        email=email,
+        metadata={"account_id": account_id},
+        idempotency_key=f"opteryx-customer-{account_id}",
+    )
+    _account_ref(db, account_id).update(
+        {"stripe_customer_id": customer["id"], "billing_email": email}
+    )
+    return customer["id"]
+
+
+@router.post("/v1/accounts/{account_id}/setup-intents", status_code=status.HTTP_201_CREATED)
+def create_setup_intent(
+    account_id: str,
+    claims: Dict[str, Any] = Depends(require_bearer_token),
+) -> dict:
+    """Start saving a card: a SetupIntent for the browser to confirm with Stripe.js."""
+    identity, _ = extract_identity_and_scopes_from_claims(claims)
+    db = _db()
+    account = _get_account_or_404(db, account_id)
+    _require_billing_admin(db, account_id, identity)
+
+    sdk = _configure_stripe()
+    try:
+        customer_id = _ensure_customer(sdk, db, account_id, account, identity)
+        intent = sdk.SetupIntent.create(
+            customer=customer_id,
+            usage="off_session",
+            payment_method_types=["card"],
+            metadata={"account_id": account_id},
+        )
+    except sdk.error.StripeError as exc:
+        logger.warning(f"create_setup_intent: Stripe refused for account {account_id}: {exc}")
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Stripe could not start saving a card: {exc.user_message or str(exc)}",
+        ) from exc
+
+    return {"client_secret": intent["client_secret"], "customer_id": customer_id}
+
+
+def _retry_unpaid_invoices(sdk, db, account_id: str, payment_method_id: str) -> int:
+    """Charge every unpaid invoice to the card just saved. Returns how many were paid.
+
+    Best-effort: a card that is declined again leaves the invoice where it was.
+    The webhook would mark a paid invoice anyway; marking it here too means the
+    page the customer is looking at shows the account restored straight away.
+    """
+    paid = 0
+    for snap in _invoices_collection(db, account_id).stream():
+        inv = snap.to_dict() or {}
+        if inv.get("status") not in (INVOICE_PAST_DUE, INVOICE_UNCOLLECTIBLE):
+            continue
+        stripe_id = inv.get("stripe_invoice_id")
+        if not stripe_id:
+            continue
+        try:
+            result = as_dict(
+                sdk.Invoice.pay(stripe_id, payment_method=payment_method_id, off_session=True)
+            )
+        except sdk.error.StripeError as exc:
+            logger.warning(f"retry of invoice {stripe_id} for account {account_id} failed: {exc}")
+            continue
+        if result.get("status") == "paid":
+            paid_at = (result.get("status_transitions") or {}).get("paid_at")
+            snap.reference.update(
+                {"status": INVOICE_PAID, "paid_at": paid_at * 1000 if paid_at else None}
+            )
+            paid += 1
+    if paid:
+        refresh_billing_status(db, account_id)
+    return paid
 
 
 @router.post("/v1/accounts/{account_id}/payment-methods", status_code=status.HTTP_200_OK)
@@ -148,49 +220,72 @@ def attach_payment_method(
     body: AttachPaymentMethodRequest,
     claims: Dict[str, Any] = Depends(require_bearer_token),
 ) -> dict:
-    """Attach a Stripe payment method, replacing whatever's already attached.
+    """Record a card confirmed through a SetupIntent, replacing any previous card.
 
-    Verifies the token against Stripe's API before trusting it, then - if a
-    different payment method was already attached - detaches the old one on
-    Stripe's side so it isn't left orphaned there.
+    The card must already be attached to this account's Stripe Customer, which
+    confirming the SetupIntent does. A PaymentMethod that is not is refused: it
+    carries no consent to be charged later, and the first invoice would fail.
     """
     identity, _ = extract_identity_and_scopes_from_claims(claims)
-    db = _get_firestore_client(database=get_config("ACCOUNTS_FIRESTORE_DATABASE", "(default)"))
+    db = _db()
     account = _get_account_or_404(db, account_id)
-    _require_active_member(db, account_id, identity)
+    _require_billing_admin(db, account_id, identity)
+
+    customer_id = account.get("stripe_customer_id")
+    if not customer_id:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Start with POST /v1/accounts/{id}/setup-intents",
+        )
 
     sdk = _configure_stripe()
     try:
-        sdk.PaymentMethod.retrieve(body.stripe_payment_method_id)
+        pm = as_dict(sdk.PaymentMethod.retrieve(body.stripe_payment_method_id))
     except sdk.error.StripeError as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"Invalid Stripe payment method: {exc.user_message or str(exc)}",
         ) from exc
 
-    existing = account.get("payment_method")
-    existing_id = (existing or {}).get("stripe_payment_method_id")
+    if pm.get("customer") != customer_id:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="This card was not saved through this account's setup intent",
+        )
+
+    try:
+        sdk.Customer.modify(
+            customer_id, invoice_settings={"default_payment_method": body.stripe_payment_method_id}
+        )
+    except sdk.error.StripeError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Stripe could not make this card the default: {exc.user_message or str(exc)}",
+        ) from exc
+
+    existing_id = (account.get("payment_method") or {}).get("stripe_payment_method_id")
     if existing_id and existing_id != body.stripe_payment_method_id:
         try:
             sdk.PaymentMethod.detach(existing_id)
         except sdk.error.StripeError as exc:
-            # Best-effort: don't block the new attach on a stale/already-gone
-            # payment method failing to detach on Stripe's side.
-            # Single pre-formatted arg rather than %-style with separate args:
-            # house style now, though it was once required - see the note at
-            # the top of app/core.py.
             logger.warning(
                 f"attach_payment_method: failed to detach previous Stripe payment "
                 f"method {existing_id} for account {account_id}: {exc}"
             )
 
-    pm = new_payment_method(
+    card = pm.get("card") or {}
+    saved = new_payment_method(
         stripe_payment_method_id=body.stripe_payment_method_id,
-        brand=body.brand,
-        last4=body.last4,
+        brand=card.get("brand") or body.brand or "card",
+        last4=card.get("last4") or body.last4 or "",
     )
-    _account_ref(db, account_id).update({"payment_method": pm})
-    return pm
+    updates: Dict[str, Any] = {"payment_method": saved}
+    if account.get("plan") in (None, PLAN_FREE):
+        updates["plan"] = PLAN_PAYG
+    _account_ref(db, account_id).update(updates)
+
+    _retry_unpaid_invoices(sdk, db, account_id, body.stripe_payment_method_id)
+    return saved
 
 
 @router.get("/v1/accounts/{account_id}/payment-methods", status_code=status.HTTP_200_OK)
@@ -198,15 +293,9 @@ def get_payment_method(
     account_id: str,
     claims: Dict[str, Any] = Depends(require_bearer_token),
 ) -> Optional[dict]:
-    """Return the single attached payment method, or `null` if none is attached.
-
-    A bare `null` (rather than e.g. a 404) is used because "no payment
-    method attached" is a normal, expected state for this resource - not an
-    error - matching how `billing_account: null` is treated as a normal
-    free-tier state elsewhere in this design.
-    """
+    """The attached card, or `null` - having none is the normal free-plan state, not an error."""
     identity, _ = extract_identity_and_scopes_from_claims(claims)
-    db = _get_firestore_client(database=get_config("ACCOUNTS_FIRESTORE_DATABASE", "(default)"))
+    db = _db()
     account = _get_account_or_404(db, account_id)
     _require_active_member(db, account_id, identity)
     return account.get("payment_method")
@@ -217,15 +306,18 @@ def detach_payment_method(
     account_id: str,
     claims: Dict[str, Any] = Depends(require_bearer_token),
 ) -> None:
-    """Detach the account's payment method, if any. Idempotent - detaching
-    when nothing is attached is a no-op 204, not an error."""
-    identity, _ = extract_identity_and_scopes_from_claims(claims)
-    db = _get_firestore_client(database=get_config("ACCOUNTS_FIRESTORE_DATABASE", "(default)"))
-    account = _get_account_or_404(db, account_id)
-    _require_active_member(db, account_id, identity)
+    """Remove the card. Idempotent.
 
-    existing = account.get("payment_method")
-    existing_id = (existing or {}).get("stripe_payment_method_id")
+    Usage already incurred while the card was on file is still invoiced at the
+    end of the month; with no card that invoice fails and the account goes past
+    due like any other failed payment.
+    """
+    identity, _ = extract_identity_and_scopes_from_claims(claims)
+    db = _db()
+    account = _get_account_or_404(db, account_id)
+    _require_billing_admin(db, account_id, identity)
+
+    existing_id = (account.get("payment_method") or {}).get("stripe_payment_method_id")
     if existing_id:
         sdk = _configure_stripe()
         try:
@@ -238,53 +330,3 @@ def detach_payment_method(
 
     _account_ref(db, account_id).update({"payment_method": None})
     return None
-
-
-@router.post("/v1/accounts/{account_id}/payments", status_code=status.HTTP_201_CREATED)
-def create_payment(
-    account_id: str,
-    body: CreatePaymentRequest,
-    claims: Dict[str, Any] = Depends(require_bearer_token),
-) -> dict:
-    """Ad hoc charge against the account's attached payment method.
-
-    400 if no payment method is attached. A real `PaymentIntent` is created
-    and confirmed synchronously against the attached Stripe payment method
-    id - this moves real money, so this deliberately does not fake a
-    successful response; a Stripe failure surfaces as 402.
-    """
-    identity, _ = extract_identity_and_scopes_from_claims(claims)
-    db = _get_firestore_client(database=get_config("ACCOUNTS_FIRESTORE_DATABASE", "(default)"))
-    account = _get_account_or_404(db, account_id)
-    _require_active_member(db, account_id, identity)
-
-    payment_method = account.get("payment_method")
-    stripe_pm_id = (payment_method or {}).get("stripe_payment_method_id")
-    if not stripe_pm_id:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="No payment method attached to this account",
-        )
-
-    sdk = _configure_stripe()
-    try:
-        intent = sdk.PaymentIntent.create(
-            amount=body.amount,
-            currency=body.currency,
-            payment_method=stripe_pm_id,
-            description=body.description,
-            confirm=True,
-            off_session=True,
-        )
-    except sdk.error.StripeError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_402_PAYMENT_REQUIRED,
-            detail=f"Payment failed: {exc.user_message or str(exc)}",
-        ) from exc
-
-    return {
-        "id": intent["id"],
-        "status": intent["status"],
-        "amount": intent["amount"],
-        "currency": intent["currency"],
-    }

@@ -12,6 +12,7 @@ from .members import router as members_router
 from .notifications import router as notifications_router
 from .payment_methods import router as payment_methods_router
 from .service_accounts import router as service_accounts_router
+from .stripe_webhook import router as stripe_webhook_router
 from .workspace_catalog import router as workspace_catalog_router
 from .workspaces import router as workspaces_router
 
@@ -25,6 +26,7 @@ router.include_router(members_router)
 router.include_router(payment_methods_router)
 router.include_router(service_accounts_router)
 router.include_router(invoices_router)
+router.include_router(stripe_webhook_router)
 router.include_router(workspaces_router)
 # Which catalog service backs a workspace (`/v1/workspaces/{name}/catalog`) -
 # a static trailing segment, so it composes with the `/v1/workspaces/{name}`

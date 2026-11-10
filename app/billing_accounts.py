@@ -6,12 +6,46 @@ module only provides refs and doc-shape constructors - the actual
 separate work (BILL-2/3/4 in docs/design/implementation-tickets.md).
 """
 
+import datetime
 import time
 from typing import Any
+from typing import Iterable
 from typing import Optional
 
 ACCOUNTS_COLLECTION = "billing_accounts"
 MEMBERS_SUBCOLLECTION = "members"
+INVOICES_SUBCOLLECTION = "invoices"
+SPEND_SUBCOLLECTION = "spend"
+
+# Where an account stands on paying what it owes. Absent reads as active.
+#
+# Derived, never set directly: `billing_status_from_invoices` recomputes it from
+# the invoice documents every time one changes. Stripe delivers webhook events
+# out of order and more than once, so a status that each event nudged would end
+# up wherever the last-delivered event left it, not where the invoices are.
+BILLING_STATUS_ACTIVE = "active"
+BILLING_STATUS_PAST_DUE = "past_due"
+BILLING_STATUS_SUSPENDED = "suspended"
+
+# Invoice document `status`. `open`/`paid`/`void`/`uncollectible` are Stripe's
+# own words; `past_due` is ours, for an open invoice whose last charge failed,
+# and `nothing_due` is a month that was assessed and came to zero, so the
+# history shows it was looked at rather than skipped.
+INVOICE_DRAFT = "draft"
+INVOICE_OPEN = "open"
+INVOICE_PAST_DUE = "past_due"
+INVOICE_PAID = "paid"
+INVOICE_VOID = "void"
+INVOICE_UNCOLLECTIBLE = "uncollectible"
+INVOICE_NOTHING_DUE = "nothing_due"
+
+#: Percentages of the spending cap that notify the account's billing admins,
+#: each once per period. Reaching 100 also stops new queries until the period
+#: rolls over or the cap is raised.
+SPEND_ALERT_THRESHOLDS = (50, 90, 100)
+
+BLOCK_PAYMENT_FAILED = "payment_failed"
+BLOCK_SPEND_CAP = "spend_cap_reached"
 
 DEFAULT_MEMBER_MIN_AGE_MS = 24 * 60 * 60 * 1000  # 24h, see api-v2.md's age gate
 INVITE_TTL_MS = 7 * 24 * 60 * 60 * 1000  # 7 days, see api-v2.md's Members section
@@ -124,6 +158,82 @@ def effective_plan(account_id: Optional[str], account: Optional[dict]) -> str:
     return plan if plan in (PLAN_PREPAID, PLAN_PAYG) else PLAN_FREE
 
 
+def billing_period(now: Optional[datetime.datetime] = None) -> str:
+    """The `YYYYMM` billing period `now` falls in. UTC, matching `charges_daily`'s day boundary."""
+    now = now or datetime.datetime.now(datetime.timezone.utc)
+    return now.astimezone(datetime.timezone.utc).strftime("%Y%m")
+
+
+def billing_block_reason(
+    account_id: Optional[str], account: Optional[dict], now: Optional[datetime.datetime] = None
+) -> Optional[str]:
+    """Why queries billed to this account must be refused, or None to allow them.
+
+    The query front doors (jobs, odata, flight) carry vendored copies of this
+    function; this is the original. Keep them in step.
+
+    - `suspended` - Stripe exhausted its retries on an invoice, or it was marked
+      uncollectible. Cleared when the invoice is paid.
+    - The spending cap was reached this period. `cap_reached_period` names the
+      period it was reached in, so the block lifts by itself at rollover without
+      anything having to run at midnight.
+
+    The house account is never blocked, and a caller with no account document
+    (an identity billing to itself) has nothing here to block on.
+    """
+    if account_id is None or account is None or account_id == HOUSE_ACCOUNT_ID:
+        return None
+    if account.get("billing_status") == BILLING_STATUS_SUSPENDED:
+        return BLOCK_PAYMENT_FAILED
+    reached = account.get("cap_reached_period")
+    if reached and reached == billing_period(now):
+        return BLOCK_SPEND_CAP
+    return None
+
+
+def billing_status_from_invoices(invoices: Iterable[dict]) -> str:
+    """Where the account stands, given every invoice it has.
+
+    Suspended once anything is uncollectible or Stripe has given up retrying;
+    past due while a retry is still pending; otherwise active.
+    """
+    status = BILLING_STATUS_ACTIVE
+    for inv in invoices:
+        state = inv.get("status")
+        if state == INVOICE_UNCOLLECTIBLE:
+            return BILLING_STATUS_SUSPENDED
+        if state == INVOICE_PAST_DUE:
+            if inv.get("retries_exhausted"):
+                return BILLING_STATUS_SUSPENDED
+            status = BILLING_STATUS_PAST_DUE
+    return status
+
+
+def refresh_billing_status(db, account_id: str) -> str:
+    """Recompute and store the account's `billing_status` from its invoices."""
+    invoices = [s.to_dict() or {} for s in _invoices_collection(db, account_id).stream()]
+    new_status = billing_status_from_invoices(invoices)
+    account_ref = _account_ref(db, account_id)
+    snap = account_ref.get()
+    current = (snap.to_dict() or {}).get("billing_status") if snap.exists else None
+    if (current or BILLING_STATUS_ACTIVE) != new_status:
+        account_ref.update(
+            {"billing_status": new_status, "billing_status_at": int(time.time() * 1000)}
+        )
+    return new_status
+
+
+def spend_alerts_still_met(notified: Iterable[int], mtd_minor: int, cap_minor: Optional[int]) -> list:
+    """The already-sent thresholds that still hold under `cap_minor`.
+
+    Run when the cap changes: raising it re-arms every threshold the new cap
+    puts back out of reach, so 90% notifies again on the way to the new limit.
+    """
+    if not cap_minor or cap_minor <= 0:
+        return []
+    return sorted(t for t in notified if mtd_minor * 100 >= cap_minor * t)
+
+
 def _accounts_collection(db):
     return db.collection(ACCOUNTS_COLLECTION)
 
@@ -138,6 +248,41 @@ def _members_collection(db, account_id: str):
 
 def _member_ref(db, account_id: str, identity: str):
     return _members_collection(db, account_id).document(identity)
+
+
+def _invoices_collection(db, account_id: str):
+    return _account_ref(db, account_id).collection(INVOICES_SUBCOLLECTION)
+
+
+def _invoice_ref(db, account_id: str, period: str):
+    return _invoices_collection(db, account_id).document(period)
+
+
+def _spend_ref(db, account_id: str, period: str):
+    return _account_ref(db, account_id).collection(SPEND_SUBCOLLECTION).document(period)
+
+
+def billing_admin_identities(db, account_id: str) -> list:
+    """Active billing admins of the account - who hears about its bills."""
+    return [
+        snap.id
+        for snap in _members_collection(db, account_id).stream()
+        if (snap.to_dict() or {}).get("role") == ROLE_BILLING_ADMIN
+        and (snap.to_dict() or {}).get("status") == "active"
+    ]
+
+
+def identity_email(db, identity: str) -> Optional[str]:
+    """An email address for `identity`, from its verified IdP links.
+
+    `clients/{identity}/identities` is authenticate.opteryx's document; read
+    here, never written.
+    """
+    for snap in db.collection("clients").document(identity).collection("identities").stream():
+        email = (snap.to_dict() or {}).get("email")
+        if email:
+            return email
+    return None
 
 
 def new_account_doc(
@@ -159,6 +304,11 @@ def new_account_doc(
         "member_min_age_ms": DEFAULT_MEMBER_MIN_AGE_MS,
         "payment_method": None,
         "stripe_customer_id": None,
+        "billing_email": None,
+        "billing_status": BILLING_STATUS_ACTIVE,
+        # Pence, GBP. None is no cap.
+        "spend_cap": None,
+        "cap_reached_period": None,
         "created_at": now_ms,
         "deactivated_at": None,
     }
