@@ -17,13 +17,16 @@ logger = get_logger()
 
 # First-party origins. `docs.opteryx.app` is here for the "Try it live" widgets
 # on the API reference pages; the localhost entries cover the web.opteryx and
-# docs-site dev servers.
+# docs-site dev servers (and, on :3000, the notebooks one).
 DEFAULT_CORS_ORIGINS = [
     "https://opteryx.app",
     "https://docs.opteryx.app",
     "http://127.0.0.1:8000",
     "http://localhost:8000",
     "http://localhost:3000",
+    # Notebooks loads and saves notebook definitions from the browser
+    # (`/v1/workspaces/{workspace}/notebooks`).
+    "https://notebooks.opteryx.app",
 ]
 
 # Every method the merged surface actually serves. This must include PATCH:
