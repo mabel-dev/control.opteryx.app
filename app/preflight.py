@@ -23,10 +23,10 @@ preflight = Preflight(
     checks=(
         # The Stripe credential is resolved through Secret Manager.
         secret_manager(),
-        # `clients` and `access` back every policy decision this service makes;
-        # the configuration document shares the `(default)` database.
+        # `clients` (CLIENTS_FIRESTORE_DATABASE) and the catalog, where each
+        # workspace's `$policies/access` lives, back every policy decision.
         firestore_read("firestore-clients", collection="clients", database_key="CLIENTS_FIRESTORE_DATABASE"),
-        firestore_read("firestore-access", collection="access"),
+        firestore_read("firestore-catalog", collection="$catalog", database_key="FIRESTORE_DATABASE"),
     ),
 )
 
