@@ -2,6 +2,7 @@ import os
 from typing import TYPE_CHECKING
 from typing import Optional
 
+from opteryx_shared_services.config import get_config
 from opteryx_shared_services.logging import get_logger
 
 if TYPE_CHECKING:  # pragma: no cover - import only for typing
@@ -46,12 +47,15 @@ def _detect_project() -> Optional[str]:
 _FIRESTORE_CLIENTS: dict[str, "firestore.Client"] = {}
 
 
-def _get_firestore_client(database: str = "(default)"):
+def _get_firestore_client(database: Optional[str] = None):
     """Return a cached Firestore client to avoid recreating gRPC channels per request.
 
     Args:
-        database: Name of the Firestore database. Defaults to "(default)".
+        database: Name of the Firestore database. Defaults to the accounts
+            database, `CLIENTS_FIRESTORE_DATABASE`.
     """
+    if database is None:
+        database = get_config("CLIENTS_FIRESTORE_DATABASE", "(default)")
     if database in _FIRESTORE_CLIENTS:
         return _FIRESTORE_CLIENTS[database]
 

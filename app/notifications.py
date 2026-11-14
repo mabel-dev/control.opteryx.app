@@ -44,6 +44,7 @@ from typing import Dict
 from typing import List
 from typing import Optional
 
+from opteryx_shared_services.config import get_config
 from opteryx_shared_services.logging import get_logger
 
 from app.core import _get_firestore_client
@@ -173,7 +174,7 @@ def create(
     event addressed to many recipients (design doc §9). This identifies ONE
     document in ONE feed.
     """
-    db = _get_firestore_client()
+    db = _get_firestore_client(database=get_config("PLATFORM_FIRESTORE_DATABASE", "(default)"))
 
     if notification_id is not None:
         existing = notification_ref(db, client_id, notification_id).get()
@@ -206,7 +207,7 @@ def list_for(client_id: str, limit: int = 50) -> Dict[str, Any]:
     """
     from google.cloud import firestore
 
-    db = _get_firestore_client()
+    db = _get_firestore_client(database=get_config("PLATFORM_FIRESTORE_DATABASE", "(default)"))
     query = (
         notifications_ref(db, client_id)
         .order_by("created_at", direction=firestore.Query.DESCENDING)
@@ -231,7 +232,7 @@ def list_for(client_id: str, limit: int = 50) -> Dict[str, Any]:
 
 def _stamp(client_id: str, notification_id: str, field: str) -> bool:
     """Set `field` to now on one notification. False if it does not exist."""
-    db = _get_firestore_client()
+    db = _get_firestore_client(database=get_config("PLATFORM_FIRESTORE_DATABASE", "(default)"))
     ref = notification_ref(db, client_id, notification_id)
     if not ref.get().exists:
         return False
@@ -255,7 +256,7 @@ def dismiss(client_id: str, notification_id: str) -> bool:
 
 def mark_all_read(client_id: str) -> int:
     """Mark every unread notification read. Returns how many were changed."""
-    db = _get_firestore_client()
+    db = _get_firestore_client(database=get_config("PLATFORM_FIRESTORE_DATABASE", "(default)"))
     now = _now_ms()
     changed = 0
     for snapshot in notifications_ref(db, client_id).stream():

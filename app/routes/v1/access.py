@@ -314,12 +314,12 @@ def _lookup_user_record(identity: str) -> Optional[dict]:
 
     Returns the record's fields as a dict, or None if no match exists.
     """
-    # `ACCOUNTS_FIRESTORE_DATABASE` (default `"(default)"`, today's database)
+    # `CLIENTS_FIRESTORE_DATABASE` (default `"(default)"`, today's database)
     # is where authenticate.opteryx's `clients` root - and this collection's
     # legacy `auth_clients`/`identities` fallbacks - actually live. Reading it
     # here rather than hard-coding "(default)" means a future move of that
     # collection to its own database is a config flip, not a code change.
-    db = _get_firestore_client(database=get_config("ACCOUNTS_FIRESTORE_DATABASE", "(default)"))
+    db = _get_firestore_client(database=get_config("CLIENTS_FIRESTORE_DATABASE", "(default)"))
 
     doc = db.collection("clients").document(identity).get()
     if doc.exists:
@@ -378,7 +378,7 @@ def create_genesis_policies(
     # workspace's initial owner grants either.
     _check_age_gate(claims)
 
-    db = _get_firestore_client(database="catalogs")
+    db = _get_firestore_client(database=get_config("FIRESTORE_DATABASE", "catalogs"))
     if db is None:
         raise HTTPException(
             status_code=status.HTTP_504_GATEWAY_TIMEOUT,

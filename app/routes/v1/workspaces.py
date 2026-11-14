@@ -362,7 +362,7 @@ def create_workspace(
     # forward and nothing left to guard: `require_bearer_token` has already
     # established the caller's identity by this point.
 
-    accounts_db = _get_firestore_client(database=get_config("ACCOUNTS_FIRESTORE_DATABASE", "(default)"))
+    accounts_db = _get_firestore_client(database=get_config("CLIENTS_FIRESTORE_DATABASE", "(default)"))
     account_snap = _account_ref(accounts_db, body.billing_account).get()
     if not account_snap.exists:
         raise HTTPException(
@@ -371,10 +371,10 @@ def create_workspace(
     _require_billing_admin(accounts_db, body.billing_account, identity)
 
     # `workspaces/{name}` is this service's own record (see the docstring
-    # above) and stays on the default database even once `accounts`
-    # (billing_accounts/clients) moves off it - the rollback helper below
-    # only ever touches this same collection, so `db` covers it too.
-    db = _get_firestore_client()
+    # above) and lives in the platform database, not the clients one that
+    # holds billing_accounts - the rollback helper below only ever touches
+    # this same collection, so `db` covers it too.
+    db = _get_firestore_client(database=get_config("PLATFORM_FIRESTORE_DATABASE", "(default)"))
     ws_ref = _workspace_ref(db, name)
     existing_snap = ws_ref.get()
     existing = existing_snap.to_dict() if existing_snap.exists else None
@@ -675,7 +675,7 @@ def list_account_workspaces(
     """
     identity, _ = extract_identity_and_scopes_from_claims(claims)
 
-    accounts_db = _get_firestore_client(database=get_config("ACCOUNTS_FIRESTORE_DATABASE", "(default)"))
+    accounts_db = _get_firestore_client(database=get_config("CLIENTS_FIRESTORE_DATABASE", "(default)"))
     account_snap = _account_ref(accounts_db, account_id).get()
     if not account_snap.exists:
         raise HTTPException(
@@ -775,7 +775,7 @@ def get_workspace_guard_properties(
     """
     identity, _ = extract_identity_and_scopes_from_claims(claims)
 
-    catalog_db = _get_firestore_client(database="catalogs")
+    catalog_db = _get_firestore_client(database=get_config("FIRESTORE_DATABASE", "catalogs"))
     if catalog_db is None:
         raise HTTPException(
             status_code=status.HTTP_504_GATEWAY_TIMEOUT,

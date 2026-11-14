@@ -288,7 +288,7 @@ def get_idp_policy(
     tickets. Changing them is billing_admin-only.
     """
     identity, _ = extract_identity_and_scopes_from_claims(claims)
-    db = _get_firestore_client(database=get_config("ACCOUNTS_FIRESTORE_DATABASE", "(default)"))
+    db = _get_firestore_client(database=get_config("CLIENTS_FIRESTORE_DATABASE", "(default)"))
     account = _get_account_or_404(db, account_id)
     _require_active_member(db, account_id, identity)
     return _policy_out(account.get(IDP_POLICY_FIELD))
@@ -312,7 +312,7 @@ def put_idp_policy(
     tightening a policy cannot be outlived by sessions that predate it.
     """
     identity, _ = extract_identity_and_scopes_from_claims(claims)
-    db = _get_firestore_client(database=get_config("ACCOUNTS_FIRESTORE_DATABASE", "(default)"))
+    db = _get_firestore_client(database=get_config("CLIENTS_FIRESTORE_DATABASE", "(default)"))
     account = _get_account_or_404(db, account_id)
     _require_billing_admin(db, account_id, identity)
 
@@ -361,7 +361,7 @@ def delete_idp_policy(
     what an attacker holding a stale machine credential would want to do.
     """
     identity, _ = extract_identity_and_scopes_from_claims(claims)
-    db = _get_firestore_client(database=get_config("ACCOUNTS_FIRESTORE_DATABASE", "(default)"))
+    db = _get_firestore_client(database=get_config("CLIENTS_FIRESTORE_DATABASE", "(default)"))
     account = _get_account_or_404(db, account_id)
     _require_billing_admin(db, account_id, identity)
 
@@ -404,7 +404,7 @@ def preview_idp_policy(
     this on every change and blocks the save button on its result.
     """
     identity, _ = extract_identity_and_scopes_from_claims(claims)
-    db = _get_firestore_client(database=get_config("ACCOUNTS_FIRESTORE_DATABASE", "(default)"))
+    db = _get_firestore_client(database=get_config("CLIENTS_FIRESTORE_DATABASE", "(default)"))
     _get_account_or_404(db, account_id)
     _require_billing_admin(db, account_id, identity)
 
@@ -441,7 +441,7 @@ def list_denials(
     denials" is the normal, healthy state and must not read as an error.
     """
     identity, _ = extract_identity_and_scopes_from_claims(claims)
-    db = _get_firestore_client(database=get_config("ACCOUNTS_FIRESTORE_DATABASE", "(default)"))
+    db = _get_firestore_client(database=get_config("CLIENTS_FIRESTORE_DATABASE", "(default)"))
     _get_account_or_404(db, account_id)
     _require_billing_admin(db, account_id, identity)
 

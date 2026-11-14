@@ -202,7 +202,7 @@ async def stripe_webhook(request: Request) -> dict:
     if event_type not in HANDLERS:
         return {"received": True, "handled": False}
 
-    db = _get_firestore_client(database=get_config("ACCOUNTS_FIRESTORE_DATABASE", "(default)"))
+    db = _get_firestore_client(database=get_config("CLIENTS_FIRESTORE_DATABASE", "(default)"))
     inv = (event.get("data") or {}).get("object") or {}
     result = apply_invoice_event(db, event_type, inv)
     if result == BILLING_STATUS_SUSPENDED:

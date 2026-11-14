@@ -92,7 +92,7 @@ def as_dict(obj) -> dict:
 
 
 def _db():
-    return _get_firestore_client(database=get_config("ACCOUNTS_FIRESTORE_DATABASE", "(default)"))
+    return _get_firestore_client(database=get_config("CLIENTS_FIRESTORE_DATABASE", "(default)"))
 
 
 def _get_account_or_404(db, account_id: str) -> Dict[str, Any]:

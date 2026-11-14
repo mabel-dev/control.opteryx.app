@@ -191,7 +191,7 @@ def list_domains(
 ) -> dict:
     """List claimed domains and their verification state."""
     identity, _ = extract_identity_and_scopes_from_claims(claims)
-    db = _get_firestore_client(database=get_config("ACCOUNTS_FIRESTORE_DATABASE", "(default)"))
+    db = _get_firestore_client(database=get_config("CLIENTS_FIRESTORE_DATABASE", "(default)"))
     _get_account_or_404(db, account_id)
     _require_billing_admin(db, account_id, identity)
 
@@ -216,7 +216,7 @@ def claim_domain(
     """
     identity, _ = extract_identity_and_scopes_from_claims(claims)
     domain = _normalize_domain(body.domain)
-    db = _get_firestore_client(database=get_config("ACCOUNTS_FIRESTORE_DATABASE", "(default)"))
+    db = _get_firestore_client(database=get_config("CLIENTS_FIRESTORE_DATABASE", "(default)"))
     _get_account_or_404(db, account_id)
     _require_billing_admin(db, account_id, identity)
 
@@ -267,7 +267,7 @@ def verify_domain(
     """
     identity, _ = extract_identity_and_scopes_from_claims(claims)
     domain = _normalize_domain(domain)
-    db = _get_firestore_client(database=get_config("ACCOUNTS_FIRESTORE_DATABASE", "(default)"))
+    db = _get_firestore_client(database=get_config("CLIENTS_FIRESTORE_DATABASE", "(default)"))
     _get_account_or_404(db, account_id)
     _require_billing_admin(db, account_id, identity)
 
@@ -350,7 +350,7 @@ def release_domain(
     """
     identity, _ = extract_identity_and_scopes_from_claims(claims)
     domain = _normalize_domain(domain)
-    db = _get_firestore_client(database=get_config("ACCOUNTS_FIRESTORE_DATABASE", "(default)"))
+    db = _get_firestore_client(database=get_config("CLIENTS_FIRESTORE_DATABASE", "(default)"))
     _get_account_or_404(db, account_id)
     _require_billing_admin(db, account_id, identity)
 

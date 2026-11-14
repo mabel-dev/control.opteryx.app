@@ -105,7 +105,7 @@ def create_account(
     `new_genesis_member_doc`'s docstring for why.
     """
     identity, _ = extract_identity_and_scopes_from_claims(claims)
-    db = _get_firestore_client(database=get_config("ACCOUNTS_FIRESTORE_DATABASE", "(default)"))
+    db = _get_firestore_client(database=get_config("CLIENTS_FIRESTORE_DATABASE", "(default)"))
 
     # Membership is exclusive (api-v2.md: "a user belongs to at most one
     # billing account"). Since the creator becomes an active member of the
@@ -136,7 +136,7 @@ def list_accounts(claims: Dict[str, Any] = Depends(require_bearer_token)) -> Lis
     collapsed to a single object.
     """
     identity, _ = extract_identity_and_scopes_from_claims(claims)
-    db = _get_firestore_client(database=get_config("ACCOUNTS_FIRESTORE_DATABASE", "(default)"))
+    db = _get_firestore_client(database=get_config("CLIENTS_FIRESTORE_DATABASE", "(default)"))
 
     query = (
         db.collection_group(MEMBERS_SUBCOLLECTION)
@@ -167,7 +167,7 @@ def get_account(account_id: str, claims: Dict[str, Any] = Depends(require_bearer
     happens to know or guess an account id.
     """
     identity, _ = extract_identity_and_scopes_from_claims(claims)
-    db = _get_firestore_client(database=get_config("ACCOUNTS_FIRESTORE_DATABASE", "(default)"))
+    db = _get_firestore_client(database=get_config("CLIENTS_FIRESTORE_DATABASE", "(default)"))
     snap = _account_ref(db, account_id).get()
     if not snap.exists:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Account not found")
@@ -185,7 +185,7 @@ def update_account(
     billing_admins of the account may update it.
     """
     identity, _ = extract_identity_and_scopes_from_claims(claims)
-    db = _get_firestore_client(database=get_config("ACCOUNTS_FIRESTORE_DATABASE", "(default)"))
+    db = _get_firestore_client(database=get_config("CLIENTS_FIRESTORE_DATABASE", "(default)"))
 
     account_ref = _account_ref(db, account_id)
     snap = account_ref.get()
@@ -211,7 +211,7 @@ def delete_account(account_id: str, claims: Dict[str, Any] = Depends(require_bea
     members" state should exist afterward.
     """
     identity, _ = extract_identity_and_scopes_from_claims(claims)
-    db = _get_firestore_client(database=get_config("ACCOUNTS_FIRESTORE_DATABASE", "(default)"))
+    db = _get_firestore_client(database=get_config("CLIENTS_FIRESTORE_DATABASE", "(default)"))
 
     account_ref = _account_ref(db, account_id)
     snap = account_ref.get()

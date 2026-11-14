@@ -22,6 +22,10 @@ Not a general Firestore emulator - just enough to drive the real route code
 against controllable fixtures instead of a live database.
 """
 
+from typing import Optional
+
+from opteryx_shared_services.config import get_config
+
 
 class FakeDocSnapshot:
     def __init__(self, doc_id, data, reference):
@@ -236,9 +240,9 @@ def firestore_client_double(client, by_database: dict = None):
     """Stand-in for `app.core._get_firestore_client`, WITH ITS SIGNATURE.
 
     The real function takes the Firestore database to open
-    (`_get_firestore_client(database="(default)")`) and routes genuinely depend
+    (default: `CLIENTS_FIRESTORE_DATABASE`) and routes genuinely depend
     on which one they ask for: the accounts routes open
-    `ACCOUNTS_FIRESTORE_DATABASE`, `app.workspaces` opens the catalogs database,
+    `CLIENTS_FIRESTORE_DATABASE`, `app.workspaces` opens the catalogs database,
     and `test_access_policy_endpoints` hands back a DIFFERENT store per name.
 
     A zero-argument `lambda: fake` therefore does not stand in for it, it only
@@ -257,7 +261,9 @@ def firestore_client_double(client, by_database: dict = None):
     rather than taking it on trust.
     """
 
-    def _double(database: str = "(default)"):
+    def _double(database: Optional[str] = None):
+        if database is None:
+            database = get_config("CLIENTS_FIRESTORE_DATABASE", "(default)")
         _double.requested_databases.append(database)
         if by_database is None:
             return client

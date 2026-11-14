@@ -25,7 +25,7 @@ preflight = Preflight(
         secret_manager(),
         # `clients` and `access` back every policy decision this service makes;
         # the configuration document shares the `(default)` database.
-        firestore_read("firestore-clients", collection="clients"),
+        firestore_read("firestore-clients", collection="clients", database_key="CLIENTS_FIRESTORE_DATABASE"),
         firestore_read("firestore-access", collection="access"),
     ),
 )

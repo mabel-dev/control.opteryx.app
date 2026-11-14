@@ -85,9 +85,8 @@ CATALOG_RESERVED_MARKER = "reserved"
 
 # The Firestore database `opteryx_catalog`/`policy.opteryx` already share for
 # namespace-level metadata - see policy.opteryx's app/routes/v1/access.py,
-# which hardcodes `_get_firestore_client(database="catalogs")` for the same
-# lock/delete state this module reads. Overridable via FIRESTORE_DATABASE for
-# parity with how describe.opteryx's `_get_catalog_client` resolves this.
+# which resolves the same database from FIRESTORE_DATABASE for the same
+# lock/delete state this module reads.
 _CATALOG_FIRESTORE_DATABASE_ENV = "FIRESTORE_DATABASE"
 _CATALOG_FIRESTORE_DATABASE_DEFAULT = "catalogs"
 
