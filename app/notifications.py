@@ -37,6 +37,8 @@ from __future__ import annotations
 
 import time
 import uuid
+from datetime import datetime
+from datetime import timezone
 from typing import Any
 from typing import Dict
 from typing import List
@@ -64,7 +66,16 @@ MAX_PER_USER = 200
 # Every notification lives for a week regardless of kind. A Firestore TTL
 # policy on `expires_at` does the deleting, so nothing here has to run a
 # cleanup job - see `gcloud firestore fields ttls update` in the deploy notes.
+#
+# `expires_at` is the one time field stored as a Timestamp rather than epoch
+# milliseconds: a TTL policy silently skips any document whose field is not a
+# Timestamp, so an integer here means nothing is ever deleted.
 _TTL_MS = 7 * 24 * 60 * 60 * 1000
+
+
+def _ms_to_timestamp(ms: int) -> datetime:
+    """Epoch milliseconds as a UTC datetime, which Firestore stores as a Timestamp."""
+    return datetime.fromtimestamp(ms / 1000, tz=timezone.utc)
 
 SEVERITIES = ("info", "action")
 
@@ -123,7 +134,11 @@ def new_notification_doc(
         "created_at": created,
         "read_at": None,
         "dismissed_at": None,
-        "expires_at": expires_at if expires_at is not None else created + _TTL_MS,
+        # Callers pass epoch ms like every other time field; it is stored as a
+        # Timestamp because that is the only type the TTL policy acts on.
+        "expires_at": _ms_to_timestamp(
+            expires_at if expires_at is not None else created + _TTL_MS
+        ),
         # Reserved for group fan-out; see the module docstring.
         "dedupe_key": dedupe_key,
     }

@@ -11,6 +11,9 @@ The rest covers the states a bell can be in - unread counting, read, dismissed
 kept them in localStorage where they were per-browser.
 """
 
+from datetime import datetime
+from datetime import timezone
+
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -105,7 +108,10 @@ def test_document_shape_defaults():
     # Reserved for the group fan-out the design defers; present and null now so
     # it never needs backfilling onto documents whose provenance is gone.
     assert doc["dedupe_key"] is None
-    assert doc["expires_at"] > doc["created_at"]
+    # A Timestamp, not epoch ms: Firestore's TTL policy ignores any other type.
+    assert isinstance(doc["expires_at"], datetime)
+    assert doc["expires_at"].tzinfo is not None
+    assert doc["expires_at"].timestamp() * 1000 > doc["created_at"]
 
 
 def test_document_rejects_unknown_severity():
@@ -120,7 +126,15 @@ def test_all_kinds_share_the_same_ttl():
 
     account = notifications.new_notification_doc(kind="account.created", title="t", now_ms=0)
     transient = notifications.new_notification_doc(kind="query.finished", title="t", now_ms=0)
-    assert transient["expires_at"] == account["expires_at"] == notifications._TTL_MS
+    expected = datetime.fromtimestamp(notifications._TTL_MS / 1000, tz=timezone.utc)
+    assert transient["expires_at"] == account["expires_at"] == expected
+
+
+def test_explicit_expiry_in_ms_is_stored_as_a_timestamp():
+    from app import notifications
+
+    doc = notifications.new_notification_doc(kind="k", title="t", expires_at=5_000, now_ms=0)
+    assert doc["expires_at"] == datetime.fromtimestamp(5, tz=timezone.utc)
 
 
 # ------------------------------------------------------------------- write
