@@ -7,6 +7,7 @@ from opteryx_shared_services.logging import get_logger
 from opteryx_shared_services.audit import AuditMiddleware
 from app.preflight import preflight
 from app.middleware.cors import configure_cors
+from app.middleware.platform_mode import PlatformModeMiddleware
 from app.routes import router as routes_router
 
 logger = get_logger()
@@ -33,6 +34,11 @@ async def lifespan(app: FastAPI):
 
 
 service = FastAPI(title="Opteryx Control Service", default_response_class=JSONResponse, lifespan=lifespan)
+
+# The platform maintenance switch. Added BEFORE CORS so CORSMiddleware wraps it
+# (the last-added middleware runs outermost) and a 503 still carries the CORS
+# headers - see app/middleware/platform_mode.py.
+service.add_middleware(PlatformModeMiddleware)
 
 # Configure CORS (reads from platform configuration)
 configure_cors(service)

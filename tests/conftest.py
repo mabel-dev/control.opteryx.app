@@ -84,3 +84,40 @@ def no_live_http(monkeypatch):
     import requests.adapters
 
     monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", _refuse)
+
+
+@pytest.fixture(autouse=True)
+def platform_mode_operational(monkeypatch):
+    """Every request passes `app.middleware.platform_mode`, which asks
+    `opteryx_shared_services.platform_mode` for the mode. Left alone, that would
+    try the configuration client's Firestore channel. Swap in a reader whose
+    document has no `platform_mode` field - a successful read of "no switch
+    set", i.e. operational - and clear any `PLATFORM_MODE` override the shell
+    happens to carry. `tests/test_platform_mode_gate.py` installs its own.
+    """
+    from opteryx_shared_services import platform_mode
+
+    class _NoDocument:
+        exists = False
+
+        def to_dict(self):
+            return None
+
+    class _Client:
+        def collection(self, name):
+            return self
+
+        def document(self, name):
+            return self
+
+        def get(self, timeout=None):
+            return _NoDocument()
+
+    monkeypatch.delenv(platform_mode.ENV_OVERRIDE, raising=False)
+    monkeypatch.setattr(
+        platform_mode,
+        "_default",
+        platform_mode.PlatformMode(
+            environment="test", client_provider=_Client, promoted=lambda k, v: False
+        ),
+    )
