@@ -29,7 +29,7 @@ app.include_router(notifications_router)
 
 client = TestClient(app)
 
-# Real-shaped client ids: the recipient field requires 4-32 chars starting with
+# Real-shaped client ids: the recipient field requires 4-64 chars starting with
 # a letter, and a 3-character name silently turns every cross-account assertion
 # below into a vacuous one.
 ALICE = "alice_acct"

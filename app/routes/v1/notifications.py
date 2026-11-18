@@ -46,10 +46,14 @@ router = APIRouter(tags=["Notifications"])
 # caller cannot ask this service to serialise an unbounded page.
 _MAX_LIMIT = 100
 
-# The `sub` of an authenticate.opteryx token: 4-32 chars, leading letter. Held
+# The `sub` of an authenticate.opteryx token: 4-64 chars, leading letter. Held
 # as a field constraint rather than a hand-rolled check so a producer sending a
-# malformed recipient gets the field named back at it.
-_CLIENT_ID_PATTERN = r"^[a-zA-Z][a-zA-Z0-9_-]{3,31}$"
+# malformed recipient gets the field named back at it. This is the shape of an
+# EXISTING principal (opteryx_shared_services.usernames.PRINCIPAL_PATTERN), so
+# it still admits the hyphens older accounts were created with. `$`, not `\Z`:
+# pydantic compiles this with Rust's regex, where `$` is the true end of input
+# and `\Z` is not supported.
+_CLIENT_ID_PATTERN = r"^[a-zA-Z][a-zA-Z0-9_-]{3,63}$"
 
 # The optional idempotency key a producer supplies as the notification's id.
 # Constrained to what is safe as a Firestore document id and long enough not to
