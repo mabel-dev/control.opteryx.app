@@ -7,8 +7,12 @@ delete/list are SQL (`GRANT`/`REVOKE`/`SHOW GRANTS ON`), applied by the same
 `opteryx_access` library this module already defers to for authority.
 """
 
+from urllib.parse import quote
+
 import pytest
 from fastapi.testclient import TestClient
+from opteryx_access import Grant
+from opteryx_access import can_perform_action
 
 from app.auth.deps import require_bearer_token
 from app.main import service
@@ -98,6 +102,63 @@ def test_a_wildcard_principal_is_not_an_administrator(firestores):
 
 
 # --- create_genesis_policies -----------------------------------------------------
+
+
+# SEC-06 / OPTERYX-ACCESS-1. Each name would file an owner policy under a
+# Firestore key of its own (so `victim`'s collection never sees it, and the
+# "already has policies" guard passes) while its pattern covers resources in
+# `victim`; authenticate mints from the pattern, not the key.
+ESCAPING_WORKSPACES = [
+    "victim.*",
+    "victim.sales",
+    "*",
+    "a.b",
+    "Victim",
+    "\u212aictim",  # KELVIN SIGN, lowercases to ASCII "k"
+    "vict\u0456m",  # CYRILLIC i
+]
+
+
+@pytest.mark.parametrize("workspace", ESCAPING_WORKSPACES)
+def test_genesis_refuses_a_workspace_name_that_escapes_its_own_workspace(
+    firestores, as_identity, workspace
+):
+    catalogs = firestores["catalogs"]
+    catalogs.seed(
+        "victim/$policies/access/p1",
+        {"principal": "alice", "role": "owner", "pattern": "victim.*"},
+    )
+    firestores["(default)"].seed("auth_clients/mallory", {"status": "active"})
+    as_identity("mallory")
+
+    resp = client.post(
+        f"/v1/access/workspace/{quote(workspace, safe='')}/genesis",
+        json={"grants": [{"identity": "mallory", "role": "owner"}]},
+    )
+
+    assert resp.status_code == 400
+    assert not any(
+        isinstance(doc, dict) and doc.get("principal") == "mallory"
+        for doc in catalogs._store.values()
+    )
+
+
+def test_genesis_on_an_ordinary_name_grants_nothing_in_another_workspace(firestores, as_identity):
+    catalogs = firestores["catalogs"]
+    firestores["(default)"].seed("auth_clients/mallory", {"status": "active"})
+    as_identity("mallory")
+
+    resp = client.post(
+        "/v1/access/workspace/mallory/genesis",
+        json={"grants": [{"identity": "mallory", "role": "owner"}]},
+    )
+
+    assert resp.status_code == 201
+    [doc_id] = resp.json()["policies"]
+    doc = catalogs._store[f"mallory/$policies/access/{doc_id}"]
+    minted = [Grant(role=doc["role"], pattern=doc["pattern"])]
+    assert can_perform_action(minted, "mallory.sales.q1", "DROP")
+    assert not can_perform_action(minted, "victim.sales.q1", "DROP")
 
 
 def test_genesis_success(firestores, as_identity, audit_events):

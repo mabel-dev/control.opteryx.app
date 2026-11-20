@@ -60,6 +60,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from app.core import _get_firestore_client  # noqa: E402
 from app.core import _detect_project  # noqa: E402
+from app.models.policy import workspace_policy_pattern  # noqa: E402
 from app.workspaces import CATALOG_RESERVED_MARKER  # noqa: E402
 from app.workspaces import _catalog_database  # noqa: E402
 from app.workspaces import read_catalog_properties  # noqa: E402
@@ -88,7 +89,13 @@ def main() -> int:
     if not (args.apply or args.dry_run):
         parser.error("pass --dry-run or --apply")
 
-    workspace = args.workspace.strip().lower()
+    workspace = args.workspace
+    # Refused, not lowercased: the name is the key the policy is filed under.
+    try:
+        pattern = workspace_policy_pattern(workspace)
+    except ValueError as exc:
+        print(f"ERROR: {exc}")
+        return 2
     principal = args.principal.strip()
     actor = (args.actor or principal).strip()
 
@@ -143,7 +150,7 @@ def main() -> int:
     policy = {
         "principal": principal,
         "role": "owner",
-        "pattern": f"{workspace}.*",
+        "pattern": pattern,
         "created_at": now,
         "updated_at": now,
         "updated_by": actor,

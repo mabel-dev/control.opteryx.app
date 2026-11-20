@@ -11,8 +11,8 @@ import pytest
 from opteryx_access import RESERVED_WORKSPACES
 from opteryx_access import InvalidPatternError
 
-from app.models.policy import validate_pattern_does_not_target_reserved_resource
 from app.models.policy import validate_wildcard_rule
+from app.models.policy import workspace_policy_pattern
 from app.routes.v1.access import WILDCARD_PRINCIPAL
 from app.routes.v1.access import _lookup_user_record
 from tests.fakes_access import FakeFirestore
@@ -33,37 +33,40 @@ def test_named_principal_may_use_a_wildcard_pattern():
     validate_wildcard_rule("alice", "analytics.*")  # no raise
 
 
-# --- validate_pattern_does_not_target_reserved_resource ----------------------
+# --- workspace_policy_pattern ------------------------------------------------
 #
-# A thin adapter over `opteryx_access.validate_pattern`: the rules are the
-# library's, and what this service owns is only that a refusal surfaces as the
-# `ValueError` its routes turn into a 400.
+# A thin adapter over `opteryx_access.validate_workspace_pattern`: the rules
+# are the library's, and what this service owns is only that a refusal
+# surfaces as the `ValueError` its routes turn into a 400.
+
+# Each would be filed under a Firestore key of its own while its pattern
+# covers another workspace's resources (SEC-06 / OPTERYX-ACCESS-1), or would
+# route around a reservation.
+REFUSED_WORKSPACES = [
+    "victim.*",
+    "victim.sales",
+    "*",
+    "a.b",
+    "pub*",
+    "d?mo",
+    "vict[i]m",
+    "Victim",
+    "\u212aevin",  # KELVIN SIGN, lowercases to ASCII "k"
+    "\uff56ictim",  # FULLWIDTH v
+    "vict\u0456m",  # CYRILLIC i
+    "victim ",
+    "victim\n",
+    "victim/x",
+    "",
+    "$victim",
+    "analytics.information_schema",
+]
 
 
-@pytest.mark.parametrize(
-    "pattern",
-    [
-        "public.*",
-        "public.security",
-        "personal.*",
-        "personal.alice.dataset",
-        # Reserved by the library but never by this service's old local copy,
-        # which had drifted to ("public", "personal").
-        "samples.*",
-        "samples.tpch_sf1.lineitem",
-        "demo.*",
-        "demo.planets",
-        # A non-literal workspace segment could route around the reservation.
-        "*.*",
-        "pub*.*",
-        "d?mo.*",
-        "*.information_schema.*",
-        "analytics.information_schema.tables",
-    ],
-)
-def test_reserved_patterns_are_rejected(pattern):
+@pytest.mark.parametrize("workspace", REFUSED_WORKSPACES)
+def test_escaping_workspace_names_are_rejected(workspace):
     with pytest.raises(ValueError):
-        validate_pattern_does_not_target_reserved_resource(pattern)
+        workspace_policy_pattern(workspace)
 
 
 @pytest.mark.parametrize("workspace", RESERVED_WORKSPACES)
@@ -71,19 +74,19 @@ def test_every_library_reserved_workspace_is_rejected(workspace):
     # Pinned to the library's tuple rather than a transcription, so a
     # workspace the library reserves later is refused here without an edit.
     with pytest.raises(ValueError):
-        validate_pattern_does_not_target_reserved_resource(f"{workspace}.*")
+        workspace_policy_pattern(workspace)
 
 
 def test_refusal_is_the_librarys_and_keeps_its_message():
     with pytest.raises(ValueError) as caught:
-        validate_pattern_does_not_target_reserved_resource("demo.*")
+        workspace_policy_pattern("demo")
     assert isinstance(caught.value.__cause__, InvalidPatternError)
     assert "'demo'" in str(caught.value)
 
 
-@pytest.mark.parametrize("pattern", ["analytics.*", "analytics.sales.revenue", "opteryx.ops.billing"])
-def test_ordinary_patterns_are_allowed(pattern):
-    validate_pattern_does_not_target_reserved_resource(pattern)  # no raise
+@pytest.mark.parametrize("workspace", ["analytics", "opteryx", "acme_2026"])
+def test_ordinary_workspaces_get_their_whole_workspace_pattern(workspace):
+    assert workspace_policy_pattern(workspace) == f"{workspace}.*"
 
 
 def test_non_grantable_reservations_match_the_library():

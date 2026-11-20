@@ -21,6 +21,7 @@ No real network call and no real Firestore call is made anywhere in this file.
 
 from unittest.mock import MagicMock
 from unittest.mock import patch
+from urllib.parse import quote
 
 import pytest
 from fastapi import FastAPI
@@ -569,6 +570,30 @@ def test_create_refuses_a_name_genesis_could_not_grant_before_writing_anything(
     with patch(GENESIS) as mock_genesis:
         r = client.put(
             f"/v1/workspaces/{name}",
+            json={"billing_account": "acct1", "members": [{"identity": "admin1", "role": "owner"}]},
+            headers={"Authorization": "Bearer t"},
+        )
+
+    assert r.status_code == 400
+    mock_genesis.assert_not_called()
+    assert f"workspaces/{name}" not in db._store
+    assert name not in catalog_registry
+
+
+@pytest.mark.parametrize(
+    "name", ["victim.*", "victim.sales", "*", "a.b", "Victim", "\u212aictim", "vict\u0456m"]
+)
+def test_create_refuses_a_name_that_escapes_its_own_workspace(db, as_identity, catalog_registry, name):
+    """SEC-06: `victim.*` became the owner pattern `victim.*.*`, filed under its
+    own key, covering every dataset in `victim`. Refused before anything is
+    read or written, not normalized."""
+    _seed_account(db)
+    _seed_member(db, "acct1", "admin1")
+    as_identity("admin1")
+
+    with patch(GENESIS) as mock_genesis:
+        r = client.put(
+            f"/v1/workspaces/{quote(name, safe='')}",
             json={"billing_account": "acct1", "members": [{"identity": "admin1", "role": "owner"}]},
             headers={"Authorization": "Bearer t"},
         )

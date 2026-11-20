@@ -56,7 +56,7 @@ from opteryx_shared_services.config import get_config
 from opteryx_shared_services.logging import get_logger
 from app.models.policy import GenesisGrant
 from app.models.policy import GenesisGrantRequest
-from app.models.policy import validate_pattern_does_not_target_reserved_resource
+from app.models.policy import workspace_policy_pattern
 from app.routes.v1.access import _check_workspace_access
 from app.routes.v1.access import create_genesis_policies
 from app.workspaces import BILLING_ACCOUNT_PROPERTY
@@ -334,15 +334,16 @@ def create_workspace(
     """
     identity, _ = extract_identity_and_scopes_from_claims(claims)
 
-    # Firestore document IDs are case-sensitive, so `Platform` and `platform`
-    # are different names and a reservation on one does not hold the other.
-    # Rejecting the un-normalized form is what lets the reservations be plain
-    # documents rather than a set of case variants per name.
-    if name != name.lower():
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="workspace name must be lowercase",
-        )
+    # Genesis (write 3) refuses a name opteryx-access will not file policies
+    # under. Asked first, before anything is read or written, because by the
+    # time genesis says no, writes 1 and 2 have already landed. The rule also
+    # refuses uppercase: Firestore document IDs are case-sensitive, so
+    # `Platform` and `platform` are different names, and a reservation on one
+    # would not hold the other.
+    try:
+        workspace_policy_pattern(name)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
     if not body.members:
         raise HTTPException(
@@ -444,17 +445,6 @@ def create_workspace(
     held_claim = props_before is not None and (
         props_before.get(BILLING_ACCOUNT_PROPERTY) == body.billing_account
     )
-
-    # Genesis (write 3) refuses a workspace opteryx-access will not issue a
-    # policy over - a reserved one, or a name that is not a usable pattern
-    # segment. Asked here as well, before anything is written, because by the
-    # time genesis says no, writes 1 and 2 have already landed and the caller
-    # is left holding a workspace with no grants. Same check, same message;
-    # this only moves the refusal ahead of the one-way doors.
-    try:
-        validate_pattern_does_not_target_reserved_resource(f"{name}.*")
-    except ValueError as exc:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
     # ----- Write 1 of 3: the catalog namespace, and the claim on the name ----
     # Nothing else has been written yet, so every failure here leaves the name

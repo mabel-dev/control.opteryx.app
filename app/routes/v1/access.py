@@ -37,8 +37,8 @@ from app.models.policy import (
     ROLES,
     GenesisGrantRequest,
     GenesisGrantResponse,
-    validate_pattern_does_not_target_reserved_resource,
     validate_wildcard_rule,
+    workspace_policy_pattern,
 )
 
 from opteryx_access import RESERVED_WORKSPACES
@@ -385,9 +385,8 @@ def create_genesis_policies(
             detail="dependent service unavailable: firestore",
         )
 
-    pattern = f"{workspace}.*"
     try:
-        validate_pattern_does_not_target_reserved_resource(pattern)
+        pattern = workspace_policy_pattern(workspace)
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 

@@ -1,7 +1,7 @@
 """Policy models for the service."""
 
 from opteryx_access import InvalidPatternError
-from opteryx_access import validate_pattern
+from opteryx_access import validate_workspace_pattern
 from pydantic import BaseModel
 from pydantic import Field
 
@@ -63,34 +63,30 @@ def validate_wildcard_rule(principal: str, pattern: str) -> None:
         )
 
 
-def validate_pattern_does_not_target_reserved_resource(pattern: str) -> None:
-    """Reject a pattern opteryx-access would refuse to issue a policy over.
+def workspace_policy_pattern(workspace: str) -> str:
+    """The whole-workspace policy pattern `{workspace}.*`, or a refusal.
 
-    A thin adapter, not a rule of this service's own. Which workspaces are
-    reserved (`opteryx_access.RESERVED_WORKSPACES`: public, personal, samples
-    and demo, each decided by the library's implicit grants and never by a
-    policy document), that a workspace segment must be literal (so `*`, `pub*`
-    and `d?mo` cannot route around the reservation), and that the synthetic
-    per-workspace `information_schema` collection is not grantable on its own
-    are all `opteryx_access.validate_pattern`'s to decide. This service kept
-    its own copy of that list, and it drifted -- it never learned `samples`,
-    and would not have learned `demo` -- so the copy is gone.
+    A thin adapter, not a rule of this service's own: every rule is
+    `opteryx_access.validate_workspace_pattern`'s. The workspace must be ONE
+    literal name exactly as given (a lowercase letter, then lowercase letters,
+    digits and underscores), not reserved (`opteryx_access.RESERVED_WORKSPACES`),
+    and the pattern must not reach outside it.
 
-    It also brings the library's SHAPE rules with it: a segment must be `*` or
-    a name starting with a letter and using only letters, digits and
-    underscores. That is the same check `GRANT` applies to every later policy
-    on the workspace, so a genesis grant the SQL surface could never have
-    written is refused here rather than stored.
+    Exactly as given, because the name is also the Firestore key the policies
+    are filed under. `victim.*` or `Victim` would be filed under a key of its
+    own while the pattern covers every resource in `victim`, and authenticate
+    mints a policy from its pattern, not its key: that was a cross-tenant owner
+    grant (SEC-06 / OPTERYX-ACCESS-1). Such a name is refused, never cleaned up.
 
     The library raises `InvalidPatternError`, which is not a `ValueError`; it
     is re-raised as one so the routes that turn a `ValueError` into a 400 keep
     doing so.
 
     Raises:
-        ValueError: if opteryx-access refuses the pattern, with its message.
+        ValueError: if opteryx-access refuses the workspace, with its message.
     """
     try:
-        validate_pattern(pattern)
+        return validate_workspace_pattern(workspace, f"{workspace}.*")
     except InvalidPatternError as exc:
         raise ValueError(str(exc)) from exc
 
