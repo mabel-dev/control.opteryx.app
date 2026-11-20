@@ -55,13 +55,20 @@ def test_liveness_endpoint_touches_nothing():
     assert response.json() == {"status": "ok"}
 
 
-def test_genesis_requires_auth():
-    """Genesis is the only policy route left here -- CRUD is SQL now."""
+def test_public_genesis_route_is_gone():
+    """SEC-06 CTRL-2: the public genesis route let any token holder make
+    themselves owner of any policy-less namespace, reserved ones included.
+    Genesis now runs only in-process from `PUT /v1/workspaces/{name}`, behind
+    that route's billing-admin and reserved-name checks. Nothing may be served
+    under `/v1/access` at all; policy CRUD is SQL."""
     response = client.post(
-        "/v1/access/workspace/test-workspace/genesis",
-        json={"grants": [{"identity": "alice", "role": "owner"}]},
+        "/v1/access/workspace/xb500/genesis",
+        json={"grants": [{"identity": "mallory", "role": "owner"}]},
     )
-    assert response.status_code == 401
+    assert response.status_code == 404
+
+    paths = client.get("/openapi.json").json()["paths"]
+    assert not [p for p in paths if p.startswith("/v1/access")]
 
 
 if __name__ == "__main__":

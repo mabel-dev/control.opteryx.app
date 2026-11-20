@@ -1,25 +1,27 @@
-"""End-to-end tests for the genesis endpoint, with authentication and Firestore
-both faked out (see tests/fakes.py) so these run without any live credentials or
-network access.
+"""Tests for the in-process genesis bootstrap (`create_genesis_policies`) and the
+authority helpers in `app/routes/v1/access.py`, with Firestore faked out (see
+tests/fakes_access.py) so these run without any live credentials or network
+access.
 
-Genesis is the only policy route this service still exposes; create/update/
-delete/list are SQL (`GRANT`/`REVOKE`/`SHOW GRANTS ON`), applied by the same
-`opteryx_access` library this module already defers to for authority.
+Genesis is NOT an HTTP route (SEC-06 CTRL-2): workspace creation calls it
+in-process after its own billing-admin and reserved-name checks, so these tests
+call the function directly. `tests/test_smoke_access.py` asserts the old public
+route is gone. Policy create/update/delete/list are SQL (`GRANT`/`REVOKE`/
+`SHOW GRANTS ON`), applied by the same `opteryx_access` library this module
+already defers to for authority.
 """
 
-from urllib.parse import quote
-
 import pytest
-from fastapi.testclient import TestClient
+from fastapi import HTTPException
 from opteryx_access import Grant
 from opteryx_access import can_perform_action
+from pydantic import ValidationError
 
-from app.auth.deps import require_bearer_token
-from app.main import service
+from app.models.policy import GenesisGrant
+from app.models.policy import GenesisGrantRequest
 from app.routes.v1.access import _check_workspace_access
+from app.routes.v1.access import create_genesis_policies
 from tests.fakes_access import FakeFirestore
-
-client = TestClient(service)
 
 
 @pytest.fixture
@@ -32,14 +34,19 @@ def firestores(monkeypatch):
     return dbs
 
 
-@pytest.fixture
-def as_identity():
-    def _set(identity, **extra_claims):
-        claims = {"sub": identity, **extra_claims}
-        service.dependency_overrides[require_bearer_token] = lambda: claims
+def _genesis(workspace, grants, identity, **extra_claims):
+    """Call genesis the way `_bootstrap_genesis_policies` does: the caller's own claims."""
+    return create_genesis_policies(
+        workspace=workspace,
+        request=GenesisGrantRequest(grants=[GenesisGrant(**g) for g in grants]),
+        claims={"sub": identity, **extra_claims},
+    )
 
-    yield _set
-    service.dependency_overrides.pop(require_bearer_token, None)
+
+def _refused(workspace, grants, identity, **extra_claims) -> HTTPException:
+    with pytest.raises(HTTPException) as exc_info:
+        _genesis(workspace, grants, identity, **extra_claims)
+    return exc_info.value
 
 
 @pytest.fixture
@@ -47,12 +54,10 @@ def audit_events(monkeypatch):
     """Capture policy-change payloads passed to logger.audit() during a test.
 
     `app.routes.v1.access.logger` is the same cached logger instance the
-    generic AuditMiddleware also logs through (one HTTP-level `logger.audit`
-    call per request, alongside any policy-specific one), so this filters
-    down to just the `policy.*` events these tests care about. xb500.opteryx's
-    log transforms key off this exact shape (`event`, `actor`, `principal`,
-    `role`/`pattern`, ...), so tests assert the contract directly rather than
-    just "audit was called".
+    generic AuditMiddleware also logs through, so this filters down to just the
+    `policy.*` events these tests care about. xb500.opteryx's log transforms key
+    off this exact shape (`event`, `actor`, `principal`, `role`/`pattern`, ...),
+    so tests assert the contract directly rather than just "audit was called".
     """
     captured = []
 
@@ -114,85 +119,69 @@ ESCAPING_WORKSPACES = [
     "*",
     "a.b",
     "Victim",
-    "\u212aictim",  # KELVIN SIGN, lowercases to ASCII "k"
-    "vict\u0456m",  # CYRILLIC i
+    "Kictim",  # KELVIN SIGN, lowercases to ASCII "k"
+    "victіm",  # CYRILLIC i
 ]
 
 
 @pytest.mark.parametrize("workspace", ESCAPING_WORKSPACES)
-def test_genesis_refuses_a_workspace_name_that_escapes_its_own_workspace(
-    firestores, as_identity, workspace
-):
+def test_genesis_refuses_a_workspace_name_that_escapes_its_own_workspace(firestores, workspace):
     catalogs = firestores["catalogs"]
     catalogs.seed(
         "victim/$policies/access/p1",
         {"principal": "alice", "role": "owner", "pattern": "victim.*"},
     )
     firestores["(default)"].seed("auth_clients/mallory", {"status": "active"})
-    as_identity("mallory")
 
-    resp = client.post(
-        f"/v1/access/workspace/{quote(workspace, safe='')}/genesis",
-        json={"grants": [{"identity": "mallory", "role": "owner"}]},
-    )
+    exc = _refused(workspace, [{"identity": "mallory", "role": "owner"}], "mallory")
 
-    assert resp.status_code == 400
+    assert exc.status_code == 400
     assert not any(
         isinstance(doc, dict) and doc.get("principal") == "mallory"
         for doc in catalogs._store.values()
     )
 
 
-def test_genesis_on_an_ordinary_name_grants_nothing_in_another_workspace(firestores, as_identity):
+def test_genesis_on_an_ordinary_name_grants_nothing_in_another_workspace(firestores):
     catalogs = firestores["catalogs"]
     firestores["(default)"].seed("auth_clients/mallory", {"status": "active"})
-    as_identity("mallory")
 
-    resp = client.post(
-        "/v1/access/workspace/mallory/genesis",
-        json={"grants": [{"identity": "mallory", "role": "owner"}]},
-    )
+    resp = _genesis("mallory", [{"identity": "mallory", "role": "owner"}], "mallory")
 
-    assert resp.status_code == 201
-    [doc_id] = resp.json()["policies"]
+    [doc_id] = resp.policies
     doc = catalogs._store[f"mallory/$policies/access/{doc_id}"]
     minted = [Grant(role=doc["role"], pattern=doc["pattern"])]
     assert can_perform_action(minted, "mallory.sales.q1", "DROP")
     assert not can_perform_action(minted, "victim.sales.q1", "DROP")
 
 
-def test_genesis_success(firestores, as_identity, audit_events):
+def test_genesis_success(firestores, audit_events):
     catalogs = firestores["catalogs"]
     # nothing seeded under analytics/$policies/access -- brand-new workspace
     # but the grantees must be real accounts, as they must be for any grant.
     firestores["(default)"].seed("auth_clients/alice", {"status": "active"})
     firestores["(default)"].seed("auth_clients/bob", {"status": "active"})
 
-    as_identity("billing-service")
-    resp = client.post(
-        "/v1/access/workspace/analytics/genesis",
-        json={
-            "grants": [
-                {"identity": "alice", "role": "owner"},
-                {"identity": "bob", "role": "writer"},
-            ]
-        },
+    resp = _genesis(
+        "analytics",
+        [
+            {"identity": "alice", "role": "owner"},
+            {"identity": "bob", "role": "writer"},
+        ],
+        "billing-service",
     )
 
-    assert resp.status_code == 201
-    body = resp.json()
-    assert len(body["policies"]) == 2
+    assert len(resp.policies) == 2
 
-    created = [catalogs._store[f"analytics/$policies/access/{doc_id}"] for doc_id in body["policies"]]
+    created = [catalogs._store[f"analytics/$policies/access/{doc_id}"] for doc_id in resp.policies]
     by_principal = {doc["principal"]: doc for doc in created}
     assert by_principal["alice"]["role"] == "owner"
     assert by_principal["alice"]["pattern"] == "analytics.*"
     assert by_principal["bob"]["role"] == "writer"
     assert by_principal["bob"]["pattern"] == "analytics.*"
 
-    # the caller (the trusted bootstrap service, e.g. billing.opteryx) need not be
-    # one of the grantees -- unlike create_policy, self-grant isn't even relevant
-    # here since "billing-service" received nothing.
+    # the caller need not be one of the grantees -- unlike GRANT, self-grant
+    # isn't even relevant here since "billing-service" received nothing.
     assert "billing-service" not in by_principal
 
     assert len(audit_events) == 2
@@ -204,30 +193,21 @@ def test_genesis_success(firestores, as_identity, audit_events):
         assert "timestamp" in event
 
 
-def test_genesis_allows_caller_as_one_of_the_grantees(firestores, as_identity):
-    # The whole point of this endpoint is that it's exempt from create_policy's
-    # self-grant restriction -- the caller bootstrapping the workspace is very
-    # often also meant to be one of the owners.
+def test_genesis_allows_caller_as_one_of_the_grantees(firestores):
+    # Genesis is exempt from GRANT's self-grant restriction -- the caller
+    # bootstrapping the workspace is very often also meant to be one of the owners.
     firestores["(default)"].seed("auth_clients/alice", {"status": "active"})
-    as_identity("alice")
-    resp = client.post(
-        "/v1/access/workspace/analytics/genesis",
-        json={"grants": [{"identity": "alice", "role": "owner"}]},
-    )
-    assert resp.status_code == 201
+    resp = _genesis("analytics", [{"identity": "alice", "role": "owner"}], "alice")
+    assert len(resp.policies) == 1
 
 
-def test_genesis_rejects_a_grantee_that_does_not_exist(firestores, as_identity):
+def test_genesis_rejects_a_grantee_that_does_not_exist(firestores):
     """A workspace's FIRST owner is the one grant nobody else can fix afterwards,
     so a typo'd or invented identity must not be written in as one. The ordinary
     create path has always checked this; genesis skipped it."""
-    as_identity("billing-service")
-    resp = client.post(
-        "/v1/access/workspace/analytics/genesis",
-        json={"grants": [{"identity": "ghost", "role": "owner"}]},
-    )
-    assert resp.status_code == 400
-    assert "no user with that name was found" in resp.json()["detail"]
+    exc = _refused("analytics", [{"identity": "ghost", "role": "owner"}], "billing-service")
+    assert exc.status_code == 400
+    assert "no user with that name was found" in exc.detail
     # nothing bootstrapped
     assert not any(
         isinstance(doc, dict) and doc.get("principal") == "ghost"
@@ -235,67 +215,49 @@ def test_genesis_rejects_a_grantee_that_does_not_exist(firestores, as_identity):
     )
 
 
-def test_genesis_rejects_a_blocked_grantee(firestores, as_identity):
+def test_genesis_rejects_a_blocked_grantee(firestores):
     firestores["(default)"].seed("auth_clients/frozen", {"status": "reserved"})
-    as_identity("billing-service")
-    resp = client.post(
-        "/v1/access/workspace/analytics/genesis",
-        json={"grants": [{"identity": "frozen", "role": "owner"}]},
-    )
-    assert resp.status_code == 400
-    assert "blocked from receiving new access" in resp.json()["detail"]
+    exc = _refused("analytics", [{"identity": "frozen", "role": "owner"}], "billing-service")
+    assert exc.status_code == 400
+    assert "blocked from receiving new access" in exc.detail
 
 
-def test_genesis_writes_nothing_when_a_later_grantee_is_bad(firestores, as_identity):
+def test_genesis_writes_nothing_when_a_later_grantee_is_bad(firestores):
     """Validation runs over the whole list before any write, so a bad identity
     partway through cannot leave a half-bootstrapped workspace behind."""
     firestores["(default)"].seed("auth_clients/alice", {"status": "active"})
-    as_identity("billing-service")
-    resp = client.post(
-        "/v1/access/workspace/analytics/genesis",
-        json={
-            "grants": [
-                {"identity": "alice", "role": "owner"},
-                {"identity": "ghost", "role": "writer"},
-            ]
-        },
+    exc = _refused(
+        "analytics",
+        [
+            {"identity": "alice", "role": "owner"},
+            {"identity": "ghost", "role": "writer"},
+        ],
+        "billing-service",
     )
-    assert resp.status_code == 400
+    assert exc.status_code == 400
     assert not any(
         isinstance(doc, dict) and doc.get("principal") in ("alice", "ghost")
         for doc in firestores["catalogs"]._store.values()
     )
 
 
-def test_genesis_rejects_invalid_role(firestores, as_identity):
-    as_identity("billing-service")
-    resp = client.post(
-        "/v1/access/workspace/analytics/genesis",
-        json={"grants": [{"identity": "alice", "role": "superuser"}]},
-    )
-    assert resp.status_code == 400
-    assert "invalid role" in resp.json()["detail"]
+def test_genesis_rejects_invalid_role(firestores):
+    exc = _refused("analytics", [{"identity": "alice", "role": "superuser"}], "billing-service")
+    assert exc.status_code == 400
+    assert "invalid role" in exc.detail
 
 
-def test_genesis_rejects_empty_grants_list(firestores, as_identity):
-    as_identity("billing-service")
-    resp = client.post(
-        "/v1/access/workspace/analytics/genesis",
-        json={"grants": []},
-    )
-    assert resp.status_code == 422
+def test_genesis_rejects_empty_grants_list():
+    with pytest.raises(ValidationError):
+        GenesisGrantRequest(grants=[])
 
 
-def test_genesis_rejects_reserved_workspace(firestores, as_identity):
-    as_identity("billing-service")
-    resp = client.post(
-        "/v1/access/workspace/public/genesis",
-        json={"grants": [{"identity": "alice", "role": "owner"}]},
-    )
-    assert resp.status_code == 400
+def test_genesis_rejects_reserved_workspace(firestores):
+    exc = _refused("public", [{"identity": "alice", "role": "owner"}], "billing-service")
+    assert exc.status_code == 400
 
 
-def test_genesis_rejects_workspace_that_already_has_policies(firestores, as_identity):
+def test_genesis_rejects_workspace_that_already_has_policies(firestores):
     catalogs = firestores["catalogs"]
     # analytics already has at least one policy -- not a brand-new workspace, so
     # genesis must refuse rather than let a second caller mint themselves owner.
@@ -304,13 +266,9 @@ def test_genesis_rejects_workspace_that_already_has_policies(firestores, as_iden
         {"principal": "alice", "role": "owner", "pattern": "analytics.*"},
     )
 
-    as_identity("mallory")
-    resp = client.post(
-        "/v1/access/workspace/analytics/genesis",
-        json={"grants": [{"identity": "mallory", "role": "owner"}]},
-    )
-    assert resp.status_code == 409
-    assert "already has access policies" in resp.json()["detail"]
+    exc = _refused("analytics", [{"identity": "mallory", "role": "owner"}], "mallory")
+    assert exc.status_code == 409
+    assert "already has access policies" in exc.detail
 
     # confirm nothing was written for mallory
     assert not any(
@@ -318,20 +276,18 @@ def test_genesis_rejects_workspace_that_already_has_policies(firestores, as_iden
     )
 
 
-def test_genesis_no_writes_on_invalid_role_partway_through_list(firestores, as_identity):
+def test_genesis_no_writes_on_invalid_role_partway_through_list(firestores):
     catalogs = firestores["catalogs"]
 
-    as_identity("billing-service")
-    resp = client.post(
-        "/v1/access/workspace/analytics/genesis",
-        json={
-            "grants": [
-                {"identity": "alice", "role": "owner"},
-                {"identity": "bob", "role": "not-a-real-role"},
-            ]
-        },
+    exc = _refused(
+        "analytics",
+        [
+            {"identity": "alice", "role": "owner"},
+            {"identity": "bob", "role": "not-a-real-role"},
+        ],
+        "billing-service",
     )
-    assert resp.status_code == 400
+    assert exc.status_code == 400
 
     # role validation happens up front, before any writes -- a bad role partway
     # through the list must not leave a partially-bootstrapped workspace behind.
@@ -350,35 +306,38 @@ _FUTURE_ELIGIBLE_AT = 9_999_999_999_999  # epoch ms, comfortably in the future
 _PAST_ELIGIBLE_AT = 1  # epoch ms, 1970 -- comfortably in the past
 
 
-def test_genesis_rejects_future_billing_eligible_at(firestores, as_identity):
+def test_genesis_rejects_future_billing_eligible_at(firestores):
     catalogs = firestores["catalogs"]
     # brand-new workspace, nothing seeded under $policies/access
 
-    as_identity("billing-service", billing_eligible_at=_FUTURE_ELIGIBLE_AT)
-    resp = client.post(
-        "/v1/access/workspace/analytics/genesis",
-        json={"grants": [{"identity": "alice", "role": "owner"}]},
+    exc = _refused(
+        "analytics",
+        [{"identity": "alice", "role": "owner"}],
+        "billing-service",
+        billing_eligible_at=_FUTURE_ELIGIBLE_AT,
     )
-    assert resp.status_code == 400
-    assert "billing account membership" in resp.json()["detail"]
+    assert exc.status_code == 400
+    assert "billing account membership" in exc.detail
     assert not any(key.startswith("analytics/$policies/access/") for key in catalogs._store)
 
 
-def test_genesis_allows_past_billing_eligible_at(firestores, as_identity):
+def test_genesis_allows_past_billing_eligible_at(firestores):
     firestores["(default)"].seed("auth_clients/alice", {"status": "active"})
-    as_identity("billing-service", billing_eligible_at=_PAST_ELIGIBLE_AT)
-    resp = client.post(
-        "/v1/access/workspace/analytics/genesis",
-        json={"grants": [{"identity": "alice", "role": "owner"}]},
+    resp = _genesis(
+        "analytics",
+        [{"identity": "alice", "role": "owner"}],
+        "billing-service",
+        billing_eligible_at=_PAST_ELIGIBLE_AT,
     )
-    assert resp.status_code == 201
+    assert len(resp.policies) == 1
 
 
-def test_genesis_allows_null_billing_eligible_at(firestores, as_identity):
+def test_genesis_allows_null_billing_eligible_at(firestores):
     firestores["(default)"].seed("auth_clients/alice", {"status": "active"})
-    as_identity("billing-service", billing_eligible_at=None)
-    resp = client.post(
-        "/v1/access/workspace/analytics/genesis",
-        json={"grants": [{"identity": "alice", "role": "owner"}]},
+    resp = _genesis(
+        "analytics",
+        [{"identity": "alice", "role": "owner"}],
+        "billing-service",
+        billing_eligible_at=None,
     )
-    assert resp.status_code == 201
+    assert len(resp.policies) == 1

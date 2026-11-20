@@ -1,6 +1,5 @@
 from fastapi import APIRouter
 
-from .access import router as access_router
 from .accounts import router as accounts_router
 from .catalog_kinds import router as catalog_kinds_router
 from .domains import router as domains_router
@@ -48,11 +47,6 @@ router.include_router(catalog_kinds_router)
 # registered alongside, not shadowed by, `/v1/accounts/{account_id}`.
 router.include_router(idp_policy_router)
 router.include_router(domains_router)
-
-# Access control (from policy.opteryx). `access.py` mounts itself under a
-# router prefix of `/v1/access`, so its paths do not collide with the
-# `/v1/accounts` routes above despite the shared "acc" stem.
-router.include_router(access_router)
 
 # The bell feed (`/v1/notifications`). Static-segment paths only, and none of
 # them take a recipient - the feed is resolved from the caller's token.

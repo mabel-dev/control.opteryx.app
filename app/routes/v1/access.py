@@ -1,6 +1,6 @@
-"""Workspace access-policy bootstrap.
+"""Workspace access-policy bootstrap and the authority helpers around it.
 
-Only genesis lives here. Policy CRUD -- create, update, revoke, list, and the
+This module exposes NO routes. Policy CRUD -- create, update, revoke, list, and the
 effective-permissions export -- used to be an HTTP surface on this service; it
 is now SQL, executed through the query engine against the same
 `{workspace}/$policies/access` documents this route writes:
@@ -20,16 +20,24 @@ Genesis has no SQL counterpart and stays: it is the one-time bootstrap that
 creates a brand-new workspace's first policies, called in-process by workspace
 creation (see `app/routes/v1/workspaces.py`) before any owner exists for a
 GRANT to be authorized against.
+
+Genesis is NOT an HTTP route (SEC-06 CTRL-2). The public
+`POST /v1/access/workspace/{workspace}/genesis` was a leftover from when
+policy.opteryx was its own service. Its only gates were the age gate and "no
+policies yet", so any token holder could make themselves owner of any
+policy-less namespace, reserved ones included. Workspace creation's
+billing-admin and reservation checks run before it calls genesis. Those checks
+are the real gate, and an HTTP route skips them.
 """
 
 import datetime
 import time
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Path, status
+from fastapi import HTTPException, status
 from google.cloud.firestore_v1.base_query import FieldFilter
 
-from app.auth.deps import extract_identity_and_scopes_from_claims, require_bearer_token
+from app.auth.deps import extract_identity_and_scopes_from_claims
 from app.core import _get_firestore_client
 from opteryx_shared_services.config import get_config
 from opteryx_shared_services.logging import get_logger
@@ -44,8 +52,6 @@ from app.models.policy import (
 from opteryx_access import RESERVED_WORKSPACES
 
 logger = get_logger()
-
-router = APIRouter(prefix="/v1/access", tags=["Access Control"])
 
 # Principal matching any authenticated user (see authorize.opteryx's evaluate.py).
 WILDCARD_PRINCIPAL = "*"
@@ -343,29 +349,21 @@ def _lookup_user_record(identity: str) -> Optional[dict]:
     return (client_doc.to_dict() or {}) if client_doc.exists else None
 
 
-@router.post(
-    "/workspace/{workspace}/genesis",
-    response_model=GenesisGrantResponse,
-    status_code=status.HTTP_201_CREATED,
-    summary="Bootstrap a new workspace's initial policies",
-    description=(
-        "Create the initial set of access policies for a brand-new workspace, one "
-        "policy per {identity, role} pair, each scoped to the whole workspace "
-        "(pattern `{workspace}.*`). This is a trusted bootstrap operation for "
-        "whatever creates the workspace record in the first place (e.g. "
-        "billing.opteryx's workspace-create endpoint) to hand it an explicit "
-        "member list at creation time, rather than every caller becoming sole "
-        "owner. Refuses with 409 if the workspace already has any policy at all -- "
-        "this can only be used once, to bootstrap a workspace that doesn't have "
-        "policies yet, not to add owners to one that already does."
-    ),
-)
 def create_genesis_policies(
-    workspace: str = Path(..., description="Workspace name"),
-    request: GenesisGrantRequest = ...,
-    claims: dict = Depends(require_bearer_token),
+    *,
+    workspace: str,
+    request: GenesisGrantRequest,
+    claims: dict,
 ) -> GenesisGrantResponse:
-    """Bootstrap a brand-new workspace with an explicit set of owner/role grants."""
+    """Bootstrap a brand-new workspace with an explicit set of owner/role grants.
+
+    One policy per {identity, role} pair, each over the whole workspace
+    (`{workspace}.*`). Refuses with 409 if the workspace already has any policy.
+
+    In-process only, and only `_bootstrap_genesis_policies` in workspaces.py may
+    call it: that route's billing-admin and reserved-name checks are this
+    function's real authorization (see the module docstring).
+    """
     identity, _ = extract_identity_and_scopes_from_claims(claims)
     # `claims` is the *original caller's*, never a service credential. The
     # workspace-create route calls this function in-process and hands its own

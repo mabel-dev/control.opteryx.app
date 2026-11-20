@@ -71,6 +71,7 @@ dict returns, Pydantic models only for request bodies, auth helpers kept
 local to the module.
 """
 
+import copy
 import datetime
 import json
 import threading
@@ -235,6 +236,40 @@ def _iceberg_metastore_class():
             detail="refreshing the dataset list needs opteryx-iceberg installed here",
         ) from exc
     return IcebergMetastore
+
+
+def _refuse_unsupported_iceberg_config(body: CatalogBindingRequest) -> None:
+    """400 for an Iceberg binding that IcebergMetastore would refuse to open.
+
+    IcebergMetastore runs `check_tenant_properties` on every construction, so a
+    binding outside its allow-list could be saved and then fail at the first
+    query, far from the request that wrote it. This runs the same check at write
+    time instead. A stored credential is checked at the key it will be injected
+    at, with a stand-in value: a credential delivered as, say, a header the
+    allow-list does not name is refused here too. `preserve_sql_case` is refused
+    as well: the engine never applies it to an Iceberg catalog.
+    """
+    if body.kind != "iceberg":
+        return
+    # The engine does not hand this flag to an Iceberg catalog (opteryx-iceberg
+    # would refuse it), so storing it would promise a behaviour nothing provides.
+    if body.preserve_sql_case:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="preserve_sql_case is not supported for an Iceberg catalog",
+        )
+    from opteryx_iceberg import check_tenant_properties
+
+    properties = copy.deepcopy(_normalized_config(body.kind, body.config))
+    if body.auth.mode == "stored" and body.auth.inject_as:
+        _inject(properties, body.auth.inject_as, "stored-credential")
+    # IcebergMetastore's own default for an absent catalog_type.
+    catalog_type = properties.pop("catalog_type", "rest")
+    try:
+        check_tenant_properties(catalog_type, properties)
+    except ValueError as exc:
+        # Its messages name keys and the allowed shapes, never a config value.
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
 
 # ---------------------------------------------------------------------------
@@ -2591,11 +2626,8 @@ def _probe_binding(kind: str, config: dict, auth_mode: str, workspace: str) -> d
         return _probe_firestore(config, auth_mode)
     metastore_class = _iceberg_metastore_class()
 
-    probe_config = dict(config)
-    probe_config.setdefault("connect-timeout", PROBE_TIMEOUT_SECONDS)
-
     def _list():
-        return _namespaces(metastore_class(workspace=workspace, **probe_config))
+        return _namespaces(metastore_class(workspace=workspace, **config))
 
     return probe(_list, config.get("uri"), conclusive=(auth_mode != "ambient"))
 
@@ -2747,6 +2779,8 @@ def validate_and_write_binding(
             detail="auth mode 'ambient' must not carry a secret - ambient means the "
             "engine's own identity",
         )
+
+    _refuse_unsupported_iceberg_config(body)
 
     try:
         return _binding_lib().write_catalog_binding(
@@ -2956,6 +2990,8 @@ def put_catalog_binding(
             detail="auth mode 'ambient' must not carry a secret - ambient means the "
             "engine's own identity",
         )
+
+    _refuse_unsupported_iceberg_config(body)
 
     try:
         version = _binding_lib().write_catalog_binding(

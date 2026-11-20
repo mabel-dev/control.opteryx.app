@@ -74,7 +74,7 @@ RESERVATIONS: dict[str, dict] = {
         # Existing in the *catalog* is not the same as having a document here,
         # and it is this document that makes the name unavailable.
         "reason": "it is already a system-owned workspace",
-        "names": ("opteryx", "opteryx_store", "benchmarks", "mitre"),
+        "names": ("opteryx", "opteryx_store", "benchmarks", "mitre", "upload_contracts", "test_collection"),
     },
     "platform_surface": {
         "reason": (
@@ -192,6 +192,7 @@ RESERVATIONS: dict[str, dict] = {
             "getting_started",
             "template",
             "templates",
+            "acme",
         ),
     },
     "sentinels": {
@@ -219,6 +220,7 @@ RESERVATIONS: dict[str, dict] = {
             "everyone",
             "anonymous",
             "guest",
+            "fake",
         ),
     },
 }
@@ -260,6 +262,14 @@ REASONS: dict[str, str] = {
         "it reads as first-party on a subject where being impersonated is most damaging, "
         "and data under it would be taken as an advisory from us"
     ),
+    "upload_contracts": (
+        "it is upload.opteryx's own bookkeeping collection in the catalog database "
+        "(upload.opteryx app/ports/repo.py), not a tenant workspace"
+    ),
+    "test_collection": (
+        "it is a leftover top-level collection with no owner, and a customer claiming it "
+        "would inherit whatever is in it"
+    ),
 }
 
 
@@ -291,12 +301,16 @@ def _resolved() -> dict[str, str]:
     return dict(sorted(seen.items()))
 
 
+def _has_policies(db, name: str) -> bool:
+    return next(db.collection(name).document("$policies").collection("access").stream(), None) is not None
+
+
 def reserve(reservations: dict[str, str], dry_run: bool) -> int:
     database = _catalog_database()
     db = _get_firestore_client(database)
     print(f"database={database}\n")
 
-    created = already = in_use = 0
+    created = marked = already = in_use = 0
 
     for name, reserved_status in reservations.items():
         ref = db.collection(name).document(PROPERTIES_DOC)
@@ -305,6 +319,22 @@ def reserve(reservations: dict[str, str], dry_run: bool) -> int:
             data = snap.to_dict() or {}
             if "reserved" in data:
                 already += 1
+            elif data.get("billing-account-id") is None and not _has_policies(db, name):
+                # SEC-06 CTRL-2: a namespace nobody owns or pays for is
+                # claimable by any billing admin. The marker is MERGED in, so
+                # every field already on the document is kept; an existing
+                # `status` moves to `previous-status` rather than being lost.
+                marked += 1
+                print(f"  {'WOULD MARK' if dry_run else 'MARKED'}   {name} (unowned, keeps {sorted(data)})\n             {reserved_status}")
+                if not dry_run:
+                    marker = {
+                        "reserved": True,
+                        "status": reserved_status,
+                        "reserved_at": int(time.time() * 1000),
+                    }
+                    if "status" in data:
+                        marker["previous-status"] = data["status"]
+                    ref.update(marker)
             else:
                 # A real workspace under a name we wanted. Never overwritten:
                 # $properties carries deletion/egress guards and the owning
@@ -328,6 +358,7 @@ def reserve(reservations: dict[str, str], dry_run: bool) -> int:
 
     print(
         f"\n{created} {'to reserve' if dry_run else 'reserved'}, "
+        f"{marked} unowned existing {'to mark' if dry_run else 'marked'}, "
         f"{already} already reserved, {in_use} already a real workspace"
     )
     return in_use

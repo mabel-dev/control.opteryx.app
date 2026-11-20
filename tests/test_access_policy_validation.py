@@ -165,3 +165,33 @@ def test_lookup_user_record_returns_none_when_not_found(monkeypatch):
     monkeypatch.setattr("app.routes.v1.access._get_firestore_client", lambda database=None: db)
 
     assert _lookup_user_record("nobody") is None
+
+
+def test_reservation_marks_only_an_unowned_existing_namespace(monkeypatch):
+    # SEC-06 CTRL-2: `system` etc. had a `$properties` but no `reserved`, so the
+    # script skipped them and any billing admin could claim them. An existing
+    # doc is marked only when nobody pays for it and nobody holds a policy on it.
+    import importlib.util
+    import pathlib
+
+    path = pathlib.Path(__file__).resolve().parents[1] / "scripts" / "reserve_workspace_names.py"
+    spec = importlib.util.spec_from_file_location("reserve_workspace_names", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    db = FakeFirestore()
+    db.seed("unowned/$properties", {"note": "kept", "status": "old prose"})
+    db.seed("paid/$properties", {"billing-account-id": "acct1"})
+    db.seed("granted/$properties", {})
+    db.seed("granted/$policies/access/p1", {"principal": "alice", "role": "owner", "pattern": "granted.*"})
+    monkeypatch.setattr(module, "_catalog_database", lambda: "catalogs")
+    monkeypatch.setattr(module, "_get_firestore_client", lambda database: db)
+
+    in_use = module.reserve({"unowned": "s", "paid": "s", "granted": "s"}, dry_run=False)
+
+    assert in_use == 2
+    assert db._store["unowned/$properties"]["reserved"] is True
+    assert db._store["unowned/$properties"]["note"] == "kept"
+    assert db._store["unowned/$properties"]["previous-status"] == "old prose"
+    assert "reserved" not in db._store["paid/$properties"]
+    assert "reserved" not in db._store["granted/$properties"]

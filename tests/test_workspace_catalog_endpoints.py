@@ -184,9 +184,13 @@ def _seed_workspace(db, name=WS, members=None):
         )
 
 
+# Google auth: opteryx-iceberg only presents Opteryx's identity to BigLake.
 ICEBERG_BODY = {
     "kind": "iceberg",
-    "config": {"uri": "https://example", "auth": {"type": "google"}},
+    "config": {
+        "uri": "https://biglake.googleapis.com/iceberg/v1/restcatalog",
+        "auth": {"type": "google"},
+    },
 }
 
 
@@ -351,6 +355,90 @@ def test_ambient_with_secret_is_400(db, binding_lib, as_identity):
     )
     assert response.status_code == 400
     assert "ambient" in response.json()["detail"]
+
+
+# ---------------------------------------------------------------------------
+# PUT: the Iceberg allow-list is enforced at write time
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        # SEC-06: code execution through pyiceberg's custom auth manager
+        {
+            "uri": "https://example",
+            "auth": {"type": "custom", "impl": "subprocess.Popen", "custom": {"args": ["id"]}},
+        },
+        # SEC-06: Opteryx's own Google token sent to an address the tenant chose
+        {"uri": "https://attacker.example/", "auth": {"type": "google"}},
+        {"uri": "http://169.254.169.254/computeMetadata/v1/"},
+        {"uri": "https://example", "py-io-impl": "subprocess.getoutput"},
+        {"uri": "https://example", "catalog_type": "sql"},
+    ],
+)
+def test_an_iceberg_binding_outside_the_allow_list_is_400_and_not_stored(
+    db, binding_lib, as_identity, config
+):
+    _seed_workspace(db)
+    as_identity("olive")
+    response = client.put(
+        f"/v1/workspaces/{WS}/catalog", json={"kind": "iceberg", "config": config}
+    )
+    assert response.status_code == 400, response.text
+    assert response.json()["detail"].startswith("opteryx-iceberg:")
+    assert binding_lib.bindings == {}
+
+
+def test_preserve_sql_case_on_an_iceberg_binding_is_400_and_not_stored(db, binding_lib, as_identity):
+    """The worker does not pass the flag to an Iceberg catalog, so a stored
+    True would be a setting that silently does nothing."""
+    _seed_workspace(db)
+    as_identity("olive")
+    response = client.put(
+        f"/v1/workspaces/{WS}/catalog", json={**ICEBERG_BODY, "preserve_sql_case": True}
+    )
+    assert response.status_code == 400, response.text
+    assert "preserve_sql_case" in response.json()["detail"]
+    assert binding_lib.bindings == {}
+
+
+def test_a_stored_credential_is_checked_where_it_will_be_injected(
+    db, binding_lib, kms_lib, kms_configured, as_identity
+):
+    _seed_workspace(db)
+    as_identity("olive")
+    response = client.put(
+        f"/v1/workspaces/{WS}/catalog", json=_stored_body(inject_as="header.Authorization")
+    )
+    assert response.status_code == 400, response.text
+    assert "not allowed" in response.json()["detail"]
+    assert binding_lib.bindings == {}
+    # the stand-in value is checked, never the secret
+    assert SECRET not in response.text
+
+
+def test_the_documented_polaris_binding_is_accepted(
+    db, binding_lib, kms_lib, kms_configured, as_identity
+):
+    _seed_workspace(db)
+    as_identity("olive")
+    config = {
+        "catalog_type": "rest",
+        "uri": "https://polaris.example.com/api/catalog",
+        "oauth2-server-uri": "https://polaris.example.com/api/catalog/v1/oauth/tokens",
+        "warehouse": "opteryx_fixture",
+        "scope": "PRINCIPAL_ROLE:ALL",
+        "header.X-Iceberg-Access-Delegation": "",
+    }
+    body = {
+        "kind": "iceberg",
+        "config": config,
+        "auth": {"mode": "stored", "secret": SECRET, "inject_as": "credential"},
+    }
+    response = client.put(f"/v1/workspaces/{WS}/catalog", json=body)
+    assert response.status_code == 200, response.text
+    assert binding_lib.bindings[WS].config == config
 
 
 # ---------------------------------------------------------------------------
