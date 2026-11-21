@@ -468,6 +468,17 @@ def test_a_secret_store_that_raises_is_refused(monkeypatch):
     assert exc.value.status_code == 403
 
 
+@pytest.mark.parametrize("supplied", [None, ""])
+def test_a_request_without_a_token_reads_no_secret(monkeypatch, supplied):
+    """SEC-06 CTRL-7: an anonymous request must not cost a Secret Manager access."""
+    get, asked = _secrets({NEW: "n0tify", LEGACY: "s3cret"})
+    monkeypatch.setattr(deps, "get_secret_value", get)
+    with pytest.raises(HTTPException) as exc:
+        deps.require_notification_token(x_admin_token=supplied)
+    assert exc.value.status_code == 403
+    assert asked == []
+
+
 def test_an_empty_legacy_secret_does_not_match_an_empty_token(monkeypatch):
     """An empty secret must not become an empty-string password that a caller
     can match by sending nothing."""

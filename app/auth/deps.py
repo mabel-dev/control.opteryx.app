@@ -213,6 +213,12 @@ def require_notification_token(
     caller, the legacy one included: the migration must not quietly run on
     the old secret because the new one was never granted.
     """
+    # Checked before any secret is read, so a request with no token costs no
+    # Secret Manager access (SEC-06 CTRL-7).
+    if not x_admin_token:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN, detail="invalid notification token"
+        )
     expected = _read_secret(NOTIFICATIONS_TOKEN_SECRET)
     if not expected:
         logger.error(
@@ -221,10 +227,6 @@ def require_notification_token(
         )
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN, detail="notifications not permitted"
-        )
-    if not x_admin_token:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN, detail="invalid notification token"
         )
     if hmac.compare_digest(str(x_admin_token), str(expected)):
         return
