@@ -168,8 +168,37 @@ def extract_identity_and_scopes_from_claims(claims: Dict[str, Any]) -> tuple[str
     return identity, scopes
 
 
-def require_admin_token(x_admin_token: Optional[str] = Header(None)) -> None:
-    """Require the shared service-to-service admin secret.
+# The secret a notification PRODUCER holds (worker, jobs, upload, dispatch,
+# agent, xb500). It opens `POST /v1/internal/notifications` and nothing else:
+# no other route in this service and no route in any other service reads it.
+# That is the point of it. Producers run code we do not fully control (the
+# worker runs customer SQL), so what they hold must be worth no more than a
+# bell.
+NOTIFICATIONS_TOKEN_SECRET = "notifications-producer-token"
+
+# MIGRATION ONLY (SEC-02, 2026-11-21). Producers used to send the platform-wide
+# break-glass secret, the one authenticate.opteryx's admin routes check (reset
+# any client's secret, mint any client's credentials). It is still accepted
+# here until every producer has moved, and each use is logged as
+# `notifications.legacy_admin_token` so the cut-over can be proven from the logs
+# rather than assumed. Removing this constant and the branch that reads it is a
+# step in opteryx-infrastructure/docs/sec-02/notifications-token-runbook.md;
+# `sudo-password` is rotated only after that.
+LEGACY_ADMIN_SECRET = "sudo-password"
+
+
+def _read_secret(secret_name: str) -> Optional[str]:
+    try:
+        return get_secret_value(secret_name) or None
+    except Exception:
+        return None
+
+
+def require_notification_token(
+    x_admin_token: Optional[str] = Header(None),
+    user_agent: Optional[str] = Header(None),
+) -> None:
+    """Require the notification producers' shared secret.
 
     Used by the notification writer, which no human calls: a producer is
     `jobs` finishing a query or `upload` finishing an import, neither of which
@@ -177,19 +206,39 @@ def require_admin_token(x_admin_token: Optional[str] = Header(None)) -> None:
     route does not simply forward the caller's token the way the service
     account routes do - there is no caller to forward.
 
-    The secret is the fleet-wide `sudo-password`, the same one
-    authenticate.opteryx's admin routes check. A deployment that cannot read it
-    refuses admin actions rather than permitting them.
-    """
-    admin_token = None
-    try:
-        admin_token = get_secret_value("sudo-password")
-    except Exception:
-        admin_token = None
+    The header keeps its old name, `X-Admin-Token`, so a producer moves by
+    changing which secret it sends and nothing else.
 
-    if not admin_token:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN, detail="admin actions not permitted"
+    A deployment that cannot read `NOTIFICATIONS_TOKEN_SECRET` refuses every
+    caller, the legacy one included: the migration must not quietly run on
+    the old secret because the new one was never granted.
+    """
+    expected = _read_secret(NOTIFICATIONS_TOKEN_SECRET)
+    if not expected:
+        logger.error(
+            f"notifications.token_secret_unreadable - secret={NOTIFICATIONS_TOKEN_SECRET}; "
+            "every notification write is refused until this service can read it"
         )
-    if not x_admin_token or not hmac.compare_digest(str(x_admin_token), str(admin_token)):
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="invalid admin token")
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN, detail="notifications not permitted"
+        )
+    if not x_admin_token:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN, detail="invalid notification token"
+        )
+    if hmac.compare_digest(str(x_admin_token), str(expected)):
+        return
+
+    legacy = _read_secret(LEGACY_ADMIN_SECRET)
+    if legacy and hmac.compare_digest(str(x_admin_token), str(legacy)):
+        # Named so the runbook's log query finds every producer still on it.
+        # The user agent is the only thing that says WHICH producer: the
+        # catalog library sends its own, the worker's direct call sends
+        # python-requests'.
+        logger.warning(
+            f"notifications.legacy_admin_token - a producer sent {LEGACY_ADMIN_SECRET} "
+            f"instead of {NOTIFICATIONS_TOKEN_SECRET}; user_agent={user_agent!r}"
+        )
+        return
+
+    raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="invalid notification token")

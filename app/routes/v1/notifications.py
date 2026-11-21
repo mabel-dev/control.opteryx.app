@@ -11,7 +11,9 @@ Two audiences, two auth schemes, and the split is the point:
     account's notifications.
 
   - **The writer** is a producing service - `jobs` on a long-running query,
-    `upload` on a finished import - on the `X-Admin-Token` shared secret. This
+    `upload` on a finished import - on the producers' shared secret,
+    `notifications-producer-token`, sent as `X-Admin-Token` (see
+    `deps.require_notification_token`; that secret opens this route only). This
     service stays the only writer to `notifications/{client_id}/items`: if
     four services wrote there directly, four services would own the document
     shape. Producers *inside* this service call `notifications.create()`
@@ -34,8 +36,8 @@ from pydantic import Field
 
 from app import notifications
 from app.auth.deps import extract_identity_and_scopes_from_claims
-from app.auth.deps import require_admin_token
 from app.auth.deps import require_bearer_token
+from app.auth.deps import require_notification_token
 from app.docs import docs_metadata
 
 logger = get_logger()
@@ -151,7 +153,7 @@ def dismiss_notification(
 @router.post(
     "/v1/internal/notifications",
     status_code=status.HTTP_201_CREATED,
-    dependencies=[Depends(require_admin_token)],
+    dependencies=[Depends(require_notification_token)],
     **docs_metadata(
         public=False,
         summary="Create a notification",

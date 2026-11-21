@@ -382,54 +382,107 @@ def test_scopes_are_read_from_every_issuer_shape(claims, expected):
 
 
 # --------------------------------------------------------------------------
-# `require_admin_token` -- the service-to-service secret
+# `require_notification_token` -- the producers' service-to-service secret
 # --------------------------------------------------------------------------
 
+NEW = deps.NOTIFICATIONS_TOKEN_SECRET
+LEGACY = deps.LEGACY_ADMIN_SECRET
 
-def test_admin_token_is_refused_when_the_secret_cannot_be_read(monkeypatch):
-    """"A deployment that cannot read it refuses admin actions rather than
-    permitting them" -- `deps.require_admin_token`'s own docstring.
 
-    The failure mode this forbids is a deployment with no Secret Manager access
-    treating every caller as an admin, which would open
-    `POST /v1/internal/notifications` to the world.
-    """
+def _secrets(values):
+    """A `get_secret_value` double that serves `values` by secret name and
+    records every name asked for. A name not in `values` is unreadable."""
+    asked = []
+
+    def _get(name):
+        asked.append(name)
+        return values.get(name)
+
+    return _get, asked
+
+
+def test_the_notification_secret_is_not_the_platform_admin_secret():
+    """The whole reason this gate exists. If the two names were ever made
+    equal again, every producer would once more hold the secret that resets
+    any client's credentials in authenticate.opteryx."""
+    assert NEW == "notifications-producer-token"
+    assert LEGACY == "sudo-password"
+    assert NEW != LEGACY
+
+
+def test_the_notification_token_is_accepted_without_reading_the_admin_secret(monkeypatch):
+    get, asked = _secrets({NEW: "n0tify", LEGACY: "s3cret"})
+    monkeypatch.setattr(deps, "get_secret_value", get)
+    assert deps.require_notification_token(x_admin_token="n0tify") is None
+    # A producer on the new secret never causes this service to touch the old one.
+    assert asked == [NEW]
+
+
+def test_the_legacy_admin_secret_is_accepted_during_the_migration_and_logged(monkeypatch):
+    get, asked = _secrets({NEW: "n0tify", LEGACY: "s3cret"})
+    monkeypatch.setattr(deps, "get_secret_value", get)
+    logged = []
+    monkeypatch.setattr(deps.logger, "warning", lambda msg, *a, **k: logged.append(msg))
+
+    assert (
+        deps.require_notification_token(x_admin_token="s3cret", user_agent="python-requests/2.32")
+        is None
+    )
+    assert asked == [NEW, LEGACY]
+    # The runbook's cut-over check searches for this event; the user agent is
+    # what names the producer still on the old secret.
+    assert len(logged) == 1
+    assert "notifications.legacy_admin_token" in logged[0]
+    assert "python-requests/2.32" in logged[0]
+    # The value itself is never logged.
+    assert "s3cret" not in logged[0]
+
+
+@pytest.mark.parametrize("values", [{}, {LEGACY: "s3cret"}, {NEW: "", LEGACY: "s3cret"}])
+def test_everything_is_refused_when_the_notification_secret_cannot_be_read(monkeypatch, values):
+    """Including the legacy secret: a control that was never granted the new
+    secret must fail loudly, not run the whole migration on the old one."""
+    get, asked = _secrets(values)
+    monkeypatch.setattr(deps, "get_secret_value", get)
+    logged = []
+    monkeypatch.setattr(deps.logger, "error", lambda msg, *a, **k: logged.append(msg))
+
+    with pytest.raises(HTTPException) as exc:
+        deps.require_notification_token(x_admin_token="s3cret")
+    assert exc.value.status_code == 403
+    assert asked == [NEW]
+    assert len(logged) == 1 and "notifications.token_secret_unreadable" in logged[0]
+
+
+def test_a_secret_store_that_raises_is_refused(monkeypatch):
+    """"Refuses rather than permits": the failure mode this forbids is a
+    deployment with no Secret Manager access treating every caller as a
+    producer, which would open `POST /v1/internal/notifications` to the world."""
 
     def _boom(name):
         raise RuntimeError("secret manager unavailable")
 
     monkeypatch.setattr(deps, "get_secret_value", _boom)
     with pytest.raises(HTTPException) as exc:
-        deps.require_admin_token(x_admin_token="anything")
+        deps.require_notification_token(x_admin_token="anything")
     assert exc.value.status_code == 403
 
 
-def test_admin_token_is_refused_when_the_secret_is_empty(monkeypatch):
+def test_an_empty_legacy_secret_does_not_match_an_empty_token(monkeypatch):
     """An empty secret must not become an empty-string password that a caller
     can match by sending nothing."""
-    monkeypatch.setattr(deps, "get_secret_value", lambda name: "")
+    monkeypatch.setattr(deps, "get_secret_value", _secrets({NEW: "n0tify", LEGACY: ""})[0])
+    for supplied in (None, ""):
+        with pytest.raises(HTTPException) as exc:
+            deps.require_notification_token(x_admin_token=supplied)
+        assert exc.value.status_code == 403
+
+
+@pytest.mark.parametrize(
+    "supplied", [None, "", "wrong", NEW, LEGACY, "n0tify-extra", "s3cret-extra", "n0tif"]
+)
+def test_a_wrong_or_missing_token_is_403(monkeypatch, supplied):
+    monkeypatch.setattr(deps, "get_secret_value", _secrets({NEW: "n0tify", LEGACY: "s3cret"})[0])
     with pytest.raises(HTTPException) as exc:
-        deps.require_admin_token(x_admin_token="")
+        deps.require_notification_token(x_admin_token=supplied)
     assert exc.value.status_code == 403
-
-
-@pytest.mark.parametrize("supplied", [None, "", "wrong", "sudo-password", "s3cret-extra"])
-def test_a_wrong_or_missing_admin_token_is_403(monkeypatch, supplied):
-    monkeypatch.setattr(deps, "get_secret_value", lambda name: "s3cret")
-    with pytest.raises(HTTPException) as exc:
-        deps.require_admin_token(x_admin_token=supplied)
-    assert exc.value.status_code == 403
-
-
-def test_the_correct_admin_token_is_accepted(monkeypatch):
-    monkeypatch.setattr(deps, "get_secret_value", lambda name: "s3cret")
-    assert deps.require_admin_token(x_admin_token="s3cret") is None
-
-
-def test_the_admin_secret_is_the_fleet_sudo_password(monkeypatch):
-    """Which secret is read is a cross-service contract -- authenticate.opteryx
-    checks the same one. Asserted so a rename here cannot silently diverge."""
-    asked = []
-    monkeypatch.setattr(deps, "get_secret_value", lambda name: asked.append(name) or "s3cret")
-    deps.require_admin_token(x_admin_token="s3cret")
-    assert asked == ["sudo-password"]

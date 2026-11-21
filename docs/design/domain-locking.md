@@ -700,10 +700,14 @@ The first four reuse `_require_billing_admin` exactly as the existing routes do,
 including its 404-not-403 treatment of a non-member (so account existence is not
 probeable).
 
-**Platform override.** `app/auth/deps.py:require_admin_token` already exists — the
-fleet-wide `sudo-password` from the secret store, the same one
-authenticate.opteryx's admin routes check, and it refuses rather than permits when
-the secret cannot be read. The override reuses it:
+**Platform override.** This needs a platform-admin gate, which this service no
+longer has. `require_admin_token` (the fleet-wide `sudo-password`) was replaced on
+2026-11-21 by `require_notification_token`, which opens
+`POST /v1/internal/notifications` only and accepts `sudo-password` only during
+SEC-02's producer migration. **Don't reuse it here:** every notification producer,
+including the worker that runs customer SQL, holds that secret. DOM-11 needs its
+own gate on `sudo-password` (or its successor), refusing rather than permitting
+when the secret can't be read. The override then looks like:
 
 ```
 POST /v1/admin/domains/{domain}/override
@@ -991,7 +995,7 @@ which is why it is last among the user-visible ones and strictly after the lock
 itself works.
 
 **DOM-11 — Platform override.** `POST /v1/admin/domains/{domain}/override`,
-`domain_overrides/{id}` with a TTL, required reason, `require_admin_token`,
+`domain_overrides/{id}` with a TTL, required reason, a platform-admin gate (not `require_notification_token`),
 `domain.override_used` at grant and at use.
 
 **DOM-12 — Admin UI** (web repo). Claim, show the TXT record, verify, policy

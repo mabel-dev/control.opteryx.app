@@ -57,8 +57,13 @@ def db(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def admin_secret(monkeypatch):
-    monkeypatch.setattr("app.auth.deps.get_secret_value", lambda name: "admin-secret")
+def producer_secrets(monkeypatch):
+    """Served by NAME, so a test can tell which secret a request matched."""
+    values = {
+        "notifications-producer-token": "producer-secret",
+        "sudo-password": "legacy-admin-secret",
+    }
+    monkeypatch.setattr("app.auth.deps.get_secret_value", values.get)
 
 
 @pytest.fixture
@@ -78,7 +83,7 @@ def _feed(db, client_id):
     }
 
 
-def _create(client_id, **overrides):
+def _create(client_id, token="producer-secret", **overrides):
     payload = {
         "client_id": client_id,
         "kind": "grant.added",
@@ -89,7 +94,7 @@ def _create(client_id, **overrides):
     return client.post(
         "/v1/internal/notifications",
         json=payload,
-        headers={"X-Admin-Token": "admin-secret"},
+        headers={"X-Admin-Token": token},
     )
 
 
@@ -208,6 +213,18 @@ def test_create_requires_admin_token(db):
     )
     assert response.status_code == 403
     assert _feed(db, ALICE) == {}
+
+
+def test_create_refuses_a_wrong_token(db):
+    assert _create(ALICE, token="not-a-secret").status_code == 403
+    assert _feed(db, ALICE) == {}
+
+
+def test_create_still_accepts_the_legacy_admin_secret_during_the_migration(db):
+    """Until every producer has moved to `notifications-producer-token`
+    (opteryx-infrastructure/docs/sec-02/notifications-token-runbook.md)."""
+    assert _create(ALICE, token="legacy-admin-secret").status_code == 201
+    assert len(_feed(db, ALICE)) == 1
 
 
 def test_create_writes_into_the_named_feed(db):
