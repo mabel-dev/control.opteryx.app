@@ -11,13 +11,20 @@ Two audiences, two auth schemes, and the split is the point:
     account's notifications.
 
   - **The writer** is a producing service - `jobs` on a long-running query,
-    `upload` on a finished import - on the producers' shared secret,
-    `notifications-producer-token`, sent as `X-Admin-Token` (see
-    `deps.require_notification_token`; that secret opens this route only). This
-    service stays the only writer to `notifications/{client_id}/items`: if
-    four services wrote there directly, four services would own the document
-    shape. Producers *inside* this service call `notifications.create()`
-    directly and do not go near this route.
+    `upload` on a finished import - on a Google ID token for its own service
+    account, allow-listed by `sub` (`NOTIFICATIONS_PRODUCER_SUBS`), or, while
+    it is being retired, the producers' shared secret
+    `notifications-producer-token` sent as `X-Admin-Token` (see
+    `deps.require_notification_token`). This service stays the only writer to
+    `notifications/{client_id}/items`: if four services wrote there directly,
+    four services would own the document shape. Producers *inside* this
+    service call `notifications.create()` directly and do not go near this
+    route.
+
+A producer can still put any title and body in any principal's feed; what it
+cannot do is make the bell lead out of the Studio. `target.url` must be a
+Studio path (`notifications.validate_target`), so a compromised producer's
+bell can mislead but cannot send the reader to another site.
 """
 
 from typing import Any
@@ -84,6 +91,8 @@ class NotificationCreate(BaseModel):
     kind: str = Field(..., min_length=1, max_length=64)
     title: str = Field(..., min_length=1, max_length=200)
     body: str = Field("", max_length=2000)
+    # Where clicking it goes. `url`, if present, must be a Studio path; a
+    # target that would lead anywhere else is a 400 (`validate_target`).
     target: Optional[Dict[str, Any]] = None
     severity: str = "info"
     expires_at: Optional[int] = None

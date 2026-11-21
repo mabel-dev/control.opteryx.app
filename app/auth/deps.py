@@ -194,11 +194,125 @@ def _read_secret(secret_name: str) -> Optional[str]:
         return None
 
 
+# ---------------------------------------------------------------------------
+# Producers by Google identity (SEC-06 CTRL-7; opteryx-infrastructure
+# docs/sec-02/admin-identity-proposal.md §4).
+#
+# A producer sends `Authorization: Bearer <Google ID token>` minted for its own
+# runtime service account: by Cloud Tasks (`oidc_token` on the task) or by the
+# metadata server (`fetch_id_token`). There is nothing to copy: a token lives
+# under an hour, names one audience, and says which service account sent it.
+#
+# The allow-list holds each producer SA's numeric unique id - the token's `sub` -
+# never its email. An email is recycled: delete a service account, create one
+# with the same name, and the email comes back with none of the history; the
+# `sub` does not (authenticate.opteryx's `app/federated_credentials.py` makes
+# the same rule for the same reason). Find it with
+#   gcloud iam service-accounts describe <email> --format='value(uniqueId)'
+# ---------------------------------------------------------------------------
+
+# Config key: comma-separated numeric `sub`s of the service accounts allowed to
+# write bells. Unset or empty: no identity is a producer, and only the shared
+# token (while it is still accepted) gets through.
+PRODUCER_SUBS_KEY = "NOTIFICATIONS_PRODUCER_SUBS"
+
+# Config key and default for the audience a producer mints its token for. The
+# route's own public URL, so a token minted for any other service is refused
+# here, and one minted for this route is worth nothing anywhere else.
+OIDC_AUDIENCE_KEY = "NOTIFICATIONS_OIDC_AUDIENCE"
+DEFAULT_OIDC_AUDIENCE = "https://control.opteryx.app/v1/internal/notifications"
+
+
+def verify_google_identity(token: str, audience: str) -> dict:
+    """Claims of a Google-issued OIDC identity token, or an exception.
+
+    google-auth checks the signature against Google's published certificates,
+    the expiry, the issuer (`accounts.google.com`) and the audience. The same
+    call dispatch.opteryx's `/tick` makes. Module-level so a test can patch it
+    without touching the network.
+    """
+    from google.auth.transport import requests as google_requests
+    from google.oauth2 import id_token
+
+    return id_token.verify_oauth2_token(token, google_requests.Request(), audience=audience)
+
+
+def _producer_subs() -> frozenset:
+    """The allow-listed producer `sub`s from config.
+
+    An entry that is not all digits is dropped and logged, not matched: it is
+    almost certainly an email pasted where the unique id belongs, and matching
+    on it would be exactly the recycled-name binding this list exists to avoid.
+    """
+    raw = get_config(PRODUCER_SUBS_KEY, "") or ""
+    subs = set()
+    for entry in str(raw).split(","):
+        entry = entry.strip()
+        if not entry:
+            continue
+        if not entry.isdigit():
+            logger.error(
+                f"notifications.producer_subs_invalid_entry - {PRODUCER_SUBS_KEY} holds "
+                f"{entry!r}, which is not a service account's numeric unique id; ignored"
+            )
+            continue
+        subs.add(entry)
+    return frozenset(subs)
+
+
+def _bearer(authorization: Optional[str]) -> Optional[str]:
+    # `isinstance`, because a direct call (a test, an in-process caller) that
+    # omits the argument gets FastAPI's `Header(None)` marker, not None.
+    if not isinstance(authorization, str):
+        return None
+    scheme, _, token = authorization.partition(" ")
+    if scheme.lower() != "bearer" or not token.strip():
+        return None
+    return token.strip()
+
+
+def _producer_identity(token: str) -> tuple[str, str]:
+    """`(sub, email)` of an allow-listed producer, or HTTPException."""
+    allowed = _producer_subs()
+    if not allowed:
+        # Refused BEFORE verifying: there is nothing to compare the token to,
+        # and verifying would cost a fetch of Google's certificates for a
+        # request that cannot pass.
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="no notification producer identities are configured",
+        )
+    audience = get_config(OIDC_AUDIENCE_KEY, DEFAULT_OIDC_AUDIENCE) or DEFAULT_OIDC_AUDIENCE
+    try:
+        claims = verify_google_identity(token, audience)
+    except Exception as exc:  # any verification failure is a 401, whatever its type
+        logger.info(f"notifications.oidc_token_rejected - {type(exc).__name__}: {exc}")
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="invalid or expired identity token",
+            headers={"WWW-Authenticate": "Bearer"},
+        ) from exc
+
+    sub = str(claims.get("sub") or "")
+    email = str(claims.get("email") or "")
+    if sub not in allowed:
+        logger.warning(
+            f"notifications.oidc_not_a_producer - sub={sub or '(absent)'} "
+            f"email={email or '(absent)'} is not in {PRODUCER_SUBS_KEY}"
+        )
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"{email or 'this identity'} is not a notification producer",
+        )
+    return sub, email
+
+
 def require_notification_token(
     x_admin_token: Optional[str] = Header(None),
     user_agent: Optional[str] = Header(None),
+    authorization: Optional[str] = Header(None),
 ) -> None:
-    """Require the notification producers' shared secret.
+    """Require a notification producer: by Google identity, or by shared secret.
 
     Used by the notification writer, which no human calls: a producer is
     `jobs` finishing a query or `upload` finishing an import, neither of which
@@ -206,13 +320,55 @@ def require_notification_token(
     route does not simply forward the caller's token the way the service
     account routes do - there is no caller to forward.
 
-    The header keeps its old name, `X-Admin-Token`, so a producer moves by
-    changing which secret it sends and nothing else.
+    Two ways in, during the move from one to the other:
+
+      - **OIDC** (the destination): `Authorization: Bearer <Google ID token>`
+        for `DEFAULT_OIDC_AUDIENCE`, from a service account whose `sub` is in
+        `NOTIFICATIONS_PRODUCER_SUBS`. Reads no secret.
+      - **The shared secret** (interim, being retired): `X-Admin-Token` holding
+        `notifications-producer-token`, or `sudo-password` until the runbook's
+        phase F.
+
+    Every accepted request logs `notifications.producer_auth path=<path>`, one
+    line each, so the shared secret's retirement can be proven from the logs:
+    when no `path=shared_token` line has appeared for the agreed window, no
+    producer depends on it. (A `sudo-password` request logs the runbook's
+    `notifications.legacy_admin_token` instead, as before.)
+
+    A request carrying both is judged on its bearer first. If the bearer is
+    refused and a shared secret is also present, the secret is tried and the
+    refusal is logged as `notifications.oidc_fallback`. This makes the deploy
+    order free during the dual-accept phase (a producer can ship OIDC before
+    its `sub` is allow-listed) at no cost to security: the secret alone would
+    have been accepted anyway. Once the secret is retired, the fallback has
+    nothing to fall back to.
 
     A deployment that cannot read `NOTIFICATIONS_TOKEN_SECRET` refuses every
-    caller, the legacy one included: the migration must not quietly run on
-    the old secret because the new one was never granted.
+    caller on the secret path, the legacy one included: the migration must not
+    quietly run on the old secret because the new one was never granted.
     """
+    # A direct call that omits an argument gets FastAPI's `Header(None)`
+    # marker, which is truthy; it must read as "no header", not as a token.
+    if not isinstance(x_admin_token, str):
+        x_admin_token = None
+    if not isinstance(user_agent, str):
+        user_agent = None
+
+    bearer = _bearer(authorization)
+    if bearer:
+        try:
+            sub, email = _producer_identity(bearer)
+        except HTTPException as refused:
+            if not x_admin_token:
+                raise
+            logger.warning(
+                f"notifications.oidc_fallback - bearer refused ({refused.detail}); "
+                f"trying the shared token; user_agent={user_agent!r}"
+            )
+        else:
+            logger.info(f"notifications.producer_auth path=oidc sub={sub} email={email}")
+            return
+
     # Checked before any secret is read, so a request with no token costs no
     # Secret Manager access (SEC-06 CTRL-7).
     if not x_admin_token:
@@ -229,6 +385,10 @@ def require_notification_token(
             status_code=status.HTTP_403_FORBIDDEN, detail="notifications not permitted"
         )
     if hmac.compare_digest(str(x_admin_token), str(expected)):
+        # The user agent is the only thing that says WHICH producer is still on
+        # the shared secret: the catalog library sends its own, the worker's and
+        # xb500's direct calls send python-requests'.
+        logger.info(f"notifications.producer_auth path=shared_token user_agent={user_agent!r}")
         return
 
     legacy = _read_secret(LEGACY_ADMIN_SECRET)

@@ -35,6 +35,7 @@ whose provenance is gone.
 
 from __future__ import annotations
 
+import re
 import time
 import uuid
 from datetime import datetime
@@ -80,6 +81,63 @@ def _ms_to_timestamp(ms: int) -> datetime:
 
 SEVERITIES = ("info", "action")
 
+# Where a bell may send its reader: a page of the Studio, and nowhere else
+# (SEC-06 CTRL-7, decision D5 in opteryx-infrastructure
+# docs/sec-02/admin-identity-proposal.md).
+#
+# The Studio's bell (web.opteryx `static/js/notifications.js`, `navigate`)
+# assigns `target.url` to `location.href`. Anything a producer puts there is
+# followed on one click from a trusted UI: `https://evil.example/login` is a
+# phishing page with our bell's credibility, and `javascript:` runs in the
+# Studio's origin. Producers are the services least trusted here (the worker
+# runs customer SQL), so the feed refuses any `url` that is not a same-origin
+# path under `/studio/`.
+#
+# The pattern is an allow-list of characters, not a block-list of schemes: it
+# starts with exactly one `/`, so no scheme and no protocol-relative `//host`;
+# no backslash, which browsers read as `/` (`/\evil.example`); and a query and
+# fragment of plain URL characters, for a page that takes a parameter. `..` and
+# `//` inside the path are refused separately below.
+STUDIO_URL_PATTERN = re.compile(
+    r"/studio/[A-Za-z0-9._~/-]*"
+    r"(?:\?[A-Za-z0-9._~%/=&+,:-]*)?"
+    r"(?:#[A-Za-z0-9._~%/=&+,:-]*)?"
+)
+# `route` is the Studio shell's own name for the page (`permissions`,
+# `settings`), set as `location.hash` and handed to `render_route`.
+STUDIO_ROUTE_PATTERN = re.compile(r"[A-Za-z0-9_-]{1,64}")
+MAX_TARGET_URL = 512
+
+
+def validate_target(target: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """`target` unchanged if it can only lead into the Studio; ValueError if not.
+
+    Only the two fields the Studio navigates on are checked: `url` and `route`.
+    Other keys are data the bell displays nothing of and follows nowhere - the
+    catalog's task bells carry `{kind, workspace, collection, object}` - so they
+    pass as they are.
+    """
+    if not target:
+        return None
+    if not isinstance(target, dict):
+        raise ValueError("target must be an object")
+    if "url" in target:
+        url = target["url"]
+        path = url.split("?", 1)[0].split("#", 1)[0] if isinstance(url, str) else ""
+        if (
+            not isinstance(url, str)
+            or len(url) > MAX_TARGET_URL
+            or not STUDIO_URL_PATTERN.fullmatch(url)
+            or "//" in path
+            or any(segment in ("..", ".") for segment in path.split("/"))
+        ):
+            raise ValueError("target.url must be a Studio path, beginning /studio/")
+    if "route" in target:
+        route = target["route"]
+        if not isinstance(route, str) or not STUDIO_ROUTE_PATTERN.fullmatch(route):
+            raise ValueError("target.route must be a Studio route name")
+    return target
+
 
 def notifications_ref(db, client_id: str):
     """The notification feed for `client_id`.
@@ -121,6 +179,9 @@ def new_notification_doc(
         raise ValueError("title is required")
     if severity not in SEVERITIES:
         raise ValueError(f"severity must be one of {SEVERITIES}, got {severity!r}")
+    # Here rather than on the route, so the in-process producers (the Stripe
+    # webhook's billing bells) are held to the same rule as the HTTP ones.
+    target = validate_target(target)
 
     created = now_ms if now_ms is not None else _now_ms()
 
@@ -307,6 +368,7 @@ __all__ = [
     "notifications_ref",
     "notification_ref",
     "new_notification_doc",
+    "validate_target",
     "create",
     "list_for",
     "mark_read",

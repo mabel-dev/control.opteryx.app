@@ -365,3 +365,117 @@ def test_feed_hangs_off_a_control_owned_root():
     fake = FakeFirestore()
     ref = notifications.notification_ref(fake, ALICE, "abc")
     assert ref.path == f"notifications/{ALICE}/items/abc"
+
+
+# ------------------------------------------------------------ OIDC, end to end
+
+
+def test_a_producer_on_a_google_identity_token_can_write(db, monkeypatch):
+    monkeypatch.setattr(
+        "app.auth.deps.get_config",
+        lambda key, default=None: {"NOTIFICATIONS_PRODUCER_SUBS": "111222333444555666777"}.get(
+            key, default
+        ),
+    )
+    monkeypatch.setattr(
+        "app.auth.deps.verify_google_identity",
+        lambda token, audience: {
+            "sub": "111222333444555666777",
+            "email": "p@x.iam.gserviceaccount.com",
+        },
+    )
+    response = client.post(
+        "/v1/internal/notifications",
+        json={"client_id": ALICE, "kind": "grant.added", "title": "hi"},
+        headers={"Authorization": "Bearer a-google-id-token"},
+    )
+    assert response.status_code == 201
+    assert len(_feed(db, ALICE)) == 1
+
+
+def test_a_google_identity_not_allow_listed_cannot_write(db, monkeypatch):
+    monkeypatch.setattr(
+        "app.auth.deps.get_config",
+        lambda key, default=None: {"NOTIFICATIONS_PRODUCER_SUBS": "111222333444555666777"}.get(
+            key, default
+        ),
+    )
+    monkeypatch.setattr(
+        "app.auth.deps.verify_google_identity",
+        lambda token, audience: {"sub": "999", "email": "someone@gmail.com"},
+    )
+    response = client.post(
+        "/v1/internal/notifications",
+        json={"client_id": ALICE, "kind": "grant.added", "title": "hi"},
+        headers={"Authorization": "Bearer a-google-id-token"},
+    )
+    assert response.status_code == 403
+    assert _feed(db, ALICE) == {}
+
+
+# ------------------------------------------------ target: Studio paths only (D5)
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        {"url": "/studio/billing.html"},
+        {"url": "/studio/permissions.html", "route": "permissions"},
+        {"url": "/studio/manage-dataset.html?dataset=finance.ledger#history"},
+        # The catalog's task bells: an object reference the Studio does not
+        # navigate on. No `url`, nothing to check.
+        {"kind": "task", "workspace": "acme", "collection": "ops", "object": "nightly"},
+        None,
+    ],
+)
+def test_a_studio_target_is_accepted(db, target):
+    assert _create(ALICE, target=target).status_code == 201
+    assert len(_feed(db, ALICE)) == 1
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        {"url": "https://evil.example/login"},
+        {"url": "http://control.opteryx.app/studio/billing.html"},
+        {"url": "//evil.example/studio/billing.html"},
+        {"url": "/\\evil.example/studio/"},
+        {"url": "javascript:alert(document.cookie)"},
+        {"url": "JaVaScRiPt:alert(1)"},
+        {"url": "data:text/html,<script>alert(1)</script>"},
+        {"url": "/studio/../login.html"},
+        {"url": "/studio//evil.example"},
+        {"url": "/studio/./billing.html"},
+        {"url": "/docs/index.html"},
+        {"url": "studio/billing.html"},
+        {"url": "/studio/billing.html\nSet-Cookie: x=1"},
+        {"url": '/studio/billing.html?next=https://evil.example"<'},
+        {"url": "/studio/" + "a" * 600},
+        {"url": 42},
+        {"url": ["/studio/billing.html"]},
+        {"url": "/studio/billing.html", "route": "../../evil"},
+        {"url": "/studio/billing.html", "route": "javascript:alert(1)"},
+        {"route": ""},
+    ],
+)
+def test_a_target_that_leads_out_of_the_studio_is_refused(db, target):
+    """D5: a producer can write any title and body, but its bell can only lead
+    to a page of the Studio. The bell assigns `url` to `location.href`."""
+    response = _create(ALICE, target=target)
+    assert response.status_code == 400, response.text
+    assert "target" in response.json()["detail"]
+    assert _feed(db, ALICE) == {}
+
+
+def test_in_process_producers_are_held_to_the_same_target_rule():
+    """The rule lives in the document shape, so the Stripe webhook's in-process
+    bells meet it too - and its own constant passes."""
+    from app import notifications
+    from app.routes.v1.stripe_webhook import BILLING_PAGE
+
+    assert (
+        notifications.new_notification_doc("billing.x", "t", target=BILLING_PAGE)["target"]
+        == BILLING_PAGE
+    )
+    with pytest.raises(ValueError):
+        notifications.new_notification_doc("billing.x", "t", target={"url": "https://evil.example"})

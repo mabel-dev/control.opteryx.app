@@ -497,3 +497,162 @@ def test_a_wrong_or_missing_token_is_403(monkeypatch, supplied):
     with pytest.raises(HTTPException) as exc:
         deps.require_notification_token(x_admin_token=supplied)
     assert exc.value.status_code == 403
+
+
+# --------------------------------------------------------------------------
+# Producers by Google identity (SEC-06 CTRL-7)
+# --------------------------------------------------------------------------
+
+PRODUCER_SUB = "104857600000000000001"
+OTHER_SUB = "104857600000000000002"
+PRODUCER_EMAIL = "opteryx-worker@mabeldev.iam.gserviceaccount.com"
+
+
+@pytest.fixture
+def oidc(monkeypatch):
+    """Patch config and the Google verifier; hand back what they recorded.
+
+    `verify_google_identity` is the network boundary (Google's certificates),
+    so it is replaced with a double that accepts the token `good-<sub>` and
+    raises for anything else, as google-auth does for a bad signature, a wrong
+    audience or an expired token.
+    """
+    config = {deps.PRODUCER_SUBS_KEY: PRODUCER_SUB}
+    monkeypatch.setattr(deps, "get_config", lambda key, default=None: config.get(key, default))
+    verified = []
+
+    def _verify(token, audience):
+        verified.append((token, audience))
+        if not token.startswith("good-"):
+            raise ValueError("Could not verify token signature.")
+        sub = token[len("good-") :]
+        return {"sub": sub, "email": PRODUCER_EMAIL, "email_verified": True}
+
+    monkeypatch.setattr(deps, "verify_google_identity", _verify)
+    get, asked = _secrets({NEW: "n0tify", LEGACY: "s3cret"})
+    monkeypatch.setattr(deps, "get_secret_value", get)
+    logged = []
+    for level in ("info", "warning", "error"):
+        monkeypatch.setattr(
+            deps.logger, level, lambda msg, *a, _l=level, **k: logged.append((_l, msg))
+        )
+    return {"config": config, "verified": verified, "asked": asked, "logged": logged}
+
+
+def test_an_allow_listed_producer_is_accepted_without_reading_any_secret(oidc):
+    assert deps.require_notification_token(authorization=f"Bearer good-{PRODUCER_SUB}") is None
+    assert oidc["asked"] == []
+    # Verified for this route's own audience, not some other service's.
+    assert oidc["verified"] == [(f"good-{PRODUCER_SUB}", deps.DEFAULT_OIDC_AUDIENCE)]
+    assert deps.DEFAULT_OIDC_AUDIENCE == "https://control.opteryx.app/v1/internal/notifications"
+
+
+def test_the_accepted_path_is_logged_so_the_shared_token_retirement_can_be_proven(oidc):
+    deps.require_notification_token(authorization=f"Bearer good-{PRODUCER_SUB}")
+    deps.require_notification_token(x_admin_token="n0tify", user_agent="opteryx-catalog/1.0")
+    accepted = [msg for _, msg in oidc["logged"] if "notifications.producer_auth" in msg]
+    assert len(accepted) == 2
+    assert "path=oidc" in accepted[0] and f"sub={PRODUCER_SUB}" in accepted[0]
+    assert "path=shared_token" in accepted[1] and "opteryx-catalog/1.0" in accepted[1]
+    # The secret's value is never logged.
+    assert not any("n0tify" in msg for _, msg in oidc["logged"])
+
+
+def test_the_audience_can_be_configured(oidc):
+    oidc["config"][deps.OIDC_AUDIENCE_KEY] = "https://control.example/v1/internal/notifications"
+    deps.require_notification_token(authorization=f"Bearer good-{PRODUCER_SUB}")
+    assert oidc["verified"][0][1] == "https://control.example/v1/internal/notifications"
+
+
+def test_a_verified_google_identity_not_on_the_allow_list_is_403(oidc):
+    with pytest.raises(HTTPException) as exc:
+        deps.require_notification_token(authorization=f"Bearer good-{OTHER_SUB}")
+    assert exc.value.status_code == 403
+    assert oidc["asked"] == []
+
+
+def test_the_allow_list_matches_on_sub_never_on_email(oidc):
+    """An email is recycled with its name; a `sub` is not. A list holding the
+    email must not let that email's token in."""
+    oidc["config"][deps.PRODUCER_SUBS_KEY] = PRODUCER_EMAIL
+    with pytest.raises(HTTPException) as exc:
+        deps.require_notification_token(authorization=f"Bearer good-{PRODUCER_SUB}")
+    assert exc.value.status_code == 403
+    assert any(
+        level == "error" and "notifications.producer_subs_invalid_entry" in msg
+        for level, msg in oidc["logged"]
+    )
+
+
+def test_the_allow_list_is_comma_separated(oidc):
+    oidc["config"][deps.PRODUCER_SUBS_KEY] = f" {OTHER_SUB} , {PRODUCER_SUB},"
+    assert deps.require_notification_token(authorization=f"Bearer good-{PRODUCER_SUB}") is None
+    assert deps.require_notification_token(authorization=f"Bearer good-{OTHER_SUB}") is None
+
+
+@pytest.mark.parametrize("bad", ["Bearer forged", "Bearer good-", "bearer not-a-jwt"])
+def test_a_token_google_does_not_vouch_for_is_401(oidc, bad):
+    with pytest.raises(HTTPException) as exc:
+        deps.require_notification_token(authorization=bad)
+    assert exc.value.status_code in (401, 403)
+    assert oidc["asked"] == []
+
+
+def test_a_forged_token_is_401(oidc):
+    with pytest.raises(HTTPException) as exc:
+        deps.require_notification_token(authorization="Bearer forged")
+    assert exc.value.status_code == 401
+
+
+@pytest.mark.parametrize("configured", ["", None, " , "])
+def test_with_no_producers_configured_the_token_is_not_even_verified(oidc, configured):
+    oidc["config"][deps.PRODUCER_SUBS_KEY] = configured
+    with pytest.raises(HTTPException) as exc:
+        deps.require_notification_token(authorization=f"Bearer good-{PRODUCER_SUB}")
+    assert exc.value.status_code == 403
+    assert oidc["verified"] == []
+
+
+@pytest.mark.parametrize("authorization", ["Basic abc", "Bearer ", "Bearer", ""])
+def test_a_header_that_is_not_a_bearer_is_ignored_and_the_secret_decides(oidc, authorization):
+    with pytest.raises(HTTPException) as exc:
+        deps.require_notification_token(authorization=authorization)
+    assert exc.value.status_code == 403
+    assert oidc["verified"] == []
+    assert deps.require_notification_token(x_admin_token="n0tify", authorization=authorization) is None
+
+
+def test_a_refused_bearer_falls_back_to_the_shared_token_and_says_so(oidc):
+    """Dual-accept only: a producer that ships OIDC before its `sub` is
+    allow-listed keeps working on the secret it also sends, and the log says
+    its bearer was refused. Accepting here costs nothing: the secret alone
+    would have been accepted anyway."""
+    assert (
+        deps.require_notification_token(
+            authorization=f"Bearer good-{OTHER_SUB}",
+            x_admin_token="n0tify",
+            user_agent="opteryx-catalog/1.0",
+        )
+        is None
+    )
+    messages = [msg for _, msg in oidc["logged"]]
+    assert any("notifications.oidc_fallback" in m for m in messages)
+    assert any("path=shared_token" in m for m in messages)
+
+
+def test_a_refused_bearer_with_a_wrong_shared_token_is_refused(oidc):
+    with pytest.raises(HTTPException) as exc:
+        deps.require_notification_token(authorization="Bearer forged", x_admin_token="wrong")
+    assert exc.value.status_code == 403
+
+
+def test_a_good_bearer_wins_over_a_wrong_shared_token(oidc):
+    """Judged on the bearer first: a producer sending both is accepted on its
+    identity, and the shared token is not even read."""
+    assert (
+        deps.require_notification_token(
+            authorization=f"Bearer good-{PRODUCER_SUB}", x_admin_token="stale"
+        )
+        is None
+    )
+    assert oidc["asked"] == []
