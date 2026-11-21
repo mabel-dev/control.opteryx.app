@@ -220,11 +220,9 @@ def test_create_refuses_a_wrong_token(db):
     assert _feed(db, ALICE) == {}
 
 
-def test_create_still_accepts_the_legacy_admin_secret_during_the_migration(db):
-    """Until every producer has moved to `notifications-producer-token`
-    (opteryx-infrastructure/docs/sec-02/notifications-token-runbook.md)."""
-    assert _create(ALICE, token="legacy-admin-secret").status_code == 201
-    assert len(_feed(db, ALICE)) == 1
+def test_create_refuses_the_platform_admin_secret(db):
+    assert _create(ALICE, token="legacy-admin-secret").status_code == 403
+    assert _feed(db, ALICE) == {}
 
 
 def test_create_writes_into_the_named_feed(db):

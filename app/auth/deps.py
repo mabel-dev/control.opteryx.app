@@ -176,16 +176,6 @@ def extract_identity_and_scopes_from_claims(claims: Dict[str, Any]) -> tuple[str
 # bell.
 NOTIFICATIONS_TOKEN_SECRET = "notifications-producer-token"
 
-# MIGRATION ONLY (SEC-02, 2026-11-21). Producers used to send the platform-wide
-# break-glass secret, the one authenticate.opteryx's admin routes check (reset
-# any client's secret, mint any client's credentials). It is still accepted
-# here until every producer has moved, and each use is logged as
-# `notifications.legacy_admin_token` so the cut-over can be proven from the logs
-# rather than assumed. Removing this constant and the branch that reads it is a
-# step in opteryx-infrastructure/docs/sec-02/notifications-token-runbook.md;
-# `sudo-password` is rotated only after that.
-LEGACY_ADMIN_SECRET = "sudo-password"
-
 
 def _read_secret(secret_name: str) -> Optional[str]:
     try:
@@ -326,14 +316,13 @@ def require_notification_token(
         for `DEFAULT_OIDC_AUDIENCE`, from a service account whose `sub` is in
         `NOTIFICATIONS_PRODUCER_SUBS`. Reads no secret.
       - **The shared secret** (interim, being retired): `X-Admin-Token` holding
-        `notifications-producer-token`, or `sudo-password` until the runbook's
-        phase F.
+        `notifications-producer-token`. `sudo-password`, the platform admin
+        secret producers used to send, is not accepted (SEC-02 phase F).
 
     Every accepted request logs `notifications.producer_auth path=<path>`, one
     line each, so the shared secret's retirement can be proven from the logs:
     when no `path=shared_token` line has appeared for the agreed window, no
-    producer depends on it. (A `sudo-password` request logs the runbook's
-    `notifications.legacy_admin_token` instead, as before.)
+    producer depends on it.
 
     A request carrying both is judged on its bearer first. If the bearer is
     refused and a shared secret is also present, the secret is tried and the
@@ -344,8 +333,7 @@ def require_notification_token(
     nothing to fall back to.
 
     A deployment that cannot read `NOTIFICATIONS_TOKEN_SECRET` refuses every
-    caller on the secret path, the legacy one included: the migration must not
-    quietly run on the old secret because the new one was never granted.
+    caller on the secret path.
     """
     # A direct call that omits an argument gets FastAPI's `Header(None)`
     # marker, which is truthy; it must read as "no header", not as a token.
@@ -389,18 +377,6 @@ def require_notification_token(
         # the shared secret: the catalog library sends its own, the worker's and
         # xb500's direct calls send python-requests'.
         logger.info(f"notifications.producer_auth path=shared_token user_agent={user_agent!r}")
-        return
-
-    legacy = _read_secret(LEGACY_ADMIN_SECRET)
-    if legacy and hmac.compare_digest(str(x_admin_token), str(legacy)):
-        # Named so the runbook's log query finds every producer still on it.
-        # The user agent is the only thing that says WHICH producer: the
-        # catalog library sends its own, the worker's direct call sends
-        # python-requests'.
-        logger.warning(
-            f"notifications.legacy_admin_token - a producer sent {LEGACY_ADMIN_SECRET} "
-            f"instead of {NOTIFICATIONS_TOKEN_SECRET}; user_agent={user_agent!r}"
-        )
         return
 
     raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="invalid notification token")

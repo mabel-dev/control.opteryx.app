@@ -386,7 +386,7 @@ def test_scopes_are_read_from_every_issuer_shape(claims, expected):
 # --------------------------------------------------------------------------
 
 NEW = deps.NOTIFICATIONS_TOKEN_SECRET
-LEGACY = deps.LEGACY_ADMIN_SECRET
+LEGACY = "sudo-password"
 
 
 def _secrets(values):
@@ -406,7 +406,6 @@ def test_the_notification_secret_is_not_the_platform_admin_secret():
     equal again, every producer would once more hold the secret that resets
     any client's credentials in authenticate.opteryx."""
     assert NEW == "notifications-producer-token"
-    assert LEGACY == "sudo-password"
     assert NEW != LEGACY
 
 
@@ -418,30 +417,20 @@ def test_the_notification_token_is_accepted_without_reading_the_admin_secret(mon
     assert asked == [NEW]
 
 
-def test_the_legacy_admin_secret_is_accepted_during_the_migration_and_logged(monkeypatch):
+def test_the_platform_admin_secret_is_refused(monkeypatch):
+    """The migration is over: a producer still sending `sudo-password` is
+    refused, and this service no longer even reads it."""
     get, asked = _secrets({NEW: "n0tify", LEGACY: "s3cret"})
     monkeypatch.setattr(deps, "get_secret_value", get)
-    logged = []
-    monkeypatch.setattr(deps.logger, "warning", lambda msg, *a, **k: logged.append(msg))
-
-    assert (
-        deps.require_notification_token(x_admin_token="s3cret", user_agent="python-requests/2.32")
-        is None
-    )
-    assert asked == [NEW, LEGACY]
-    # The runbook's cut-over check searches for this event; the user agent is
-    # what names the producer still on the old secret.
-    assert len(logged) == 1
-    assert "notifications.legacy_admin_token" in logged[0]
-    assert "python-requests/2.32" in logged[0]
-    # The value itself is never logged.
-    assert "s3cret" not in logged[0]
+    with pytest.raises(HTTPException) as exc:
+        deps.require_notification_token(x_admin_token="s3cret")
+    assert exc.value.status_code == 403
+    assert asked == [NEW]
 
 
 @pytest.mark.parametrize("values", [{}, {LEGACY: "s3cret"}, {NEW: "", LEGACY: "s3cret"}])
 def test_everything_is_refused_when_the_notification_secret_cannot_be_read(monkeypatch, values):
-    """Including the legacy secret: a control that was never granted the new
-    secret must fail loudly, not run the whole migration on the old one."""
+    """A control that was never granted the secret fails loudly."""
     get, asked = _secrets(values)
     monkeypatch.setattr(deps, "get_secret_value", get)
     logged = []
