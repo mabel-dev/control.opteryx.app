@@ -1942,18 +1942,20 @@ def test_auth_mode_must_be_one_the_kind_offers():
 # ---------------------------------------------------------------------------
 
 
-def _core_carries_distinct_counts() -> bool:
-    """Whether the opteryx-core THIS SERVICE resolves can hold a per-column NDV.
+def _read_back(manifest, relation):
+    """`manifest` as `PostgresConnector._read_stats_manifest` sees it: written,
+    then decoded by position with ordinal bounds - so a test asserts what the
+    engine will read, not what the builder was told."""
+    from opteryx.compiled.planner.native_manifest import decode_manifest_parquet
 
-    The manifest format belongs to opteryx-core and both the writer (here) and
-    the reader (the engine) must agree on it, so what this service can project
-    is bounded by the core it runs against - not by the version in the tree.
-    """
-    import dataclasses
-
-    from opteryx.models.file_entry import FileEntry
-
-    return any(f.name == "distinct_value_counts" for f in dataclasses.fields(FileEntry))
+    return decode_manifest_parquet(
+        manifest.to_parquet(),
+        tuple(column.name for column in relation.columns),
+        tuple(column.column_type.physical for column in relation.columns),
+        {},
+        True,
+        False,
+    )
 
 
 class _FakeLogical:
@@ -1981,6 +1983,10 @@ class _FakeRelation:
         self.row_count_estimate = row_count_estimate
 
 
+# The server OID each display spelling these tests use stands for (pg_type).
+_FAKE_OIDS = {"INT32": 23, "INT64": 20, "VARCHAR": 25, "DECIMAL(6, 1)": 1700, "TIMESTAMP[us]": 1114}
+
+
 class _FakeTable:
     def __init__(self, relation=None, error=None):
         self._relation = relation
@@ -1990,6 +1996,9 @@ class _FakeTable:
         if self._error is not None:
             raise self._error
         return self._relation
+
+    def column_oid(self, column):
+        return _FAKE_OIDS[str(column.column_type)]
 
 
 class _FakeGateway:
@@ -2105,7 +2114,16 @@ def test_postgres_projection_lists_schema_dot_table_with_columns_and_row_count(m
     assert detail["schema"][1]["nullable"] is True
     assert detail["schema"][2]["nullable"] is True
     assert [c["name"] for c in detail["schema"]] == ["id", "mass", "seen"]
-    assert detail["schema"][0] == {"id": 1, "name": "id", "type": "INT32", "nullable": False}
+    assert detail["schema"][0] == {
+        "id": 1,
+        "name": "id",
+        "type": "INT32",
+        "nullable": False,
+        "remote-type": 23,
+    }
+    # the server's own type travels with each column, so the engine can pick the
+    # wire decoder without asking the server
+    assert [c["remote-type"] for c in detail["schema"]] == [23, 1700, 1114]
     assert detail["schema"][1]["type"] == "DECIMAL(6, 1)"
     assert detail["schema"][1]["precision"] == 6 and detail["schema"][1]["scale"] == 1
     assert "precision" not in detail["schema"][2]
@@ -2238,23 +2256,17 @@ def test_postgres_projection_writes_a_stats_manifest_per_relation(monkeypatch):
     assert (stats["id"].low, stats["id"].high) == ("1", "9")
 
 
-@pytest.mark.skipif(
-    not _core_carries_distinct_counts(),
-    reason="this deployment's opteryx-core predates FileEntry.distinct_value_counts; "
-    "the refresh degrades to no statistics manifest (logged), which "
-    "_write_postgres_stats_manifest already handles",
-)
 def test_postgres_stats_entry_reads_the_n_distinct_convention():
     """PostgreSQL states `n_distinct` as a COUNT when positive and as a RATIO of
     the row count when negative (-1 being "distinct in every row", its way of
     describing a key without knowing the table's size). Both are ANALYZE
-    estimates, so both are stored `is_exact=False`."""
-    relation = _FakeRelation(
-        [("id", _FakeColumnType("INT64")), ("kind", _FakeColumnType("VARCHAR"))],
-        name="t",
-    )
+    estimates, so both are stored as not exact."""
+    from opteryx.types import logical_type as lt
+
+    # real ColumnTypes: the builder needs each column's physical type
+    relation = _FakeRelation([("id", lt.INT64), ("kind", lt.VARCHAR)], name="t")
     CS = route_module._ColumnStats
-    entry = route_module._postgres_stats_file_entry(
+    manifest = route_module._postgres_stats_manifest(
         relation,
         1000,
         40960,
@@ -2263,31 +2275,29 @@ def test_postgres_stats_entry_reads_the_n_distinct_convention():
             "kind": CS(null_frac=0.5, n_distinct=4.0, avg_width=6, low="a", high="z"),
         },
     )
+    read = _read_back(manifest, relation)
     # A relation, not a file - the scheme says so wherever a manifest is rendered.
-    assert entry.file_path.startswith("postgres://")
-    assert entry.record_count == 1000
-    # POSITIONAL and ZERO-BASED, matching what `write_manifest_parquet`
-    # serialises and what `Manifest._resolve_field_id` falls back to. A dict, or
-    # a 1-based key, is silently dropped or attached to the next column.
-    assert entry.null_counts == [0, 500]
-    assert entry.column_uncompressed_sizes_in_bytes == [8000, 6000]
-    # NDV is carried, positional and zero-based like the lists above, and
-    # ESTIMATE-flagged: -1.0 is the ratio form and resolves against the row
-    # count (1000 rows, distinct in every one), 4.0 is already a count.
-    assert entry.distinct_value_counts == {0: (1000, False), 1: (4, False)}
-    # `is_exact=False` on every one of them is what keeps these out of
-    # `Manifest._exact_cardinality_from_footers`, whose answer a consumer may
-    # treat as a BOUND. They are hints for costing, nothing more.
-    assert all(not exact for _count, exact in entry.distinct_value_counts.values())
-    # `lower_bounds` is the dict form, which this writer does not populate - it
-    # writes the positional `min_values`/`max_values` that the manifest reader
-    # rebuilds the dicts from.
-    assert entry.lower_bounds is None
+    assert read.file_paths() == ["postgres://t"]
+    assert read.file_formats() == ["POSTGRES"]
+    assert read.record_counts() == [1000]
+    assert read.file_sizes() == [40960]
+    # POSITIONAL and ZERO-BASED, which is how the reader keys a manifest with no
+    # field ids. A 1-based key would attach every statistic to the next column.
+    assert [read.total_null_count(p) for p in (0, 1)] == [0, 500]
+    assert [read.column_uncompressed_sizes(p) for p in (0, 1)] == [[8000], [6000]]
+    # an integer ordinalizes to itself
+    assert read.extremes(0) == (1, 1000)
+    # NDV is carried and ESTIMATE-flagged: -1.0 is the ratio form and resolves
+    # against the row count (1000 rows, distinct in every one), 4.0 is already a
+    # count. Not exact is what keeps these out of the one accessor whose answer
+    # a consumer may treat as a BOUND - they are hints for costing, nothing more.
+    assert read.cell(0, 0)["distinct_count"] == (1000, False)
+    assert read.cell(0, 1)["distinct_count"] == (4, False)
 
 
 def test_postgres_stats_entry_is_none_without_anything_to_say():
     relation = _FakeRelation([("id", _FakeColumnType("INT64"))], name="t")
-    assert route_module._postgres_stats_file_entry(relation, None, None, {}) is None
+    assert route_module._postgres_stats_manifest(relation, None, None, {}) is None
 
 
 def test_metadata_store_passes_the_configured_bucket_to_the_catalog(monkeypatch):
@@ -2453,14 +2463,15 @@ def test_a_column_with_no_bounds_still_holds_its_position():
     # double does not carry
     relation = _FakeRelation([("a", lt.INT64), ("b", lt.INT64)], name="t")
     CS = route_module._ColumnStats
-    entry = route_module._postgres_stats_file_entry(
+    manifest = route_module._postgres_stats_manifest(
         relation,
         10,
         4096,
         {"b": CS(null_frac=0.0, n_distinct=2.0, avg_width=8, low="5", high="7")},
     )
-    assert len(entry.min_values) == 2
-    assert entry.min_values[0] is None  # 'a' had no statistics
+    read = _read_back(manifest, relation)
+    assert read.extremes(0) == (None, None)  # 'a' had no statistics
+    assert read.extremes(1) == (5, 7)  # and 'b' kept its own position
 
 
 def test_postgres_table_sizes_degrade_when_the_server_has_no_size_function():
@@ -3010,6 +3021,11 @@ def test_firestore_projection_lists_each_collection_as_its_documents_dataset(mon
     documents are the `documents` dataset - the same spelling a query uses. A
     collection id the catalog cannot spell is left out, not written."""
     firestore_module = pytest.importorskip("opteryx.connectors.firestore_connector")
+    # Ambient mode reads with this server's identity, so opteryx-core only lets
+    # it at projects the deployment allows; this binding is ambient on 'p'.
+    import opteryx.config
+
+    monkeypatch.setattr(opteryx.config, "FIRESTORE_AMBIENT_PROJECTS", frozenset({"p"}))
     connector = firestore_module.FirestoreConnector
     monkeypatch.setattr(connector, "list_collection_ids", lambda self: ["clients", "jobs", "a.b"])
     monkeypatch.setattr(

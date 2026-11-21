@@ -1610,16 +1610,15 @@ def _write_postgres_stats_manifest(
     if not bucket:  # pragma: no cover - see _workspace_metadata_store
         raise InvalidBucketError("a metadata store was built with no bucket")
     try:
-        from opteryx.models.manifest_io import write_manifest_parquet
-
         # Built INSIDE the boundary on purpose. The manifest format is
-        # opteryx-core's, and this service resolves its own copy of it - one too
-        # old to carry a field this writes would otherwise raise here and cost
-        # the caller the dataset listing.
-        entry = _postgres_stats_file_entry(relation, row_count, size, column_stats)
-        if entry is None:
+        # opteryx-core's, and this service resolves its own copy of it - one whose
+        # builder has moved on would otherwise raise here and cost the caller the
+        # dataset listing.
+        manifest = _postgres_stats_manifest(relation, row_count, size, column_stats)
+        if manifest is None:
             return None
-        data = write_manifest_parquet([entry], relation)
+        # Positional (no field ids), which is how `PostgresConnector` decodes it.
+        data = manifest.to_parquet()
         path = _stats_manifest_path(bucket, workspace, schema_name, table_name)
         output = file_io.new_output(path).create()
         output.write(data)
@@ -1724,107 +1723,78 @@ def _ndv_from_n_distinct(n_distinct: float, row_count) -> Optional[int]:
     return max(1, int(round(-n_distinct * row_count)))
 
 
-def _postgres_stats_file_entry(relation_schema, row_count, size, column_stats: dict):
-    """One `FileEntry` carrying a relation's statistics, or None if there are none.
+def _postgres_stats_manifest(relation_schema, row_count, size, column_stats: dict):
+    """A one-row `NativeManifest` carrying a relation's statistics, or None if
+    there are none.
 
-    A `postgres://` path rather than a blob path, because this entry describes a
+    A `postgres://` path rather than a blob path, because this row describes a
     RELATION on a server, not a file anyone can open. The scheme says so at every
     site that renders a manifest. What it must NOT do is carry the hint-versus-law
-    decision - that is `Manifest.stats_are_authoritative`, set by the reader, so a
-    consumer can never be caught having forgotten to parse a prefix.
+    decision - that is `stats_are_authoritative`, which `PostgresConnector` sets
+    (False) when it decodes, so a consumer can never be caught having forgotten
+    to parse a prefix.
 
     `n_distinct` is PostgreSQL's own convention: a positive number is a count, a
     NEGATIVE one is a ratio of the row count (-1 means "distinct in every row",
     which is how it expresses a key without knowing the table's size). It is an
-    ANALYZE estimate either way, so it is stored with `is_exact=False`.
+    ANALYZE estimate either way, so it is stored as not exact.
+
+    MUST match `PostgresConnector._read_stats_manifest` in opteryx-core, which is
+    the READER: columns addressed by POSITION in the relation's schema (no field
+    ids), physical types from that same schema, and bounds in the ORDINAL dialect.
     """
-    from opteryx.models.file_entry import FileEntry
+    from opteryx.compiled.planner.native_manifest import NativeManifestBuilder
 
     if not column_stats and row_count is None:
         return None
 
-    # POSITIONAL LISTS, not field-id dicts. `write_manifest_parquet`
-    # serialises `null_counts` (the list) and never `null_value_counts` (the
-    # dict), and the reader rebuilds the dict from that list by position - so a
-    # dict handed to the writer is silently dropped, written to storage, and
-    # read back empty. `field_ids` is written as `range(len(schema.columns))`,
-    # which is what makes position and field id the same number here.
-    null_counts = []
-    column_sizes = []
-    min_values = []
-    max_values = []
-    # field_id-keyed, and field_id == position here (see the comment above).
-    # Sparse rather than dense: a column with no count is simply absent, which
-    # `Manifest` reads as "not tracked for that column".
-    distinct_value_counts: dict = {}
-    # ZERO-BASED, and that is not a detail. These columns carry no
-    # catalog-assigned field id, so `Manifest._resolve_field_id` falls back to
-    # the column's POSITION in the load-time schema (`enumerate(schema.columns)`,
-    # 0-based). Keying from 1 does not fail - it silently attaches every
-    # statistic to the NEXT column, which is the exact defect the codebase
-    # already documents for `min_values[field_id]`.
-    for position, column in enumerate(relation_schema.columns):
+    columns = relation_schema.columns
+    builder = NativeManifestBuilder(
+        tuple(column.name for column in columns),
+        tuple(column.column_type.physical for column in columns),
+        # BOUNDS ARE ORDINALS, because they have to be: one manifest column holds
+        # every column's bound, so `ColumnType.ordinalize` maps each onto a
+        # monotonic int64 - the encoding ANALYZE writes and `prune_files` reads.
+        True,
+        False,
+    )
+    # -1 is the builder's UNKNOWN; a relation the server has no count for is not
+    # an empty one.
+    row = builder.add_file(
+        f"postgres://{relation_schema.name}",
+        "POSTGRES",
+        -1 if row_count is None else row_count,
+        size or 0,
+    )
+    # ZERO-BASED, and that is not a detail: these columns carry no
+    # catalog-assigned field id, so the reader keys them by POSITION in the
+    # load-time schema. A column with no statistics is simply left unset, which
+    # keeps every later column on its own position.
+    for position, column in enumerate(columns):
         stats = column_stats.get(column.name)
         if stats is None:
-            # Dense by position: a gap would shift every later column's
-            # statistics onto the wrong column.
-            column_sizes.append(0)
-            null_counts.append(None)
-            min_values.append(None)
-            max_values.append(None)
             continue
-        # avg_width is bytes per value; times the rows is the column's size, the
-        # same quantity a parquet manifest records as an uncompressed size.
-        column_sizes.append(int(stats.avg_width * row_count) if row_count else 0)
-        null_counts.append(int(round(stats.null_frac * row_count)) if row_count else None)
+        if row_count:
+            # avg_width is bytes per value; times the rows is the column's size,
+            # the same quantity a parquet manifest records as an uncompressed size.
+            builder.set_counts(
+                row,
+                position,
+                null_count=round(stats.null_frac * row_count),
+                uncompressed_size=int(stats.avg_width * row_count),
+            )
         low, high = _ordinal_bounds(stats.low, stats.high, column.column_type)
-        min_values.append(low)
-        max_values.append(high)
-        # ESTIMATE, flagged as such. False is what keeps this out of
-        # `Manifest._exact_cardinality_from_footers`, whose answer consumers are
-        # entitled to treat as a BOUND (it prunes, and it answers DISTINCT
-        # without reading). It reaches the planner through
-        # `estimate_range_cardinality`, which is costing-only by contract - a
-        # bad number there buys a worse plan, never a wrong answer.
+        if low is not None:
+            builder.set_ordinal_bound(row, position, True, low)
+            builder.set_ordinal_bound(row, position, False, high)
+        # ESTIMATE, flagged as such. Not exact is what keeps this out of the one
+        # accessor whose answer a consumer may treat as a BOUND (it prunes, and it
+        # answers DISTINCT without reading); as an estimate it only reaches
+        # costing, where a bad number buys a worse plan, never a wrong answer.
         ndv = _ndv_from_n_distinct(stats.n_distinct, row_count)
         if ndv is not None:
-            distinct_value_counts[position] = (ndv, False)
-    return FileEntry(
-        file_path=f"postgres://{relation_schema.name}",
-        file_format="POSTGRES",
-        record_count=row_count,
-        file_size_in_bytes=size or 0,
-        null_counts=null_counts if any(c is not None for c in null_counts) else None,
-        min_values=min_values if any(v is not None for v in min_values) else None,
-        max_values=max_values if any(v is not None for v in max_values) else None,
-        column_uncompressed_sizes_in_bytes=column_sizes if any(column_sizes) else None,
-        distinct_value_counts=distinct_value_counts or None,
-    )
-    # DISTINCT COUNTS travel in the manifest format's `distinct_counts` column,
-    # which exists for exactly this: a source that publishes NDV as a COUNT
-    # (`pg_stats`' n_distinct, `SHOW STATISTICS`' distinct_count) rather than as
-    # the hashes a KMV sketch is made of, so `min_k_hashes` can never carry it.
-    #
-    # The column is OPTIONAL at both ends, so no stored manifest is rewritten
-    # for it, and it is ESTIMATE-ONLY: the reader marks every count it returns
-    # `is_exact=False`, which keeps these out of the one accessor whose answer a
-    # consumer may treat as a BOUND. `_ndv_from_n_distinct` is where the
-    # positive-count/negative-ratio convention is understood.
-    #
-    # BOUNDS ARE ORDINALS, because they have to be. `min_values`/`max_values` is
-    # ONE draken ARRAY column spanning every column of the relation, and an ARRAY
-    # carries one child type for the whole column - the first non-null element
-    # fixes the leaf and a later element of another type is a hard error. Passing
-    # a table's real bounds (an int for INT32, a float for DECIMAL, a str for
-    # VARCHAR) raises `std::bad_cast`, which is exactly how this was found: the
-    # only table with statistics for all 20 of its columns was the only one whose
-    # manifest failed to write.
-    #
-    # `ColumnType.ordinalize` maps every type onto a monotonic int64, which is
-    # the encoding ANALYZE writes and `prune_files` already knows how to read -
-    # PAIRED WITH `Manifest(bounds_are_ordinal=True)` at the reader, without
-    # which a predicate literal is compared against an ordinal and matches
-    # nothing.
+            builder.set_distinct_count(row, position, ndv, False)
+    return builder.build({})
 
 
 def _sort_order_entry(relation_schema, ordered_columns) -> list:
