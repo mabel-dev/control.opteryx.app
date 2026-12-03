@@ -7,6 +7,7 @@ name = "opteryx-control"
 version = "0.0.1"
 description = "Opteryx Control Plane service (accounts, members, workspaces, access, commerce)"
 requires-python = '>=3.14'
+license = { file = "LICENSE" }
 dependencies = [
     "brotli-asgi==1.7.0",
     "cryptography==50.0.2",
