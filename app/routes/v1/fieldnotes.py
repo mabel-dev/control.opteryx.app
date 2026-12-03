@@ -33,8 +33,8 @@ anything either.
 ── The definition is stored as JSON text, not a Firestore map ──────────────
 Cell documents nest arrays in arrays (`"on": ["code", "fips"]` inside a
 `steps` list), which Firestore refuses. It is also opaque to this service by
-design: the runtime that interprets it lives in the fieldnotes site (the
-notebooks.opteryx repository), and only
+design: the runtime that interprets it lives in the fieldnotes site
+(mabel-dev/fieldnotes.opteryx.app), and only
 the envelope checks below are this service's to make.
 
 ── No code in a stored fieldnote ───────────────────────────────────────────

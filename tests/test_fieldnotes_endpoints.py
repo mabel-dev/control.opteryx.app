@@ -296,12 +296,12 @@ def test_every_shipped_seed_still_saves():
 
     from app.routes.v1.fieldnotes import _validate
 
-    root = os.path.join(os.path.dirname(__file__), "..", "..", "notebooks.opteryx")
+    root = os.path.join(os.path.dirname(__file__), "..", "..", "fieldnotes.opteryx")
     paths = glob.glob(os.path.join(root, "web", "fieldnotes", "*", "*.json")) + glob.glob(
         os.path.join(root, "seeds", "*", "*.json")
     )
     if not paths:
-        pytest.skip("notebooks.opteryx is not checked out beside this repository")
+        pytest.skip("fieldnotes.opteryx is not checked out beside this repository")
     for path in paths:
         with open(path) as handle:
             _validate(json.load(handle))
