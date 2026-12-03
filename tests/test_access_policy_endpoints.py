@@ -151,8 +151,8 @@ def test_genesis_on_an_ordinary_name_grants_nothing_in_another_workspace(firesto
     [doc_id] = resp.policies
     doc = catalogs._store[f"mallory/$policies/access/{doc_id}"]
     minted = [Grant(role=doc["role"], pattern=doc["pattern"])]
-    assert can_perform_action(minted, "mallory.sales.q1", "DROP")
-    assert not can_perform_action(minted, "victim.sales.q1", "DROP")
+    assert can_perform_action(minted, "mallory.sales.q1", "DROP", identity="mallory")
+    assert not can_perform_action(minted, "victim.sales.q1", "DROP", identity="mallory")
 
 
 def test_genesis_success(firestores, audit_events):

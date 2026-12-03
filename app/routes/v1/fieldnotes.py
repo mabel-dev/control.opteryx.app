@@ -16,7 +16,18 @@ never by whoever wrote the fieldnote.
     read / list     anyone who can READ the workspace, however narrowly -
                     the same test as starring it (`can_read_workspace`).
                     `demo` is readable by everyone, so its fieldnotes need no
-                    token at all; that is the one anonymous path.
+                    token at all.
+    read / list,    ALSO anyone, signed in or not, for a fieldnote its
+    published       owners have published: granted READ to the principal
+                    `anonymous` on `{workspace}.fieldnotes.{name}` (or on
+                    `{workspace}.fieldnotes.*`, or `{workspace}.*`) -
+                    `opteryx_access.fieldnote_resource`. Such a caller sees
+                    only the published fieldnotes, never the rest of the
+                    workspace's, and can edit none of them. This is the only
+                    tokenless path outside `demo`: the definition is public by
+                    the owners' choice, and the DATA it shows is still
+                    decided by odata.opteryx per table, so publishing a
+                    fieldnote never publishes a table it reads.
     write / delete  a caller whose grant covers the WHOLE workspace with a
                     role that may WRITE (`can_perform_workspace_action`). A
                     fieldnote is a workspace-level asset: a writer scoped to
@@ -26,7 +37,8 @@ never by whoever wrote the fieldnote.
 ── One answer for "no such workspace", "not yours" and "no such fieldnote" ──
 404 with the workspace-catalog routes' wording, so this is not an oracle for
 workspace or fieldnote names. A caller with NO token gets 401 for every
-workspace that is not anonymously readable, whether or not it exists - which
+workspace that is not anonymously readable and every fieldnote that is not
+published, whether or not it exists - which
 is what lets the fieldnotes site send them to sign in without learning
 anything either.
 
@@ -195,6 +207,44 @@ def _require_read(db, workspace: str, identity: Optional[str]) -> None:
         raise _not_found()
 
 
+def _published(db, workspace: str) -> list:
+    """The grants `workspace`'s owners have issued to `anonymous`, as the check takes them.
+
+    Read from the same stored policies as every other check here; `[]` for an
+    implicit workspace (`demo` is open by its implicit grant instead) and, as
+    `policies_for` fails closed, when they cannot be read."""
+    from opteryx_access import ANONYMOUS_PRINCIPAL
+    from opteryx_access.patterns import normalize
+
+    return [
+        policy.as_grant()
+        for policy in policies_for(db, workspace)
+        if normalize(policy.principal) == ANONYMOUS_PRINCIPAL
+    ]
+
+
+def _is_published(published: list, workspace: str, name: str) -> bool:
+    """Whether `published` lets anyone at all READ fieldnote `name`.
+
+    DECIDED BY `opteryx_access`, asked as the anonymous caller, so the
+    reader-only cap and every pattern rule are the engine's own."""
+    from opteryx_access import can_perform_action
+    from opteryx_access import fieldnote_resource
+
+    return can_perform_action(published, fieldnote_resource(workspace, name), "READ", identity=None)
+
+
+def _require_fieldnote_read(db, workspace: str, name: str, identity: Optional[str]) -> None:
+    """`_require_read`, or the fieldnote is published - see the module docstring."""
+    if (
+        WORKSPACE_NAME.match(workspace)
+        and FIELDNOTE_NAME.match(name)
+        and _is_published(_published(db, workspace), workspace, name)
+    ):
+        return
+    _require_read(db, workspace, identity)
+
+
 def _may_write(db, workspace: str, identity: Optional[str]) -> bool:
     if not identity:
         return False
@@ -247,7 +297,11 @@ def reads_of(document: Dict[str, Any]) -> list:
     Assumes `_validate` has passed (every query cell's dataset is
     `collection/table`)."""
     return sorted(
-        {cell["dataset"].replace("/", ".") for cell in document["cells"] if cell.get("type") == "query"}
+        {
+            cell["dataset"].replace("/", ".")
+            for cell in document["cells"]
+            if cell.get("type") == "query"
+        }
     )
 
 
@@ -324,15 +378,28 @@ DEPRECATED_PATH = "/v1/workspaces/{workspace}/notebooks"
 def _mark_deprecated(response: Response, workspace: str) -> None:
     """Headers on every response from the old `/notebooks` path."""
     response.headers["Deprecation"] = "true"
-    response.headers["Link"] = (
-        f'</v1/workspaces/{workspace}/fieldnotes>; rel="successor-version"'
-    )
+    response.headers["Link"] = f'</v1/workspaces/{workspace}/fieldnotes>; rel="successor-version"'
 
 
 def _listing(workspace: str, claims: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     identity = _identity(claims)
     db = _catalogs_db()
-    _require_read(db, workspace, identity)
+    try:
+        _require_read(db, workspace, identity)
+    except HTTPException:
+        # Not a reader of the workspace: the published fieldnotes only, and
+        # the same refusal as before when there are none, so an unpublished
+        # workspace answers exactly as it always did.
+        published = _published(db, workspace)
+        fieldnotes = [
+            _summary(doc.id, doc.to_dict() or {})
+            for doc in _items(db, workspace).stream()
+            if _is_published(published, workspace, doc.id)
+        ]
+        if not fieldnotes:
+            raise
+        fieldnotes.sort(key=lambda n: n["name"])
+        return {"workspace": workspace, "fieldnotes": fieldnotes, "can_edit": False}
     fieldnotes = [_summary(doc.id, doc.to_dict() or {}) for doc in _items(db, workspace).stream()]
     fieldnotes.sort(key=lambda n: n["name"])
     return {
@@ -384,7 +451,7 @@ def get_fieldnote(
     """One fieldnote's definition."""
     identity = _identity(claims)
     db = _catalogs_db()
-    _require_read(db, workspace, identity)
+    _require_fieldnote_read(db, workspace, name, identity)
     if not FIELDNOTE_NAME.match(name):
         raise _not_found()
     snap = _items(db, workspace).document(name).get()

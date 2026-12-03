@@ -237,7 +237,14 @@ def test_the_old_path_writes_to_the_new_storage(db, as_identity):
     assert saved.headers["Deprecation"] == "true"
     stored = db.collection(WS).document("$fieldnotes").collection("items").document("sales").get()
     assert stored.exists
-    assert not db.collection(WS).document("$notebooks").collection("items").document("sales").get().exists
+    assert (
+        not db.collection(WS)
+        .document("$notebooks")
+        .collection("items")
+        .document("sales")
+        .get()
+        .exists
+    )
     deleted = client.delete(f"/v1/workspaces/{WS}/notebooks/sales")
     assert deleted.status_code == 204
     assert deleted.headers["Deprecation"] == "true"
@@ -273,7 +280,10 @@ def test_a_save_records_the_datasets_its_query_cells_read(db, as_identity):
             {"id": "m", "type": "js", "module": "x/y.js"},
         ]
     }
-    assert client.put(f"/v1/workspaces/{WS}/fieldnotes/sales", json={"document": document}).status_code == 200
+    assert (
+        client.put(f"/v1/workspaces/{WS}/fieldnotes/sales", json={"document": document}).status_code
+        == 200
+    )
     stored = db.collection(WS).document("$fieldnotes").collection("items").document("sales").get()
     assert stored.to_dict()["reads"] == ["crm.customers", "sales.orders"]
 
@@ -285,7 +295,9 @@ def test_a_query_cell_needs_a_collection_table_dataset(db, as_identity, dataset)
     cell = {"id": "q", "type": "query"}
     if dataset is not None:
         cell["dataset"] = dataset
-    response = client.put(f"/v1/workspaces/{WS}/fieldnotes/sales", json={"document": {"cells": [cell]}})
+    response = client.put(
+        f"/v1/workspaces/{WS}/fieldnotes/sales", json={"document": {"cells": [cell]}}
+    )
     assert response.status_code == 400, response.text
 
 
@@ -355,3 +367,104 @@ def test_deleting_a_fieldnote_takes_it_off_every_star_list(db, as_identity):
     assert client.delete(f"/v1/workspaces/{WS}/fieldnotes/sales").status_code == 204
     assert _stars(db, WS, "adam") == ["ops"]
     assert _stars(db, WS, "nell") is None
+
+
+# --- published to anonymous ---------------------------------------------------
+# An owner publishes a fieldnote by granting `anonymous` READ on
+# `{workspace}.fieldnotes.{name}` (opteryx_access.fieldnote_resource). Then
+# anyone opens THAT fieldnote, and nothing else in the workspace.
+
+
+def _publish(db, pattern, role="reader", workspace=WS):
+    db.seed(
+        f"{workspace}/$policies/access/anon-{pattern}",
+        {"principal": "anonymous", "role": role, "pattern": pattern},
+    )
+
+
+@pytest.mark.parametrize("identity", [None, "stranger"])
+def test_a_published_fieldnote_opens_for_anyone(db, as_identity, identity):
+    _seed_workspace(db)
+    _seed_fieldnote(db, WS, "sales")
+    _publish(db, f"{WS}.fieldnotes.sales")
+    as_identity(identity)
+    response = client.get(f"/v1/workspaces/{WS}/fieldnotes/sales")
+    assert response.status_code == 200, response.text
+    assert response.json()["document"] == DOC
+    assert response.json()["can_edit"] is False
+
+
+def test_publishing_one_fieldnote_does_not_open_the_others(db, as_identity):
+    _seed_workspace(db)
+    _seed_fieldnote(db, WS, "sales")
+    _seed_fieldnote(db, WS, "payroll")
+    _publish(db, f"{WS}.fieldnotes.sales")
+    as_identity(None)
+    assert client.get(f"/v1/workspaces/{WS}/fieldnotes/payroll").status_code == 401
+    as_identity("stranger")
+    assert client.get(f"/v1/workspaces/{WS}/fieldnotes/payroll").status_code == 404
+
+
+@pytest.mark.parametrize("identity", [None, "stranger"])
+def test_a_non_reader_lists_only_the_published_fieldnotes(db, as_identity, identity):
+    _seed_workspace(db)
+    _seed_fieldnote(db, WS, "sales")
+    _seed_fieldnote(db, WS, "payroll")
+    _publish(db, f"{WS}.fieldnotes.sales")
+    as_identity(identity)
+    listing = client.get(f"/v1/workspaces/{WS}/fieldnotes")
+    assert listing.status_code == 200, listing.text
+    assert [n["name"] for n in listing.json()["fieldnotes"]] == ["sales"]
+    assert listing.json()["can_edit"] is False
+
+
+def test_a_workspace_reader_still_lists_every_fieldnote(db, as_identity):
+    _seed_workspace(db)
+    _seed_fieldnote(db, WS, "sales")
+    _seed_fieldnote(db, WS, "payroll")
+    _publish(db, f"{WS}.fieldnotes.sales")
+    as_identity("adam")
+    listing = client.get(f"/v1/workspaces/{WS}/fieldnotes").json()
+    assert [n["name"] for n in listing["fieldnotes"]] == ["payroll", "sales"]
+
+
+def test_publishing_data_does_not_publish_fieldnotes(db, as_identity):
+    _seed_workspace(db)
+    _seed_fieldnote(db, WS, "sales")
+    _publish(db, f"{WS}.sales.*")
+    as_identity(None)
+    assert client.get(f"/v1/workspaces/{WS}/fieldnotes/sales").status_code == 401
+    assert client.get(f"/v1/workspaces/{WS}/fieldnotes").status_code == 401
+
+
+def test_the_fieldnotes_collection_publishes_hyphenated_names(db, as_identity):
+    _seed_workspace(db)
+    _seed_fieldnote(db, WS, "weekly-sales")
+    _publish(db, f"{WS}.fieldnotes.*")
+    as_identity(None)
+    assert client.get(f"/v1/workspaces/{WS}/fieldnotes/weekly-sales").status_code == 200
+
+
+def test_an_owner_policy_for_anonymous_still_only_reads(db, as_identity):
+    _seed_workspace(db)
+    _seed_fieldnote(db, WS, "sales")
+    # Written around opteryx-access's reader-only rule: still only READ, and
+    # the read it gives is the fieldnote's - but never an edit.
+    _publish(db, f"{WS}.fieldnotes.sales", role="owner")
+    as_identity(None)
+    response = client.get(f"/v1/workspaces/{WS}/fieldnotes/sales")
+    assert response.status_code == 200
+    assert response.json()["can_edit"] is False
+
+
+def test_anonymous_cannot_save_or_delete_a_published_fieldnote(db, as_identity):
+    _seed_workspace(db)
+    _seed_fieldnote(db, WS, "sales")
+    _publish(db, f"{WS}.fieldnotes.sales")
+    as_identity("stranger")
+    put = client.put(f"/v1/workspaces/{WS}/fieldnotes/sales", json={"document": DOC})
+    delete = client.delete(f"/v1/workspaces/{WS}/fieldnotes/sales")
+    assert put.status_code == delete.status_code == 404
+    assert (
+        db.collection(WS).document("$fieldnotes").collection("items").document("sales").get().exists
+    )
