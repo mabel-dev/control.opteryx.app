@@ -7,7 +7,9 @@ app/routes/v1/fieldnotes.py and odata's service document read. Run this
 BEFORE that code deploys, or every fieldnote disappears until it is run.
 
 Each item is copied field for field (definition, title, description and the
-created/updated stamps) so nothing about who wrote it is lost. An item that
+created/updated stamps) so nothing about who wrote it is lost, plus `reads`
+- the datasets its query cells name - which saves through the new path
+record and the old ones never had. An item that
 already exists under `$fieldnotes` with the same fields is skipped; one that
 exists with DIFFERENT fields is reported and left alone - someone saved
 through the new path after the copy, and that save wins.
@@ -26,12 +28,14 @@ Writes nothing without `--write`.
 """
 
 import argparse
+import json
 import os
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from app.core import _get_firestore_client
+from app.routes.v1.fieldnotes import reads_of
 from app.workspaces import _catalog_database
 
 OLD_DOC = "$notebooks"
@@ -49,6 +53,7 @@ def move(catalogs_db, only: set[str] | None, write: bool, delete_old: bool) -> i
         new_items = coll.document(NEW_DOC).collection(ITEMS)
         for snap in old_items.stream():
             fields = snap.to_dict()
+            fields["reads"] = reads_of(json.loads(fields["definition"]))
             target = new_items.document(snap.id)
             existing = target.get()
             if not existing.exists:

@@ -17,7 +17,12 @@ _SPEC = importlib.util.spec_from_file_location(
 script = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(script)
 
-ITEM = {"definition": '{"cells":[]}', "title": "CVE", "updated_by": "olive"}
+ITEM = {
+    "definition": '{"cells":[{"id":"q","type":"query","dataset":"security/epss"}]}',
+    "title": "CVE",
+    "updated_by": "olive",
+}
+COPIED = {**ITEM, "reads": ["security.epss"]}
 
 
 class Catalogs(FakeFirestore):
@@ -48,11 +53,11 @@ def test_a_dry_run_writes_nothing():
     assert not _item(db, "demo", "$fieldnotes", "cve").exists
 
 
-def test_write_copies_every_item_field_for_field_and_keeps_the_old_one():
+def test_write_copies_every_item_field_for_field_adds_reads_and_keeps_the_old_one():
     db = _db()
     assert script.move(db, None, write=True, delete_old=False) == 0
     for ws, name in (("demo", "cve"), ("erp", "sales")):
-        assert _item(db, ws, "$fieldnotes", name).to_dict() == ITEM
+        assert _item(db, ws, "$fieldnotes", name).to_dict() == COPIED
         assert _item(db, ws, "$notebooks", name).exists
 
 
@@ -65,7 +70,7 @@ def test_only_limits_the_move():
 
 def test_a_newer_fieldnote_is_never_overwritten_and_is_reported():
     db = _db()
-    db.seed("demo/$fieldnotes/items/cve", {**ITEM, "title": "saved since"})
+    db.seed("demo/$fieldnotes/items/cve", {**COPIED, "title": "saved since"})
     assert script.move(db, None, write=True, delete_old=True) == 1
     assert _item(db, "demo", "$fieldnotes", "cve").to_dict()["title"] == "saved since"
     assert _item(db, "demo", "$notebooks", "cve").exists

@@ -257,3 +257,101 @@ def test_fieldnotes_is_an_allowed_origin_and_the_retired_notebooks_host_is_not()
 
     assert "https://fieldnotes.opteryx.app" in DEFAULT_CORS_ORIGINS
     assert "https://notebooks.opteryx.app" not in DEFAULT_CORS_ORIGINS
+
+
+# --- lineage: `reads` --------------------------------------------------------
+
+
+def test_a_save_records_the_datasets_its_query_cells_read(db, as_identity):
+    _seed_workspace(db)
+    as_identity("olive")
+    document = {
+        "cells": [
+            {"id": "b", "type": "query", "dataset": "sales/orders"},
+            {"id": "a", "type": "query", "dataset": "crm/customers"},
+            {"id": "c", "type": "query", "dataset": "sales/orders"},
+            {"id": "m", "type": "js", "module": "x/y.js"},
+        ]
+    }
+    assert client.put(f"/v1/workspaces/{WS}/fieldnotes/sales", json={"document": document}).status_code == 200
+    stored = db.collection(WS).document("$fieldnotes").collection("items").document("sales").get()
+    assert stored.to_dict()["reads"] == ["crm.customers", "sales.orders"]
+
+
+@pytest.mark.parametrize("dataset", [None, "orders", "erp/sales/orders", "../x", "{input}"])
+def test_a_query_cell_needs_a_collection_table_dataset(db, as_identity, dataset):
+    _seed_workspace(db)
+    as_identity("olive")
+    cell = {"id": "q", "type": "query"}
+    if dataset is not None:
+        cell["dataset"] = dataset
+    response = client.put(f"/v1/workspaces/{WS}/fieldnotes/sales", json={"document": {"cells": [cell]}})
+    assert response.status_code == 400, response.text
+
+
+def test_every_shipped_seed_still_saves():
+    """The site's own definitions must pass the stricter query-cell check."""
+    import glob
+    import os
+
+    from app.routes.v1.fieldnotes import _validate
+
+    root = os.path.join(os.path.dirname(__file__), "..", "..", "notebooks.opteryx")
+    paths = glob.glob(os.path.join(root, "web", "fieldnotes", "*", "*.json")) + glob.glob(
+        os.path.join(root, "seeds", "*", "*.json")
+    )
+    if not paths:
+        pytest.skip("notebooks.opteryx is not checked out beside this repository")
+    for path in paths:
+        with open(path) as handle:
+            _validate(json.load(handle))
+
+
+# --- starring ----------------------------------------------------------------
+
+
+def _stars(db, ws, principal):
+    snap = db.collection(ws).document("$fieldnotes").collection("starred").document(principal).get()
+    return snap.to_dict()["names"] if snap.exists else None
+
+
+def test_a_reader_can_star_and_unstar_a_fieldnote(db, as_identity):
+    _seed_workspace(db)
+    _seed_fieldnote(db, WS, "sales")
+    _seed_fieldnote(db, WS, "ops")
+    as_identity("nell")
+    assert client.put(f"/v1/workspaces/{WS}/fieldnotes/sales/favourite").status_code == 204
+    assert client.put(f"/v1/workspaces/{WS}/fieldnotes/ops/favourite").status_code == 204
+    assert client.put(f"/v1/workspaces/{WS}/fieldnotes/ops/favourite").status_code == 204
+    assert _stars(db, WS, "nell") == ["ops", "sales"]
+    assert client.delete(f"/v1/workspaces/{WS}/fieldnotes/ops/favourite").status_code == 204
+    assert _stars(db, WS, "nell") == ["sales"]
+    assert client.delete(f"/v1/workspaces/{WS}/fieldnotes/sales/favourite").status_code == 204
+    assert _stars(db, WS, "nell") is None
+
+
+def test_starring_needs_the_same_access_as_opening(db, as_identity):
+    _seed_workspace(db)
+    _seed_fieldnote(db, WS, "sales")
+    as_identity("stranger")
+    real = client.put(f"/v1/workspaces/{WS}/fieldnotes/sales/favourite")
+    missing = client.put(f"/v1/workspaces/{WS}/fieldnotes/nope/favourite")
+    assert real.status_code == missing.status_code == 404
+    assert real.json() == missing.json()
+    as_identity("adam")
+    assert client.put(f"/v1/workspaces/{WS}/fieldnotes/nope/favourite").status_code == 404
+
+
+def test_deleting_a_fieldnote_takes_it_off_every_star_list(db, as_identity):
+    _seed_workspace(db)
+    _seed_fieldnote(db, WS, "sales")
+    _seed_fieldnote(db, WS, "ops")
+    for who in ("adam", "nell"):
+        as_identity(who)
+        client.put(f"/v1/workspaces/{WS}/fieldnotes/sales/favourite")
+    as_identity("adam")
+    client.put(f"/v1/workspaces/{WS}/fieldnotes/ops/favourite")
+    as_identity("olive")
+    assert client.delete(f"/v1/workspaces/{WS}/fieldnotes/sales").status_code == 204
+    assert _stars(db, WS, "adam") == ["ops"]
+    assert _stars(db, WS, "nell") is None
