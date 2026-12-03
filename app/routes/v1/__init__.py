@@ -8,7 +8,7 @@ from .health import router as health_router
 from .idp_policy import router as idp_policy_router
 from .invoices import router as invoices_router
 from .members import router as members_router
-from .notebooks import router as notebooks_router
+from .fieldnotes import router as fieldnotes_router
 from .notifications import router as notifications_router
 from .payment_methods import router as payment_methods_router
 from .service_accounts import router as service_accounts_router
@@ -52,10 +52,11 @@ router.include_router(domains_router)
 # them take a recipient - the feed is resolved from the caller's token.
 router.include_router(notifications_router)
 
-# Notebook definitions (`/v1/workspaces/{workspace}/notebooks[/{name}]`),
-# stored in each workspace's `$notebooks` document. Static trailing segment,
+# Fieldnote definitions (`/v1/workspaces/{workspace}/fieldnotes[/{name}]`,
+# and the deprecated `/notebooks` alias), stored in each workspace's
+# `$fieldnotes` document. Static trailing segment,
 # like the catalog and favourite routes. The one route family here that an
 # anonymous caller can reach, and only for `demo`.
-router.include_router(notebooks_router)
+router.include_router(fieldnotes_router)
 
 router.include_router(health_router)

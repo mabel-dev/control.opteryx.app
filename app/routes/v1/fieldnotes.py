@@ -1,46 +1,54 @@
-"""Notebooks - `/v1/workspaces/{workspace}/notebooks[/{name}]`.
+"""Fieldnotes - `/v1/workspaces/{workspace}/fieldnotes[/{name}]`.
 
-A notebook is a document of cells (queries, charts, inputs, prose) that
-notebooks.opteryx.app runs in the reader's browser. It belongs to a workspace
+A fieldnote is a document of cells (queries, charts, inputs, prose) that
+fieldnotes.opteryx.app runs in the reader's browser. It belongs to a workspace
 and is stored inside it, beside the workspace's other `$` documents:
 
-    catalogs:{workspace}/$notebooks/items/{name}
+    catalogs:{workspace}/$fieldnotes/items/{name}
 
 This module is the only thing that reads or writes that path. It serves the
-DEFINITION only. The data a notebook shows is fetched by the reader's browser
+DEFINITION only. The data a fieldnote shows is fetched by the reader's browser
 from odata.opteryx with the reader's own token, so what a reader sees is
 decided there, per table, by the access they hold - never by this service and
-never by whoever wrote the notebook.
+never by whoever wrote the fieldnote.
 
 ── Who may do what ─────────────────────────────────────────────────────────
     read / list     anyone who can READ the workspace, however narrowly -
                     the same test as starring it (`can_read_workspace`).
-                    `demo` is readable by everyone, so its notebooks need no
+                    `demo` is readable by everyone, so its fieldnotes need no
                     token at all; that is the one anonymous path.
     write / delete  a caller whose grant covers the WHOLE workspace with a
                     role that may WRITE (`can_perform_workspace_action`). A
-                    notebook is a workspace-level asset: a writer scoped to
+                    fieldnote is a workspace-level asset: a writer scoped to
                     one collection does not get to replace a page every
                     reader of the workspace opens.
 
-── One answer for "no such workspace", "not yours" and "no such notebook" ──
+── One answer for "no such workspace", "not yours" and "no such fieldnote" ──
 404 with the workspace-catalog routes' wording, so this is not an oracle for
-workspace or notebook names. A caller with NO token gets 401 for every
+workspace or fieldnote names. A caller with NO token gets 401 for every
 workspace that is not anonymously readable, whether or not it exists - which
-is what lets the notebooks site send them to sign in without learning
+is what lets the fieldnotes site send them to sign in without learning
 anything either.
 
 ── The definition is stored as JSON text, not a Firestore map ──────────────
 Cell documents nest arrays in arrays (`"on": ["code", "fips"]` inside a
 `steps` list), which Firestore refuses. It is also opaque to this service by
-design: the runtime that interprets it lives in notebooks.opteryx, and only
+design: the runtime that interprets it lives in the fieldnotes site (the
+notebooks.opteryx repository), and only
 the envelope checks below are this service's to make.
 
-── No code in a stored notebook ────────────────────────────────────────────
-A `js` cell names a module by path; the notebooks site only ever loads those
+── No code in a stored fieldnote ───────────────────────────────────────────
+A `js` cell names a module by path; the fieldnotes site only ever loads those
 from its own shipped files. The path is checked here to be a plain relative
-`<folder>/<file>.js`, so a stored notebook can never point a signed-in
+`<folder>/<file>.js`, so a stored fieldnote can never point a signed-in
 reader's page at script from anywhere else.
+
+── Formerly "notebooks" (mabel-dev/opteryx.app#573) ────────────────────────
+Renamed so nobody expects Jupyter. `/v1/workspaces/{workspace}/notebooks[/…]`
+is still served, marked deprecated (OpenAPI `deprecated`, a `Deprecation`
+header and a `Link` to the successor), with the same behaviour and the old
+listing key `notebooks`. Storage moved from `$notebooks` to `$fieldnotes`;
+scripts/move_notebooks_to_fieldnotes.py copies the old documents across.
 """
 
 import json
@@ -73,14 +81,14 @@ from app.workspaces import read_catalog_properties
 
 logger = get_logger()
 
-router = APIRouter(tags=["Notebooks"])
+router = APIRouter(tags=["Fieldnotes"])
 
-NOTEBOOKS_DOC = "$notebooks"
+FIELDNOTES_DOC = "$fieldnotes"
 ITEMS_SUBCOLLECTION = "items"
 
 WORKSPACE_NAME = re.compile(r"^[a-z0-9_]{1,64}$")
-# `new` is the designer's address for a notebook that does not exist yet.
-NOTEBOOK_NAME = re.compile(r"^(?!new$)[a-z0-9][a-z0-9_-]{0,63}$")
+# `new` is the designer's address for a fieldnote that does not exist yet.
+FIELDNOTE_NAME = re.compile(r"^(?!new$)[a-z0-9][a-z0-9_-]{0,63}$")
 CELL_ID = re.compile(r"^[a-z][a-z0-9_]*$")
 JS_MODULE = re.compile(r"^[a-z0-9_-]+/[a-z0-9_-]+\.js$")
 DATA_FILE = re.compile(r"^[a-z0-9_-]+/[a-z0-9_-]+\.json$")
@@ -89,7 +97,7 @@ MAX_DEFINITION_BYTES = 256 * 1024
 MAX_CELLS = 400
 
 
-class NotebookBody(BaseModel):
+class FieldnoteBody(BaseModel):
     document: Dict[str, Any]
 
 
@@ -106,7 +114,7 @@ async def optional_bearer_token(
     A request that DOES carry an Authorization header is held to it: a bad or
     expired token is a 401, not a quiet downgrade to anonymous - otherwise a
     signed-in reader whose token lapsed would be shown "not found" for a
-    notebook they can open, with nothing telling the page to refresh.
+    fieldnote they can open, with nothing telling the page to refresh.
     """
     if not authorization:
         return None
@@ -153,7 +161,7 @@ def _require_read(db, workspace: str, identity: Optional[str]) -> None:
             # The same answer for every such workspace, real or not.
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="sign in to open this notebook",
+                detail="sign in to open this fieldnote",
                 headers={"WWW-Authenticate": 'Bearer realm="opteryx"'},
             )
         return
@@ -182,7 +190,7 @@ def _may_write(db, workspace: str, identity: Optional[str]) -> bool:
     try:
         return can_perform_workspace_action(grants, workspace, "WRITE")
     except Exception as exc:
-        logger.debug(f"Failed to check notebook write access on {workspace!r}: {exc}")
+        logger.debug(f"Failed to check fieldnote write access on {workspace!r}: {exc}")
         return False
 
 
@@ -192,7 +200,7 @@ def _may_write(db, workspace: str, identity: Optional[str]) -> bool:
 
 
 def _items(db, workspace: str):
-    return db.collection(workspace).document(NOTEBOOKS_DOC).collection(ITEMS_SUBCOLLECTION)
+    return db.collection(workspace).document(FIELDNOTES_DOC).collection(ITEMS_SUBCOLLECTION)
 
 
 def _bad(detail: str) -> HTTPException:
@@ -209,9 +217,9 @@ def _validate(document: Dict[str, Any]) -> str:
     """
     cells = document.get("cells")
     if not isinstance(cells, list):
-        raise _bad("a notebook needs a list of cells")
+        raise _bad("a fieldnote needs a list of cells")
     if len(cells) > MAX_CELLS:
-        raise _bad(f"a notebook can hold at most {MAX_CELLS} cells")
+        raise _bad(f"a fieldnote can hold at most {MAX_CELLS} cells")
     for key in ("title", "description"):
         if key in document and not isinstance(document[key], str):
             raise _bad(f"{key} must be text")
@@ -233,7 +241,7 @@ def _validate(document: Dict[str, Any]) -> str:
             raise _bad(f"{cell_id}: file must be a path like global-news/fips.json")
     text = json.dumps(document, separators=(",", ":"), ensure_ascii=False)
     if len(text.encode("utf-8")) > MAX_DEFINITION_BYTES:
-        raise _bad(f"a notebook can be at most {MAX_DEFINITION_BYTES // 1024} KB")
+        raise _bad(f"a fieldnote can be at most {MAX_DEFINITION_BYTES // 1024} KB")
     return text
 
 
@@ -259,35 +267,75 @@ def _summary(name: str, data: Dict[str, Any]) -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-@router.get("/v1/workspaces/{workspace}/notebooks")
-def list_notebooks(
-    workspace: str,
-    claims: Optional[Dict[str, Any]] = Depends(optional_bearer_token),
-) -> Dict[str, Any]:
-    """The notebooks in `workspace`, by name. No definitions."""
+FIELDNOTES_PATH = "/v1/workspaces/{workspace}/fieldnotes"
+DEPRECATED_PATH = "/v1/workspaces/{workspace}/notebooks"
+
+
+def _mark_deprecated(response: Response, workspace: str) -> None:
+    """Headers on every response from the old `/notebooks` path."""
+    response.headers["Deprecation"] = "true"
+    response.headers["Link"] = (
+        f'</v1/workspaces/{workspace}/fieldnotes>; rel="successor-version"'
+    )
+
+
+def _listing(workspace: str, claims: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     identity = _identity(claims)
     db = _catalogs_db()
     _require_read(db, workspace, identity)
-    notebooks = [_summary(doc.id, doc.to_dict() or {}) for doc in _items(db, workspace).stream()]
-    notebooks.sort(key=lambda n: n["name"])
+    fieldnotes = [_summary(doc.id, doc.to_dict() or {}) for doc in _items(db, workspace).stream()]
+    fieldnotes.sort(key=lambda n: n["name"])
     return {
         "workspace": workspace,
-        "notebooks": notebooks,
+        "fieldnotes": fieldnotes,
         "can_edit": _may_write(db, workspace, identity),
     }
 
 
-@router.get("/v1/workspaces/{workspace}/notebooks/{name}")
-def get_notebook(
+@router.get(FIELDNOTES_PATH)
+def list_fieldnotes(
+    workspace: str,
+    claims: Optional[Dict[str, Any]] = Depends(optional_bearer_token),
+) -> Dict[str, Any]:
+    """The fieldnotes in `workspace`, by name. No definitions."""
+    return _listing(workspace, claims)
+
+
+@router.get(
+    DEPRECATED_PATH,
+    summary="List Fieldnotes (old /notebooks path)",
+    deprecated=True,
+    dependencies=[Depends(_mark_deprecated)],
+)
+def list_notebooks(
+    workspace: str,
+    claims: Optional[Dict[str, Any]] = Depends(optional_bearer_token),
+) -> Dict[str, Any]:
+    """Deprecated: use `GET /v1/workspaces/{workspace}/fieldnotes`.
+
+    The same listing under its old key, `notebooks`."""
+    listing = _listing(workspace, claims)
+    listing["notebooks"] = listing.pop("fieldnotes")
+    return listing
+
+
+@router.get(
+    DEPRECATED_PATH + "/{name}",
+    summary="Get Fieldnote (old /notebooks path)",
+    deprecated=True,
+    dependencies=[Depends(_mark_deprecated)],
+)
+@router.get(FIELDNOTES_PATH + "/{name}")
+def get_fieldnote(
     workspace: str,
     name: str,
     claims: Optional[Dict[str, Any]] = Depends(optional_bearer_token),
 ) -> Dict[str, Any]:
-    """One notebook's definition."""
+    """One fieldnote's definition."""
     identity = _identity(claims)
     db = _catalogs_db()
     _require_read(db, workspace, identity)
-    if not NOTEBOOK_NAME.match(name):
+    if not FIELDNOTE_NAME.match(name):
         raise _not_found()
     snap = _items(db, workspace).document(name).get()
     if not snap.exists:
@@ -296,7 +344,7 @@ def get_notebook(
     try:
         document = json.loads(data.get("definition") or "")
     except ValueError:
-        logger.warning(f"Notebook {workspace}/{name} holds an unreadable definition")
+        logger.warning(f"Fieldnote {workspace}/{name} holds an unreadable definition")
         raise _not_found()
     return {
         **_summary(name, data),
@@ -306,24 +354,30 @@ def get_notebook(
     }
 
 
-@router.put("/v1/workspaces/{workspace}/notebooks/{name}")
-def put_notebook(
+@router.put(
+    DEPRECATED_PATH + "/{name}",
+    summary="Put Fieldnote (old /notebooks path)",
+    deprecated=True,
+    dependencies=[Depends(_mark_deprecated)],
+)
+@router.put(FIELDNOTES_PATH + "/{name}")
+def put_fieldnote(
     workspace: str,
     name: str,
-    body: NotebookBody,
+    body: FieldnoteBody,
     claims: Dict[str, Any] = Depends(require_bearer_token),
 ) -> Dict[str, Any]:
-    """Create or replace a notebook."""
+    """Create or replace a fieldnote."""
     identity = _identity(claims)
     db = _catalogs_db()
     _require_read(db, workspace, identity)
     if not _may_write(db, workspace, identity):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="saving a notebook needs write access to the whole workspace",
+            detail="saving a fieldnote needs write access to the whole workspace",
         )
-    if not NOTEBOOK_NAME.match(name):
-        raise _bad("a notebook's name is lower case letters, digits, - and _ (and not 'new')")
+    if not FIELDNOTE_NAME.match(name):
+        raise _bad("a fieldnote's name is lower case letters, digits, - and _ (and not 'new')")
     definition = _validate(body.document)
 
     ref = _items(db, workspace).document(name)
@@ -338,32 +392,36 @@ def put_notebook(
         fields["created_at"] = firestore.SERVER_TIMESTAMP
         fields["created_by"] = identity
     ref.set(fields, merge=True)
-    logger.info(f"Notebook saved: {workspace}/{name} by {identity}")
+    logger.info(f"Fieldnote saved: {workspace}/{name} by {identity}")
     return {"workspace": workspace, "name": name, "saved": True}
 
 
 @router.delete(
-    "/v1/workspaces/{workspace}/notebooks/{name}", status_code=status.HTTP_204_NO_CONTENT
+    DEPRECATED_PATH + "/{name}",
+    summary="Delete Fieldnote (old /notebooks path)",
+    status_code=status.HTTP_204_NO_CONTENT,
+    deprecated=True,
+    dependencies=[Depends(_mark_deprecated)],
 )
-def delete_notebook(
+@router.delete(FIELDNOTES_PATH + "/{name}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_fieldnote(
     workspace: str,
     name: str,
     claims: Dict[str, Any] = Depends(require_bearer_token),
-) -> Response:
-    """Delete a notebook. Idempotent."""
+) -> None:
+    """Delete a fieldnote. Idempotent."""
     identity = _identity(claims)
     db = _catalogs_db()
     _require_read(db, workspace, identity)
     if not _may_write(db, workspace, identity):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="deleting a notebook needs write access to the whole workspace",
+            detail="deleting a fieldnote needs write access to the whole workspace",
         )
-    if not NOTEBOOK_NAME.match(name):
+    if not FIELDNOTE_NAME.match(name):
         raise _not_found()
     _items(db, workspace).document(name).delete()
-    logger.info(f"Notebook deleted: {workspace}/{name} by {identity}")
-    return Response(status_code=status.HTTP_204_NO_CONTENT)
+    logger.info(f"Fieldnote deleted: {workspace}/{name} by {identity}")
 
 
 __all__ = ["router"]

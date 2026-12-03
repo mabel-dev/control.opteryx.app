@@ -1,9 +1,9 @@
-"""`/v1/workspaces/{workspace}/notebooks[/{name}]`.
+"""`/v1/workspaces/{workspace}/fieldnotes[/{name}]`.
 
 What these pin: who may read (anyone who can READ the workspace; anyone at all
 for `demo`), who may write (a WRITE-capable grant over the whole workspace),
 that an anonymous caller learns nothing about workspaces that need sign-in,
-and that a stored notebook cannot name code or files outside the site's own.
+and that a stored fieldnote cannot name code or files outside the site's own.
 """
 
 import json
@@ -12,10 +12,10 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-import app.routes.v1.notebooks as route_module
+import app.routes.v1.fieldnotes as route_module
 from app.auth.deps import require_bearer_token
-from app.routes.v1.notebooks import optional_bearer_token
-from app.routes.v1.notebooks import router
+from app.routes.v1.fieldnotes import optional_bearer_token
+from app.routes.v1.fieldnotes import router
 from tests.fakes import FakeFirestore
 
 app = FastAPI()
@@ -77,9 +77,9 @@ def _seed_workspace(db, name=WS):
         )
 
 
-def _seed_notebook(db, workspace, name, document=DOC):
+def _seed_fieldnote(db, workspace, name, document=DOC):
     db.seed(
-        f"{workspace}/$notebooks/items/{name}",
+        f"{workspace}/$fieldnotes/items/{name}",
         {"definition": json.dumps(document), "title": document.get("title", "")},
     )
 
@@ -88,53 +88,53 @@ def _seed_notebook(db, workspace, name, document=DOC):
 
 
 @pytest.mark.parametrize("identity", ["olive", "adam", "wren", "nell", "cole"])
-def test_anyone_who_can_read_the_workspace_can_open_a_notebook(db, as_identity, identity):
+def test_anyone_who_can_read_the_workspace_can_open_a_fieldnote(db, as_identity, identity):
     _seed_workspace(db)
-    _seed_notebook(db, WS, "sales")
+    _seed_fieldnote(db, WS, "sales")
     as_identity(identity)
-    response = client.get(f"/v1/workspaces/{WS}/notebooks/sales")
+    response = client.get(f"/v1/workspaces/{WS}/fieldnotes/sales")
     assert response.status_code == 200, response.text
     body = response.json()
     assert body["document"] == DOC
     assert body["can_edit"] is (identity in ("olive", "wren"))
 
 
-def test_a_stranger_gets_the_same_404_for_a_real_and_a_missing_notebook(db, as_identity):
+def test_a_stranger_gets_the_same_404_for_a_real_and_a_missing_fieldnote(db, as_identity):
     _seed_workspace(db)
-    _seed_notebook(db, WS, "sales")
+    _seed_fieldnote(db, WS, "sales")
     as_identity("stranger")
-    real = client.get(f"/v1/workspaces/{WS}/notebooks/sales")
-    missing = client.get(f"/v1/workspaces/{WS}/notebooks/nope")
-    no_workspace = client.get("/v1/workspaces/ghost/notebooks/sales")
+    real = client.get(f"/v1/workspaces/{WS}/fieldnotes/sales")
+    missing = client.get(f"/v1/workspaces/{WS}/fieldnotes/nope")
+    no_workspace = client.get("/v1/workspaces/ghost/fieldnotes/sales")
     assert real.status_code == missing.status_code == no_workspace.status_code == 404
     assert real.json() == missing.json() == no_workspace.json()
 
 
 def test_anonymous_is_401_for_any_workspace_that_needs_sign_in(db, as_identity):
     _seed_workspace(db)
-    _seed_notebook(db, WS, "sales")
+    _seed_fieldnote(db, WS, "sales")
     as_identity(None)
-    real = client.get(f"/v1/workspaces/{WS}/notebooks/sales")
-    ghost = client.get("/v1/workspaces/ghost/notebooks/sales")
+    real = client.get(f"/v1/workspaces/{WS}/fieldnotes/sales")
+    ghost = client.get("/v1/workspaces/ghost/fieldnotes/sales")
     assert real.status_code == ghost.status_code == 401
     assert real.json() == ghost.json()
-    assert client.get(f"/v1/workspaces/{WS}/notebooks").status_code == 401
+    assert client.get(f"/v1/workspaces/{WS}/fieldnotes").status_code == 401
 
 
-def test_demo_notebooks_need_no_token(db, as_identity):
-    _seed_notebook(db, "demo", "cve-trends")
+def test_demo_fieldnotes_need_no_token(db, as_identity):
+    _seed_fieldnote(db, "demo", "cve-trends")
     as_identity(None)
-    response = client.get("/v1/workspaces/demo/notebooks/cve-trends")
+    response = client.get("/v1/workspaces/demo/fieldnotes/cve-trends")
     assert response.status_code == 200, response.text
     assert response.json()["can_edit"] is False
-    listing = client.get("/v1/workspaces/demo/notebooks").json()
-    assert [n["name"] for n in listing["notebooks"]] == ["cve-trends"]
-    assert "document" not in listing["notebooks"][0]
+    listing = client.get("/v1/workspaces/demo/fieldnotes").json()
+    assert [n["name"] for n in listing["fieldnotes"]] == ["cve-trends"]
+    assert "document" not in listing["fieldnotes"][0]
 
 
-def test_a_missing_demo_notebook_is_404(db, as_identity):
+def test_a_missing_demo_fieldnote_is_404(db, as_identity):
     as_identity(None)
-    assert client.get("/v1/workspaces/demo/notebooks/nope").status_code == 404
+    assert client.get("/v1/workspaces/demo/fieldnotes/nope").status_code == 404
 
 
 # --- writing -----------------------------------------------------------------
@@ -144,35 +144,35 @@ def test_a_missing_demo_notebook_is_404(db, as_identity):
 def test_a_whole_workspace_writer_can_save_and_delete(db, as_identity, identity):
     _seed_workspace(db)
     as_identity(identity)
-    saved = client.put(f"/v1/workspaces/{WS}/notebooks/sales", json={"document": DOC})
+    saved = client.put(f"/v1/workspaces/{WS}/fieldnotes/sales", json={"document": DOC})
     assert saved.status_code == 200, saved.text
-    stored = db.collection(WS).document("$notebooks").collection("items").document("sales").get()
+    stored = db.collection(WS).document("$fieldnotes").collection("items").document("sales").get()
     assert json.loads(stored.to_dict()["definition"]) == DOC
     assert stored.to_dict()["updated_by"] == identity
-    assert client.get(f"/v1/workspaces/{WS}/notebooks/sales").json()["document"] == DOC
-    assert client.delete(f"/v1/workspaces/{WS}/notebooks/sales").status_code == 204
-    assert client.get(f"/v1/workspaces/{WS}/notebooks/sales").status_code == 404
+    assert client.get(f"/v1/workspaces/{WS}/fieldnotes/sales").json()["document"] == DOC
+    assert client.delete(f"/v1/workspaces/{WS}/fieldnotes/sales").status_code == 204
+    assert client.get(f"/v1/workspaces/{WS}/fieldnotes/sales").status_code == 404
 
 
 @pytest.mark.parametrize("identity", ["adam", "nell", "cole"])
 def test_readers_and_part_workspace_writers_cannot_save(db, as_identity, identity):
     _seed_workspace(db)
     as_identity(identity)
-    response = client.put(f"/v1/workspaces/{WS}/notebooks/sales", json={"document": DOC})
+    response = client.put(f"/v1/workspaces/{WS}/fieldnotes/sales", json={"document": DOC})
     assert response.status_code == 403
-    assert client.delete(f"/v1/workspaces/{WS}/notebooks/sales").status_code == 403
+    assert client.delete(f"/v1/workspaces/{WS}/fieldnotes/sales").status_code == 403
 
 
 def test_a_stranger_cannot_tell_the_workspace_exists_by_saving(db, as_identity):
     _seed_workspace(db)
     as_identity("stranger")
-    response = client.put(f"/v1/workspaces/{WS}/notebooks/sales", json={"document": DOC})
+    response = client.put(f"/v1/workspaces/{WS}/fieldnotes/sales", json={"document": DOC})
     assert response.status_code == 404
 
 
 def test_an_ordinary_user_cannot_write_demo(db, as_identity):
     as_identity("adam")
-    response = client.put("/v1/workspaces/demo/notebooks/mine", json={"document": DOC})
+    response = client.put("/v1/workspaces/demo/fieldnotes/mine", json={"document": DOC})
     assert response.status_code == 403
 
 
@@ -192,7 +192,7 @@ def test_an_ordinary_user_cannot_write_demo(db, as_identity):
 def test_a_bad_definition_is_refused(db, as_identity, document):
     _seed_workspace(db)
     as_identity("olive")
-    response = client.put(f"/v1/workspaces/{WS}/notebooks/sales", json={"document": document})
+    response = client.put(f"/v1/workspaces/{WS}/fieldnotes/sales", json={"document": document})
     assert response.status_code == 400, response.text
 
 
@@ -200,5 +200,60 @@ def test_a_bad_definition_is_refused(db, as_identity, document):
 def test_a_bad_name_is_refused(db, as_identity, name):
     _seed_workspace(db)
     as_identity("olive")
-    response = client.put(f"/v1/workspaces/{WS}/notebooks/{name}", json={"document": DOC})
+    response = client.put(f"/v1/workspaces/{WS}/fieldnotes/{name}", json={"document": DOC})
     assert response.status_code == 400
+
+
+# --- the deprecated `/notebooks` alias (opteryx.app#573) ---------------------
+
+
+def test_the_old_notebooks_path_still_reads_and_says_it_is_deprecated(db, as_identity):
+    _seed_fieldnote(db, "demo", "cve")
+    as_identity(None)
+    one = client.get("/v1/workspaces/demo/notebooks/cve")
+    assert one.status_code == 200, one.text
+    assert one.json()["document"] == DOC
+    assert one.headers["Deprecation"] == "true"
+    assert one.headers["Link"] == '</v1/workspaces/demo/fieldnotes>; rel="successor-version"'
+    listing = client.get("/v1/workspaces/demo/notebooks")
+    assert listing.headers["Deprecation"] == "true"
+    assert [n["name"] for n in listing.json()["notebooks"]] == ["cve"]
+    assert "fieldnotes" not in listing.json()
+
+
+def test_the_new_path_is_not_marked_deprecated(db, as_identity):
+    _seed_fieldnote(db, "demo", "cve")
+    as_identity(None)
+    response = client.get("/v1/workspaces/demo/fieldnotes/cve")
+    assert "Deprecation" not in response.headers
+    assert "notebooks" not in client.get("/v1/workspaces/demo/fieldnotes").json()
+
+
+def test_the_old_path_writes_to_the_new_storage(db, as_identity):
+    _seed_workspace(db)
+    as_identity("olive")
+    saved = client.put(f"/v1/workspaces/{WS}/notebooks/sales", json={"document": DOC})
+    assert saved.status_code == 200, saved.text
+    assert saved.headers["Deprecation"] == "true"
+    stored = db.collection(WS).document("$fieldnotes").collection("items").document("sales").get()
+    assert stored.exists
+    assert not db.collection(WS).document("$notebooks").collection("items").document("sales").get().exists
+    deleted = client.delete(f"/v1/workspaces/{WS}/notebooks/sales")
+    assert deleted.status_code == 204
+    assert deleted.headers["Deprecation"] == "true"
+    assert client.get(f"/v1/workspaces/{WS}/fieldnotes/sales").status_code == 404
+
+
+def test_the_openapi_document_marks_only_the_old_paths_deprecated():
+    paths = app.openapi()["paths"]
+    for method in ("get", "put", "delete"):
+        assert paths["/v1/workspaces/{workspace}/notebooks/{name}"][method]["deprecated"] is True
+        assert "deprecated" not in paths["/v1/workspaces/{workspace}/fieldnotes/{name}"][method]
+    assert paths["/v1/workspaces/{workspace}/notebooks"]["get"]["deprecated"] is True
+
+
+def test_fieldnotes_is_an_allowed_origin_and_the_retired_notebooks_host_is_not():
+    from app.middleware.cors import DEFAULT_CORS_ORIGINS
+
+    assert "https://fieldnotes.opteryx.app" in DEFAULT_CORS_ORIGINS
+    assert "https://notebooks.opteryx.app" not in DEFAULT_CORS_ORIGINS
