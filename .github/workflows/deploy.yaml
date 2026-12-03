@@ -1,0 +1,82 @@
+name: Deploy
+
+# Every push to main deploys. Replaces the Cloud Build trigger `control-opteryx`
+# (europe-west1, console-defined) with the same steps - build, push, point the service at
+# the new image - plus the SBOM record (opteryx.app#583), so every service deploys one way.
+#
+# `services update --image` changes only the image: the service's other settings stay as
+# they are, exactly as the trigger left them.
+
+on:
+  push:
+    branches: [main]
+  # Re-run a deploy without a commit (e.g. after fixing the deploy identity's access).
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+# One deploy at a time, never cancelled part-way.
+concurrency:
+  group: deploy
+  cancel-in-progress: false
+
+env:
+  PROJECT_ID: mabeldev
+  REGION: us-east1
+  IMAGE: us-east1-docker.pkg.dev/mabeldev/cloud-run-source-deploy/control.opteryx.app/control-opteryx-app-git
+  CLOUD_RUN_SERVICE: control-opteryx-app-git
+  WORKLOAD_IDENTITY_PROVIDER: projects/762690895289/locations/global/workloadIdentityPools/github/providers/github
+  DEPLOY_SERVICE_ACCOUNT: gh-deploy@mabeldev.iam.gserviceaccount.com
+
+jobs:
+  deploy:
+    name: Build, push, deploy
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud
+        id: auth
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ env.WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ env.DEPLOY_SERVICE_ACCOUNT }}
+          token_format: access_token
+
+      - name: Set up Cloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Docker login to Artifact Registry
+        # Log in with the federated access token explicitly: the gcloud credential helper does
+        # not reliably pick up WIF tokens (same as jobs.opteryx).
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGION }}-docker.pkg.dev
+          username: oauth2accesstoken
+          password: ${{ steps.auth.outputs.access_token }}
+
+      - name: Build and push
+        run: |
+          docker build -t "$IMAGE:${GITHUB_SHA}" .
+          docker push "$IMAGE:${GITHUB_SHA}"
+
+      - name: Deploy to Cloud Run
+        # The gcb-* labels named the Cloud Build trigger and build; they would misstate who deploys.
+        run: |
+          gcloud run services update "$CLOUD_RUN_SERVICE" \
+            --image="$IMAGE:${GITHUB_SHA}" \
+            --region="$REGION" \
+            --project="$PROJECT_ID" \
+            --remove-labels=gcb-trigger-id,gcb-trigger-region,gcb-build-id \
+            --update-labels="managed-by=github-actions,commit-sha=${GITHUB_SHA}" \
+            --quiet
+
+      - name: Record SBOM (opteryx.app#583)
+        uses: mabel-dev/.github/actions/sbom-record@5491fda5b20a431f86e739e5f0aff5cf0de358bb
+        with:
+          image: ${{ env.IMAGE }}:${{ github.sha }}
+          workload: //run.googleapis.com/projects/${{ env.PROJECT_ID }}/locations/${{ env.REGION }}/services/${{ env.CLOUD_RUN_SERVICE }}

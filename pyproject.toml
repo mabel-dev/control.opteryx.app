@@ -50,11 +50,8 @@ dev = [
 ]
 
 [tool.setuptools.packages.find]
-# Without this, setuptools' flat-layout autodiscovery sees both `app` and
-# `cloudbuild` as top-level packages and refuses to build. billing.opteryx and
-# policy.opteryx never hit this because their Dockerfiles copy only
-# pyproject.toml before `uv sync`, so no sibling directories exist at install
-# time - but it breaks `pip install -e .` locally.
+# Only `app` is the package; setuptools' flat-layout autodiscovery must not
+# pick up sibling top-level directories.
 include = ["app*"]
 
 [tool.isort]
