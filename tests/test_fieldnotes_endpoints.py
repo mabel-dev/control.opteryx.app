@@ -319,56 +319,6 @@ def test_every_shipped_seed_still_saves():
             _validate(json.load(handle))
 
 
-# --- starring ----------------------------------------------------------------
-
-
-def _stars(db, ws, principal):
-    snap = db.collection(ws).document("$fieldnotes").collection("starred").document(principal).get()
-    return snap.to_dict()["names"] if snap.exists else None
-
-
-def test_a_reader_can_star_and_unstar_a_fieldnote(db, as_identity):
-    _seed_workspace(db)
-    _seed_fieldnote(db, WS, "sales")
-    _seed_fieldnote(db, WS, "ops")
-    as_identity("nell")
-    assert client.put(f"/v1/workspaces/{WS}/fieldnotes/sales/favourite").status_code == 204
-    assert client.put(f"/v1/workspaces/{WS}/fieldnotes/ops/favourite").status_code == 204
-    assert client.put(f"/v1/workspaces/{WS}/fieldnotes/ops/favourite").status_code == 204
-    assert _stars(db, WS, "nell") == ["ops", "sales"]
-    assert client.delete(f"/v1/workspaces/{WS}/fieldnotes/ops/favourite").status_code == 204
-    assert _stars(db, WS, "nell") == ["sales"]
-    assert client.delete(f"/v1/workspaces/{WS}/fieldnotes/sales/favourite").status_code == 204
-    assert _stars(db, WS, "nell") is None
-
-
-def test_starring_needs_the_same_access_as_opening(db, as_identity):
-    _seed_workspace(db)
-    _seed_fieldnote(db, WS, "sales")
-    as_identity("stranger")
-    real = client.put(f"/v1/workspaces/{WS}/fieldnotes/sales/favourite")
-    missing = client.put(f"/v1/workspaces/{WS}/fieldnotes/nope/favourite")
-    assert real.status_code == missing.status_code == 404
-    assert real.json() == missing.json()
-    as_identity("adam")
-    assert client.put(f"/v1/workspaces/{WS}/fieldnotes/nope/favourite").status_code == 404
-
-
-def test_deleting_a_fieldnote_takes_it_off_every_star_list(db, as_identity):
-    _seed_workspace(db)
-    _seed_fieldnote(db, WS, "sales")
-    _seed_fieldnote(db, WS, "ops")
-    for who in ("adam", "nell"):
-        as_identity(who)
-        client.put(f"/v1/workspaces/{WS}/fieldnotes/sales/favourite")
-    as_identity("adam")
-    client.put(f"/v1/workspaces/{WS}/fieldnotes/ops/favourite")
-    as_identity("olive")
-    assert client.delete(f"/v1/workspaces/{WS}/fieldnotes/sales").status_code == 204
-    assert _stars(db, WS, "adam") == ["ops"]
-    assert _stars(db, WS, "nell") is None
-
-
 # --- published to anonymous ---------------------------------------------------
 # An owner publishes a fieldnote by granting `anonymous` READ on
 # `{workspace}.fieldnotes.{name}` (opteryx_access.fieldnote_resource). Then

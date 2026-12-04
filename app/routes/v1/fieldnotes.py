@@ -14,7 +14,8 @@ never by whoever wrote the fieldnote.
 
 ── Who may do what ─────────────────────────────────────────────────────────
     read / list     anyone who can READ the workspace, however narrowly -
-                    the same test as starring it (`can_read_workspace`).
+                    the same test as starring the workspace
+                    (`can_read_workspace`).
                     `demo` is readable by everyone, so its fieldnotes need no
                     token at all.
     read / list,    ALSO anyone, signed in or not, for a fieldnote its
@@ -64,16 +65,6 @@ ever reads its own workspace, so this discloses nothing across workspaces.
 `js` cell modules can query too, but what they read is code, not data this
 service can see; they are not in `reads`.
 
-── Starring one: `$fieldnotes/starred/{principal}` ────────────────────────
-    catalogs:{workspace}/$fieldnotes/starred/{principal}
-        names: ["cve", "guide"]
-One document per principal per workspace, beside the items, so dropping a
-workspace clears both together (opteryx-catalog `drop_workspace`). Starring
-needs the same read access as opening; the wildcard principal is refused,
-as for workspace favourites (a wildcard star would be everyone's). Deleting
-a fieldnote removes it from every list, so a later fieldnote of the same
-name does not arrive already starred.
-
 ── Formerly "notebooks" (mabel-dev/opteryx.app#573) ────────────────────────
 Renamed so nobody expects Jupyter. `/v1/workspaces/{workspace}/notebooks[/…]`
 is still served, marked deprecated (OpenAPI `deprecated`, a `Deprecation`
@@ -116,7 +107,6 @@ router = APIRouter(tags=["Fieldnotes"])
 
 FIELDNOTES_DOC = "$fieldnotes"
 ITEMS_SUBCOLLECTION = "items"
-STARRED_SUBCOLLECTION = "starred"
 
 WORKSPACE_NAME = re.compile(r"^[a-z0-9_]{1,64}$")
 # `new` is the designer's address for a fieldnote that does not exist yet.
@@ -273,22 +263,6 @@ def _may_write(db, workspace: str, identity: Optional[str]) -> bool:
 
 def _items(db, workspace: str):
     return db.collection(workspace).document(FIELDNOTES_DOC).collection(ITEMS_SUBCOLLECTION)
-
-
-def _starred(db, workspace: str):
-    return db.collection(workspace).document(FIELDNOTES_DOC).collection(STARRED_SUBCOLLECTION)
-
-
-def _principal(identity: str) -> str:
-    from opteryx_access.patterns import normalize
-
-    principal = normalize(identity)
-    if principal == WILDCARD_PRINCIPAL:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="the wildcard principal can't star a fieldnote",
-        )
-    return principal
 
 
 def reads_of(document: Dict[str, Any]) -> list:
@@ -539,61 +513,7 @@ def delete_fieldnote(
     if not FIELDNOTE_NAME.match(name):
         raise _not_found()
     _items(db, workspace).document(name).delete()
-    _unstar_everywhere(db, workspace, name)
     logger.info(f"Fieldnote deleted: {workspace}/{name} by {identity}")
-
-
-def _unstar_everywhere(db, workspace: str, name: str) -> None:
-    for snap in _starred(db, workspace).stream():
-        names = list((snap.to_dict() or {}).get("names") or [])
-        if name in names:
-            names.remove(name)
-            if names:
-                snap.reference.set({"names": names})
-            else:
-                snap.reference.delete()
-
-
-def _set_star(workspace: str, name: str, claims: Dict[str, Any], starred: bool) -> None:
-    identity = _identity(claims)
-    db = _catalogs_db()
-    _require_read(db, workspace, identity)
-    if not FIELDNOTE_NAME.match(name) or not _items(db, workspace).document(name).get().exists:
-        raise _not_found()
-    ref = _starred(db, workspace).document(_principal(identity))
-    snap = ref.get()
-    names = set((snap.to_dict() or {}).get("names") or []) if snap.exists else set()
-    if starred:
-        names.add(name)
-    else:
-        names.discard(name)
-    if names:
-        ref.set({"names": sorted(names)})
-    elif snap.exists:
-        ref.delete()
-
-
-@router.put(FIELDNOTES_PATH + "/{name}/favourite", status_code=status.HTTP_204_NO_CONTENT)
-def star_fieldnote(
-    workspace: str,
-    name: str,
-    claims: Dict[str, Any] = Depends(require_bearer_token),
-) -> None:
-    """Star a fieldnote, for the caller. Idempotent.
-
-    The read is the odata service document's (`starred` on each entry of
-    `Custom.Fieldnotes`); this and DELETE are the only write path."""
-    _set_star(workspace, name, claims, True)
-
-
-@router.delete(FIELDNOTES_PATH + "/{name}/favourite", status_code=status.HTTP_204_NO_CONTENT)
-def unstar_fieldnote(
-    workspace: str,
-    name: str,
-    claims: Dict[str, Any] = Depends(require_bearer_token),
-) -> None:
-    """Unstar a fieldnote, for the caller. Idempotent."""
-    _set_star(workspace, name, claims, False)
 
 
 __all__ = ["router"]
