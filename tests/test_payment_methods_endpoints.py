@@ -104,6 +104,8 @@ def test_setup_intent_creates_customer_once(db, as_identity, mock_stripe):
     kwargs = mock_stripe.SetupIntent.create.call_args.kwargs
     assert kwargs["customer"] == CUSTOMER_ID
     assert kwargs["usage"] == "off_session"
+    assert kwargs["allowed_payment_method_types"] == ["card"]
+    assert "payment_method_types" not in kwargs
 
 
 def test_setup_intent_is_billing_admin_only(db, as_identity, mock_stripe):

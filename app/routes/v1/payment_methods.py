@@ -168,7 +168,9 @@ def create_setup_intent(
         intent = sdk.SetupIntent.create(
             customer=customer_id,
             usage="off_session",
-            payment_method_types=["card"],
+            # Cards only, matching the billing page's Payment Element. API
+            # 2026-11-18.endive (stripe 17) removed `payment_method_types`.
+            allowed_payment_method_types=["card"],
             metadata={"account_id": account_id},
         )
     except sdk.error.StripeError as exc:
