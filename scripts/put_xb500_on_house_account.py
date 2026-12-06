@@ -23,6 +23,9 @@ one in a single batch. A row already on the house account is left alone.
 Usage:
     python scripts/put_xb500_on_house_account.py --dry-run
     python scripts/put_xb500_on_house_account.py --apply [--move]
+
+Writes to the `clients` database, where authenticate.opteryx and this service
+read memberships - see DATABASE below.
 """
 
 import argparse
@@ -37,10 +40,16 @@ from app.billing_accounts import _account_ref
 from app.billing_accounts import _member_ref
 from app.billing_accounts import new_service_account_member_doc
 from app.core import _get_firestore_client
-from opteryx_shared_services.config import get_config
 
 IDENTITY = "xb500"
 OPERATOR = "house"
+
+# Named outright, not read from `CLIENTS_FIRESTORE_DATABASE`: that comes from
+# the remote config document in deployed services, and a local run without it
+# falls back to `(default)` - which still holds a stale `billing_accounts`
+# copy, house account included, so every guard here passes and the row lands
+# where nothing reads it. That happened on the first run of this script.
+DATABASE = "clients"
 
 
 def put_on_house(db, identity: str, apply: bool, move: bool) -> int:
@@ -94,11 +103,14 @@ def main() -> int:
     parser.add_argument("--dry-run", action="store_true", help="report only")
     parser.add_argument("--move", action="store_true",
                         help="take xb500 off any other account it belongs to")
+    parser.add_argument("--database", default=DATABASE,
+                        help=f"Firestore database holding billing_accounts (default {DATABASE})")
     args = parser.parse_args()
     if args.apply == args.dry_run:
         parser.error("pass exactly one of --dry-run or --apply")
 
-    db = _get_firestore_client(database=get_config("CLIENTS_FIRESTORE_DATABASE", "(default)"))
+    print(f"  database={args.database}")
+    db = _get_firestore_client(database=args.database)
     return put_on_house(db, IDENTITY, apply=args.apply, move=args.move)
 
 
