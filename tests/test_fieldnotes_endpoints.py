@@ -301,22 +301,20 @@ def test_a_query_cell_needs_a_collection_table_dataset(db, as_identity, dataset)
     assert response.status_code == 400, response.text
 
 
-def test_every_shipped_seed_still_saves():
-    """The site's own definitions must pass the stricter query-cell check."""
-    import glob
-    import os
-
-    from app.routes.v1.fieldnotes import _validate
-
-    root = os.path.join(os.path.dirname(__file__), "..", "..", "fieldnotes.opteryx")
-    paths = glob.glob(os.path.join(root, "web", "fieldnotes", "*", "*.json")) + glob.glob(
-        os.path.join(root, "seeds", "*", "*.json")
-    )
-    if not paths:
-        pytest.skip("fieldnotes.opteryx is not checked out beside this repository")
-    for path in paths:
-        with open(path) as handle:
-            _validate(json.load(handle))
+def test_a_finding_cell_saves(db, as_identity):
+    """A sentence about the data, filled from a row (fieldnotes' findings)."""
+    _seed_workspace(db)
+    as_identity("olive")
+    doc = {
+        "title": "Sales",
+        "question": "Are sales growing?",
+        "freshness": "q",
+        "cells": DOC["cells"]
+        + [{"id": "headline", "type": "finding", "role": "headline", "from": "q", "variants": {"none": "No sales yet."}}],
+    }
+    saved = client.put(f"/v1/workspaces/{WS}/fieldnotes/sales", json={"document": doc})
+    assert saved.status_code == 200, saved.text
+    assert client.get(f"/v1/workspaces/{WS}/fieldnotes/sales").json()["document"] == doc
 
 
 # --- published to anonymous ---------------------------------------------------

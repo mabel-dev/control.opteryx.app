@@ -116,7 +116,8 @@ JS_MODULE = re.compile(r"^[a-z0-9_-]+/[a-z0-9_-]+\.js$")
 DATA_FILE = re.compile(r"^[a-z0-9_-]+/[a-z0-9_-]+\.json$")
 # A query cell's dataset, in its own workspace: `collection/table`.
 DATASET = re.compile(r"^[A-Za-z0-9_-]+/[A-Za-z0-9_-]+$")
-CELL_TYPES = frozenset({"markdown", "input", "query", "transform", "chart", "row", "data", "js"})
+# `finding`: a sentence picked and filled from a row (fieldnotes' format.js).
+CELL_TYPES = frozenset({"markdown", "input", "query", "transform", "chart", "row", "data", "js", "finding"})
 MAX_DEFINITION_BYTES = 256 * 1024
 MAX_CELLS = 400
 
