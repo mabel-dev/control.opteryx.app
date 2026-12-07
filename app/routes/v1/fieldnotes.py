@@ -13,23 +13,31 @@ decided there, per table, by the access they hold - never by this service and
 never by whoever wrote the fieldnote.
 
 ── Who may do what ─────────────────────────────────────────────────────────
-    read / list     anyone who can READ the workspace, however narrowly -
-                    the same test as starring the workspace
-                    (`can_read_workspace`).
-                    `demo` is readable by everyone, so its fieldnotes need no
-                    token at all.
-    read / list,    ALSO anyone, signed in or not, for a fieldnote its
-    published       owners have published: granted READ to the principal
-                    `anonymous` on `{workspace}.fieldnotes.{name}` (or on
-                    `{workspace}.fieldnotes.*`, or `{workspace}.*`) -
-                    `opteryx_access.fieldnote_resource`. Such a caller sees
-                    only the published fieldnotes, never the rest of the
-                    workspace's, and can edit none of them. This is the only
-                    tokenless path outside `demo`: the definition is public by
-                    the owners' choice, and the DATA it shows is still
-                    decided by odata.opteryx per table, so publishing a
-                    fieldnote never publishes a table it reads.
-    write / delete  a caller whose grant covers the WHOLE workspace with a
+Read (open / list) is decided PER FIELDNOTE, by `_may_read_fieldnote`; a
+caller may read one when either holds:
+
+    granted         READ on the fieldnote itself, `{workspace}.fieldnotes.
+                    {name}` (`opteryx_access.fieldnote_resource`) - matched
+                    by `{workspace}.fieldnotes.*` and `{workspace}.*` too. To
+                    the principal `anonymous` it PUBLISHES the fieldnote:
+                    anyone, signed in or not, opens it, and nothing else in
+                    the workspace. `demo`'s are open by its implicit grant.
+    reads           signed in, and the caller's OWN grants (their policies,
+                    wildcard ones, implicit ones - never those issued to
+                    `anonymous`) let them READ every dataset the fieldnote
+                    `reads`. One that records no reads needs READ over the
+                    whole workspace.
+
+So publishing a table never publishes a fieldnote that reads it, to anyone,
+and a narrow grant opens only the fieldnotes over what it covers. It used to
+be "anyone who can READ the workspace, however narrowly": a reader of one
+collection opened every fieldnote in the workspace, whatever it read.
+odata.opteryx lists fieldnotes on the service document by this same rule.
+
+The DATA a fieldnote shows is still decided by odata.opteryx per table, with
+the reader's own token, so opening a definition never reads a row.
+
+Write / delete:   a caller whose grant covers the WHOLE workspace with a
                     role that may WRITE (`can_perform_workspace_action`). A
                     fieldnote is a workspace-level asset: a writer scoped to
                     one collection does not get to replace a page every
@@ -214,26 +222,73 @@ def _published(db, workspace: str) -> list:
     ]
 
 
-def _is_published(published: list, workspace: str, name: str) -> bool:
-    """Whether `published` lets anyone at all READ fieldnote `name`.
+def _own_grants(db, workspace: str, identity: Optional[str]) -> list:
+    """The grants `identity` holds in `workspace` in its own right: implicit,
+    its own policies and wildcard-principal ones. Never those issued to
+    `anonymous` - see `_may_read_fieldnote`. `[]` with no identity."""
+    if not identity:
+        return []
+    from opteryx_access import implicit_grants
+    from opteryx_access.patterns import normalize
 
-    DECIDED BY `opteryx_access`, asked as the anonymous caller, so the
-    reader-only cap and every pattern rule are the engine's own."""
+    me = normalize(identity)
+    return list(implicit_grants(identity)) + [
+        policy.as_grant()
+        for policy in policies_for(db, workspace)
+        if normalize(policy.principal) in (me, WILDCARD_PRINCIPAL)
+    ]
+
+
+def _may_read_fieldnote(
+    workspace: str,
+    name: str,
+    reads: list,
+    identity: Optional[str],
+    published: list,
+    own: list,
+) -> bool:
+    """THE read decision for one fieldnote - see the module docstring.
+
+    `published` is `_published(db, workspace)`, `own` is `_own_grants(...)`;
+    both taken rather than read so a listing pays for one read of each.
+    DECIDED BY `opteryx_access`, so the reader-only cap on `anonymous`, the
+    implicit grants and every pattern rule are the engine's own."""
     from opteryx_access import can_perform_action
+    from opteryx_access import can_perform_workspace_action
     from opteryx_access import fieldnote_resource
 
-    return can_perform_action(published, fieldnote_resource(workspace, name), "READ", identity=None)
+    resource = fieldnote_resource(workspace, name)
+    try:
+        # Published (asked as the anonymous caller), or open by an implicit
+        # grant to anyone at all (`demo`).
+        if can_perform_action(published, resource, "READ", identity=None):
+            return True
+        if not identity:
+            return False
+        if can_perform_action(own, resource, "READ", identity=identity):
+            return True
+        if reads:
+            return all(
+                can_perform_action(own, f"{workspace}.{dataset}", "READ", identity=identity)
+                for dataset in reads
+            )
+        return can_perform_workspace_action(own, workspace, "READ")
+    except Exception as exc:
+        logger.debug(f"Failed to check fieldnote read access on {workspace}/{name}: {exc}")
+        return False
 
 
-def _require_fieldnote_read(db, workspace: str, name: str, identity: Optional[str]) -> None:
-    """`_require_read`, or the fieldnote is published - see the module docstring."""
-    if (
-        WORKSPACE_NAME.match(workspace)
-        and FIELDNOTE_NAME.match(name)
-        and _is_published(_published(db, workspace), workspace, name)
-    ):
-        return
-    _require_read(db, workspace, identity)
+def _workspace_refusal(db, workspace: str, identity: Optional[str]) -> Optional[HTTPException]:
+    """`_require_read`'s refusal, or None for a reader of the workspace.
+
+    Not a permission to open its fieldnotes any more: it decides only which
+    refusal a caller gets (401 to sign in, or 404), and whether the workspace
+    is real for a signed-in caller."""
+    try:
+        _require_read(db, workspace, identity)
+    except HTTPException as exc:
+        return exc
+    return None
 
 
 def _may_write(db, workspace: str, identity: Optional[str]) -> bool:
@@ -359,28 +414,26 @@ def _mark_deprecated(response: Response, workspace: str) -> None:
 def _listing(workspace: str, claims: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     identity = _identity(claims)
     db = _catalogs_db()
-    try:
-        _require_read(db, workspace, identity)
-    except HTTPException:
-        # Not a reader of the workspace: the published fieldnotes only, and
-        # the same refusal as before when there are none, so an unpublished
-        # workspace answers exactly as it always did.
-        published = _published(db, workspace)
-        fieldnotes = [
-            _summary(doc.id, doc.to_dict() or {})
-            for doc in _items(db, workspace).stream()
-            if _is_published(published, workspace, doc.id)
-        ]
-        if not fieldnotes:
-            raise
-        fieldnotes.sort(key=lambda n: n["name"])
-        return {"workspace": workspace, "fieldnotes": fieldnotes, "can_edit": False}
-    fieldnotes = [_summary(doc.id, doc.to_dict() or {}) for doc in _items(db, workspace).stream()]
+    if not WORKSPACE_NAME.match(workspace):
+        raise _not_found()
+    refusal = _workspace_refusal(db, workspace, identity)
+    published = _published(db, workspace)
+    own = _own_grants(db, workspace, identity)
+    fieldnotes = []
+    for doc in _items(db, workspace).stream():
+        data = doc.to_dict() or {}
+        if _may_read_fieldnote(workspace, doc.id, data.get("reads") or [], identity, published, own):
+            fieldnotes.append(_summary(doc.id, data))
+    # A caller who reads nothing here, and opens none of its fieldnotes, is
+    # refused exactly as before, so an unpublished workspace answers as it
+    # always did.
+    if refusal is not None and not fieldnotes:
+        raise refusal
     fieldnotes.sort(key=lambda n: n["name"])
     return {
         "workspace": workspace,
         "fieldnotes": fieldnotes,
-        "can_edit": _may_write(db, workspace, identity),
+        "can_edit": refusal is None and _may_write(db, workspace, identity),
     }
 
 
@@ -426,13 +479,27 @@ def get_fieldnote(
     """One fieldnote's definition."""
     identity = _identity(claims)
     db = _catalogs_db()
-    _require_fieldnote_read(db, workspace, name, identity)
-    if not FIELDNOTE_NAME.match(name):
+    if not WORKSPACE_NAME.match(workspace):
         raise _not_found()
+    # One answer for a fieldnote that is missing and one the caller may not
+    # open: 401 to an anonymous caller of a workspace that needs sign-in,
+    # otherwise 404.
+    refusal = _workspace_refusal(db, workspace, identity) or _not_found()
+    if not FIELDNOTE_NAME.match(name):
+        raise refusal
     snap = _items(db, workspace).document(name).get()
     if not snap.exists:
-        raise _not_found()
+        raise refusal
     data = snap.to_dict() or {}
+    if not _may_read_fieldnote(
+        workspace,
+        name,
+        data.get("reads") or [],
+        identity,
+        _published(db, workspace),
+        _own_grants(db, workspace, identity),
+    ):
+        raise refusal
     try:
         document = json.loads(data.get("definition") or "")
     except ValueError:

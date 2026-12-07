@@ -1,6 +1,7 @@
 """`/v1/workspaces/{workspace}/fieldnotes[/{name}]`.
 
-What these pin: who may read (anyone who can READ the workspace; anyone at all
+What these pin: who may read (per fieldnote: a grant on the fieldnote itself,
+or, signed in, the caller's own READ on every dataset it reads; anyone at all
 for `demo`), who may write (a WRITE-capable grant over the whole workspace),
 that an anonymous caller learns nothing about workspaces that need sign-in,
 and that a stored fieldnote cannot name code or files outside the site's own.
@@ -77,11 +78,23 @@ def _seed_workspace(db, name=WS):
         )
 
 
-def _seed_fieldnote(db, workspace, name, document=DOC):
+def _seed_fieldnote(db, workspace, name, document=DOC, reads=None):
+    """Stored as a save stores it, `reads` included (`reads=[]` for one
+    saved before they were recorded)."""
     db.seed(
         f"{workspace}/$fieldnotes/items/{name}",
-        {"definition": json.dumps(document), "title": document.get("title", "")},
+        {
+            "definition": json.dumps(document),
+            "title": document.get("title", ""),
+            "reads": route_module.reads_of(document) if reads is None else reads,
+        },
     )
+
+
+PAYROLL = {
+    "title": "Payroll",
+    "cells": [{"id": "q", "type": "query", "dataset": "hr/payroll", "where": []}],
+}
 
 
 # --- reading -----------------------------------------------------------------
@@ -416,3 +429,77 @@ def test_anonymous_cannot_save_or_delete_a_published_fieldnote(db, as_identity):
     assert (
         db.collection(WS).document("$fieldnotes").collection("items").document("sales").get().exists
     )
+
+
+# --- per fieldnote, by what it reads ------------------------------------------
+# A grant anywhere in a workspace used to open every fieldnote in it. Now a
+# signed-in caller opens the ones whose every dataset their OWN grants read.
+
+
+def test_a_narrow_reader_opens_only_the_fieldnotes_over_what_they_read(db, as_identity):
+    _seed_workspace(db)
+    _seed_fieldnote(db, WS, "sales")
+    _seed_fieldnote(db, WS, "payroll", PAYROLL)
+    as_identity("nell")  # reader of erp.sales.* only
+    assert client.get(f"/v1/workspaces/{WS}/fieldnotes/sales").status_code == 200
+    hidden = client.get(f"/v1/workspaces/{WS}/fieldnotes/payroll")
+    missing = client.get(f"/v1/workspaces/{WS}/fieldnotes/nope")
+    assert hidden.status_code == missing.status_code == 404
+    assert hidden.json() == missing.json()
+    listing = client.get(f"/v1/workspaces/{WS}/fieldnotes").json()
+    assert [n["name"] for n in listing["fieldnotes"]] == ["sales"]
+
+
+def test_every_dataset_must_be_readable_not_just_one(db, as_identity):
+    _seed_workspace(db)
+    both = {
+        "cells": [
+            {"id": "a", "type": "query", "dataset": "sales/orders", "where": []},
+            {"id": "b", "type": "query", "dataset": "hr/payroll", "where": []},
+        ]
+    }
+    _seed_fieldnote(db, WS, "mixed", both)
+    as_identity("nell")
+    assert client.get(f"/v1/workspaces/{WS}/fieldnotes/mixed").status_code == 404
+    as_identity("adam")  # reader of erp.*
+    assert client.get(f"/v1/workspaces/{WS}/fieldnotes/mixed").status_code == 200
+
+
+def test_one_with_no_recorded_reads_needs_the_whole_workspace(db, as_identity):
+    _seed_workspace(db)
+    _seed_fieldnote(db, WS, "old", reads=[])
+    as_identity("nell")
+    assert client.get(f"/v1/workspaces/{WS}/fieldnotes/old").status_code == 404
+    as_identity("adam")
+    assert client.get(f"/v1/workspaces/{WS}/fieldnotes/old").status_code == 200
+
+
+def test_public_data_does_not_open_its_fieldnotes_to_a_signed_in_caller(db, as_identity):
+    """The `opteryx` case: `opteryx.benchmarks.*` is published to anonymous,
+    so every account reads it - which must not open the workspace's
+    fieldnotes, even the ones over it, unless they are published too."""
+    _seed_workspace(db)
+    _seed_fieldnote(db, WS, "sales")
+    _seed_fieldnote(db, WS, "payroll", PAYROLL)
+    _publish(db, f"{WS}.sales.*")
+    as_identity("stranger")
+    assert client.get(f"/v1/workspaces/{WS}/fieldnotes/sales").status_code == 404
+    assert client.get(f"/v1/workspaces/{WS}/fieldnotes").status_code == 404
+    _publish(db, f"{WS}.fieldnotes.sales")
+    assert client.get(f"/v1/workspaces/{WS}/fieldnotes/sales").status_code == 200
+    listing = client.get(f"/v1/workspaces/{WS}/fieldnotes").json()
+    assert [n["name"] for n in listing["fieldnotes"]] == ["sales"]
+    assert client.get(f"/v1/workspaces/{WS}/fieldnotes/payroll").status_code == 404
+
+
+def test_a_grant_on_the_fieldnote_itself_opens_it(db, as_identity):
+    _seed_workspace(db)
+    _seed_fieldnote(db, WS, "payroll", PAYROLL)
+    db.seed(
+        f"{WS}/$policies/access/seed-fay",
+        {"principal": "fay", "role": "reader", "pattern": f"{WS}.fieldnotes.payroll"},
+    )
+    as_identity("fay")
+    response = client.get(f"/v1/workspaces/{WS}/fieldnotes/payroll")
+    assert response.status_code == 200
+    assert response.json()["can_edit"] is False
