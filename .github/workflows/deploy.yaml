@@ -59,10 +59,17 @@ jobs:
           username: oauth2accesstoken
           password: ${{ steps.auth.outputs.access_token }}
 
-      - name: Build and push
-        run: |
-          docker build -t "$IMAGE:${GITHUB_SHA}" .
-          docker push "$IMAGE:${GITHUB_SHA}"
+      - name: Build
+        run: docker build -t "$IMAGE:${GITHUB_SHA}" .
+
+      - name: CVE gate
+        # Before the push: an image carrying a blocked CVE never reaches the registry.
+        uses: mabel-dev/.github/actions/cve-gate@3269133324cee85967f61a2de6c4d87b3fe54d83
+        with:
+          image: ${{ env.IMAGE }}:${{ github.sha }}
+
+      - name: Push
+        run: docker push "$IMAGE:${GITHUB_SHA}"
 
       - name: Deploy to Cloud Run
         # The gcb-* labels named the Cloud Build trigger and build; they would misstate who deploys.
