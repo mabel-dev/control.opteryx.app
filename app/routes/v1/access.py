@@ -293,8 +293,12 @@ def read_capable(policies, name: str, identity: str) -> bool:
 
 def policies_for(db, name: str):
     """A workspace's stored policies, or [] if they cannot be read. Failing
-    closed here is what makes every caller fail closed."""
-    if name in IMPLICIT_WORKSPACES:
+    closed here is what makes every caller fail closed.
+
+    Skips only the truly reserved workspaces, which can hold no policy: a
+    transitional one (`public`) has issued policies, and those decide who may
+    open its published fieldnotes."""
+    if name in RESERVED_WORKSPACES:
         return []
     try:
         return _workspace_policies(db, name)

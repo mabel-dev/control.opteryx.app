@@ -174,7 +174,7 @@ def test_a_wildcard_principal_is_still_not_an_administrator(db):
 
 
 def test_reserved_workspaces_never_consult_stored_policies(db):
-    """`public` and `personal` have an empty `$policies/access` BY
+    """`samples` and `personal` have an empty `$policies/access` BY
     CONSTRUCTION -- `validate_pattern` refuses to write one.
 
     So `policies_for` short-circuits them to `[]` rather than reading. Planting
@@ -182,11 +182,20 @@ def test_reserved_workspaces_never_consult_stored_policies(db):
     Firestore write would not) must therefore confer nothing: their real
     permissions are the hardcoded implicit grants.
     """
-    seed_grant(db, "public", "mallory", "owner")
+    seed_grant(db, "samples", "mallory", "owner")
     seed_grant(db, "personal", "mallory", "owner")
 
-    assert access.policies_for(db, "public") == []
+    assert access.policies_for(db, "samples") == []
     assert access.policies_for(db, "personal") == []
+
+
+def test_public_policies_are_read_while_its_implicit_grants_remain(db):
+    """`public` is no longer reserved (opteryx-access 0.2.23): its issued
+    policies -- `anonymous` reader, which publishes its fieldnotes -- must be
+    read, even while it stays in the transitional implicit set."""
+    seed_grant(db, "public", "anonymous", "reader")
+
+    assert [p.principal for p in access.policies_for(db, "public")] == ["anonymous"]
 
 
 def test_public_is_readable_with_no_policies_at_all(db):
