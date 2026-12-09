@@ -106,7 +106,10 @@ def test_non_grantable_reservations_match_the_library():
     statuses = module._resolved()  # also rejects a name listed in two groups
     for workspace in RESERVED_WORKSPACES:
         assert workspace in module.REASONS, workspace
-    assert "anonymous" not in module.REASONS["public"]
+    # `public` is an ordinary workspace now: still unclaimable, but held as a
+    # system-owned name whose access is ordinary policies, not a reserved one.
+    assert "public" in module.RESERVATIONS["system_owned"]["names"]
+    assert "public" not in RESERVED_WORKSPACES
     assert "without signing in" in statuses["demo"]
 
 

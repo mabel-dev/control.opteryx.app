@@ -873,11 +873,11 @@ wheels = [
 
 [[package]]
 name = "opteryx-access"
-version = "0.2.21"
+version = "0.2.23"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/b3/2b/5b08fd4467cbdf86fb71a0360b9121d42d83a3988727b4795c954726c74c/opteryx_access-0.2.21.tar.gz", hash = "sha256:59b77dbf664c4616593f7faf85434578dd97a589198f175d03667e86f1c7ccb6", size = 141212, upload-time = "2026-12-03T18:04:33.952Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/5f/fa/4b598fc082aebd8da66308ea96c263e9e8c578216d29f5a2bcfc83ba1569/opteryx_access-0.2.23.tar.gz", hash = "sha256:56ee1eaf0a2977519a57154095fa76c2548b4e7c037f6a5cfc5923b0bb479e69", size = 148880, upload-time = "2026-12-09T07:18:24.185Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/1e/dc/83d42f0778e487ac32737d24a936c7afedc273b7cc40084d7eacb52fc2b9/opteryx_access-0.2.21-py3-none-any.whl", hash = "sha256:450d735f8f3397b300423abca5db32c3bb47dac4daaa25c05a697b0349d6cd51", size = 79606, upload-time = "2026-12-03T18:04:32.829Z" },
+    { url = "https://files.pythonhosted.org/packages/1b/da/cd1e5cf480cb3f8c0883a40acfe7045f5a24102f69e3e004b4d595266eb9/opteryx_access-0.2.23-py3-none-any.whl", hash = "sha256:e08f9d8cd396d8aa60e5f064ace0205b57bc56657b143cf4c896fb63f2a3a746", size = 84345, upload-time = "2026-12-09T07:18:22.835Z" },
 ]
 
 [[package]]
@@ -942,7 +942,7 @@ requires-dist = [
     { name = "google-cloud-firestore", specifier = "==2.34.2" },
     { name = "google-cloud-secret-manager", specifier = "==2.33.0" },
     { name = "httpx2", marker = "extra == 'dev'" },
-    { name = "opteryx-access", specifier = "==0.2.21" },
+    { name = "opteryx-access", specifier = "==0.2.23" },
     { name = "opteryx-catalog", extras = ["kms"], specifier = "==0.4.197" },
     { name = "opteryx-core", specifier = "==0.10.3" },
     { name = "opteryx-iceberg", specifier = "==0.2.3" },

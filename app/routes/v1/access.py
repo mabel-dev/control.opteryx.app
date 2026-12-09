@@ -227,7 +227,13 @@ def _check_pattern_access(db, workspace: str, identity: str, pattern: str) -> bo
 # refuses to write a policy for: any name in it has an empty `$policies/access`
 # BY CONSTRUCTION, so a grant-reading check answers "no" for every caller
 # forever. Their real permissions are the hardcoded `implicit_grants`.
-IMPLICIT_WORKSPACES = frozenset(RESERVED_WORKSPACES)
+#
+# Plus `public`, TRANSITIONALLY: opteryx-access 0.2.23 lets policies be issued
+# on it, but still decides it by implicit grants (signed-in reader, platform
+# writer) until those grants are removed in favour of the issued `anonymous`
+# and owner policies. Drop it from here in the same change that removes them.
+_TRANSITIONAL_IMPLICIT_WORKSPACES = frozenset({"public"})
+IMPLICIT_WORKSPACES = frozenset(RESERVED_WORKSPACES) | _TRANSITIONAL_IMPLICIT_WORKSPACES
 
 
 def read_capable(policies, name: str, identity: str) -> bool:
@@ -271,7 +277,7 @@ def read_capable(policies, name: str, identity: str) -> bool:
     from opteryx_access.patterns import normalize
 
     issued = []
-    if name not in IMPLICIT_WORKSPACES:
+    if identity and name not in IMPLICIT_WORKSPACES:
         me = normalize(identity)
         issued = [
             policy.as_grant()

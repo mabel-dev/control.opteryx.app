@@ -68,13 +68,21 @@ RESERVATIONS: dict[str, dict] = {
             "policies, so a grant on it can never be written "
             "(opteryx_access.RESERVED_WORKSPACES)"
         ),
-        "names": ("public", "personal", "samples", "demo"),
+        "names": ("personal", "samples", "demo"),
     },
     "system_owned": {
         # Existing in the *catalog* is not the same as having a document here,
         # and it is this document that makes the name unavailable.
         "reason": "it is already a system-owned workspace",
-        "names": ("opteryx", "opteryx_store", "benchmarks", "mitre", "upload_contracts", "test_collection"),
+        "names": (
+            "public",
+            "opteryx",
+            "opteryx_store",
+            "benchmarks",
+            "mitre",
+            "upload_contracts",
+            "test_collection",
+        ),
     },
     "platform_surface": {
         "reason": (
@@ -228,9 +236,8 @@ RESERVATIONS: dict[str, dict] = {
 # Names whose reason is more specific than their group's.
 REASONS: dict[str, str] = {
     "public": (
-        "it is the platform's curated open data, readable by every signed-in identity "
-        "through opteryx-access's implicit grants rather than through access policies, so "
-        "a grant on it can never be written"
+        "it is the platform's curated open data, maintained by the house and published "
+        "through ordinary access policies (anonymous reader on public.*)"
     ),
     "personal": (
         "every personal dataset is owner-only through opteryx-access's implicit grants "
