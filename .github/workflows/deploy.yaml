@@ -64,9 +64,11 @@ jobs:
 
       - name: CVE gate
         # Before the push: an image carrying a blocked CVE never reaches the registry.
-        uses: mabel-dev/.github/actions/cve-gate@3269133324cee85967f61a2de6c4d87b3fe54d83
+        # kev-remote: a CISA KEV CVE reachable over the network with no user interaction.
+        uses: mabel-dev/firebreak@11205d17595e57a4e5a7dc9504ae43b0948d85b6 # v1.2.0
         with:
-          image: ${{ env.IMAGE }}:${{ github.sha }}
+          target: docker:${{ env.IMAGE }}:${{ github.sha }}
+          rules: kev-remote
 
       - name: Push
         run: docker push "$IMAGE:${GITHUB_SHA}"
