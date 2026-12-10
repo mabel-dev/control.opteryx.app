@@ -17,6 +17,12 @@ record demonstrates.
 A claim is inert until verified. `POST` records the intent and hands back the
 token; nothing about sign-up or sign-in changes until `POST .../verify`
 succeeds.
+
+Each claim also carries the policy docs/design/domain-locking.md §3.1
+describes - `status`, `auto_join`, `default_role`, `allow_subdomains`,
+`default_workspaces`, `guest_allowlist`, `contact_hint` - edited with
+`PATCH .../domains/{domain}`. Nothing reads that policy yet: it is stored and
+validated ahead of the enforcement that will (DOM-6 onwards).
 """
 
 import hashlib
@@ -25,13 +31,19 @@ import re
 import time
 from typing import Any
 from typing import Dict
+from typing import Iterable
+from typing import List
 from typing import Optional
 
 from fastapi import APIRouter
 from fastapi import Depends
 from fastapi import HTTPException
 from fastapi import status
+from google.api_core.exceptions import NotFound
 from pydantic import BaseModel
+from pydantic import ConfigDict
+from pydantic import StrictBool
+from pydantic import StrictStr
 
 from app.auth.deps import extract_identity_and_scopes_from_claims
 from app.auth.deps import require_bearer_token
@@ -39,6 +51,7 @@ from app.billing_accounts import _account_ref
 from app.billing_accounts import _member_ref
 from app.core import _get_firestore_client
 from app.idp_policy import DOMAINS_SUBCOLLECTION
+from app.models.policy import workspace_policy_pattern
 from opteryx_shared_services.config import get_config
 from opteryx_shared_services.logging import get_logger
 
@@ -58,6 +71,11 @@ _DOMAIN_RE = re.compile(
 
 # Domains nobody may claim: verifying one would let an account capture every
 # consumer sign-up on that provider.
+#
+# This set is the FLOOR, not the whole list. `PUBLIC_EMAIL_DOMAINS` in config
+# adds to it - so a new free provider needs a config change rather than a
+# deploy - but can never take anything away: an empty, missing or malformed
+# config value leaves exactly this set in force (domain-locking.md §8.3).
 PUBLIC_EMAIL_DOMAINS = frozenset(
     {
         "gmail.com",
@@ -79,11 +97,118 @@ PUBLIC_EMAIL_DOMAINS = frozenset(
 )
 
 
+# --- The claim document (domain-locking.md §3.1) ----------------------------
+
+CLAIM_STATUSES = ("pending", "verified", "at_risk", "revoked")
+
+# The statuses in which a claim enforces anything. `at_risk` is one of them:
+# the lock rides out the grace period, only auto-join is suspended (§5).
+ENFORCING_STATUSES = frozenset({"verified", "at_risk"})
+
+# Deliberately narrower than `VALID_ROLES` in members.py. Granting
+# billing_admin to whoever registers with the right email suffix is privilege
+# escalation by sign-up, and a domain claim must never mint a service account.
+# Widening this later is easy; narrowing it once a customer depends on it is not.
+DOMAIN_DEFAULT_ROLES = frozenset({"member"})
+
+MAX_DEFAULT_WORKSPACES = 20
+MAX_GUEST_ALLOWLIST = 500
+_MAX_ADDRESS_LENGTH = 254
+
+# `local@domain`: exactly one `@`, neither side blank, no whitespace. Not an
+# RFC 5322 parser - these addresses are compared, never delivered to.
+_ADDRESS_RE = re.compile(r"^[^@\s]+@[^@\s]+$")
+
+
+def claim_defaults() -> dict:
+    """The policy, re-verification and revocation fields every claim carries,
+    at their defaults (§3.1).
+
+    A fresh dict, with fresh lists, on every call: a module-level constant
+    would let one caller's `append` edit every later claim.
+    """
+    return {
+        "auto_join": False,
+        "default_role": "member",
+        "allow_subdomains": False,
+        "default_workspaces": [],
+        "guest_allowlist": [],
+        "contact_hint": None,
+        "last_checked_at": None,
+        "at_risk_since": None,
+        "check_failures": 0,
+        "revoked_at": None,
+        "revoked_by": None,
+    }
+
+
+def claim_status(data: dict) -> str:
+    """The claim's status, derived from `verified` where it has none.
+
+    `status` and `verified` are dual-written until §7's field removal. A claim
+    with a recognised `status` is taken at its word; one without (written before
+    DOM-3, and not yet reached by `scripts/backfill_domain_claims.py`) is
+    `verified` or `pending` according to the old boolean.
+    """
+    current = data.get("status")
+    if current in CLAIM_STATUSES:
+        return current
+    return "verified" if data.get("verified") else "pending"
+
+
+def _configured_domains(value: Any) -> set:
+    """Parse the `PUBLIC_EMAIL_DOMAINS` config value.
+
+    A comma-separated string or a list, since the config document can hold
+    either. Any other type, and any entry that is not a domain, contributes
+    nothing - the safe way for a malformed value to fail, because this set only
+    ever adds to the floor.
+    """
+    if isinstance(value, str):
+        items: Iterable[Any] = value.split(",")
+    elif isinstance(value, (list, tuple, set, frozenset)):
+        items = value
+    else:
+        return set()
+    out = set()
+    for item in items:
+        if not isinstance(item, str):
+            continue
+        domain = item.strip().lower().rstrip(".")
+        if domain and _DOMAIN_RE.match(domain):
+            out.add(domain)
+    return out
+
+
+def public_email_domains() -> frozenset:
+    """The blocklist in force: the in-code floor, plus whatever config adds."""
+    return PUBLIC_EMAIL_DOMAINS | _configured_domains(get_config("PUBLIC_EMAIL_DOMAINS", None))
+
+
 class DomainClaimRequest(BaseModel):
     domain: str
 
 
-def _normalize_domain(raw: str) -> str:
+class DomainPolicyUpdate(BaseModel):
+    """`PATCH .../domains/{domain}`: every field optional, only those sent change.
+
+    Unknown fields are refused rather than ignored, so a misspelt field name is
+    a 422 and not a silent no-op on a security setting. Strict types for the
+    same reason: `"auto_join": "false"` must not be read as true.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    auto_join: Optional[StrictBool] = None
+    default_role: Optional[StrictStr] = None
+    allow_subdomains: Optional[StrictBool] = None
+    default_workspaces: Optional[List[StrictStr]] = None
+    guest_allowlist: Optional[List[StrictStr]] = None
+    contact_hint: Optional[StrictStr] = None
+
+
+def _parse_domain(raw: str) -> str:
+    """Normalise a domain and check its syntax - no blocklist."""
     domain = (raw or "").strip().lower().rstrip(".")
     if domain.startswith("*."):
         domain = domain[2:]
@@ -92,7 +217,20 @@ def _normalize_domain(raw: str) -> str:
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"{raw!r} is not a valid domain name",
         )
-    if domain in PUBLIC_EMAIL_DOMAINS:
+    return domain
+
+
+def _normalize_domain(raw: str) -> str:
+    """`_parse_domain`, then the public-provider blocklist.
+
+    For the routes that acquire a domain or configure what it enforces: claim,
+    verify and the policy PATCH. Not for release. Releasing only ever reduces
+    what an account holds, so the blocklist protects nothing there, and applying
+    it stranded any claim whose domain joined the list after it was made, with
+    no way out through the API (domain-locking.md §8.3).
+    """
+    domain = _parse_domain(raw)
+    if domain in public_email_domains():
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=(
@@ -149,8 +287,14 @@ def _require_billing_admin(db, account_id: str, identity: str) -> dict:
 
 
 def _domain_out(domain: str, data: dict, account_id: str) -> dict:
-    return {
+    """A claim as the API shows it.
+
+    Fields a pre-DOM-3 claim does not have yet are shown at their defaults, so
+    every claim answers in one shape whether or not the backfill has reached it.
+    """
+    out = {
         "domain": domain,
+        "status": claim_status(data),
         "verified": bool(data.get("verified")),
         "verified_at": data.get("verified_at"),
         "claimed_at": data.get("claimed_at"),
@@ -158,6 +302,107 @@ def _domain_out(domain: str, data: dict, account_id: str) -> dict:
         "record_name": f"{TXT_RECORD_PREFIX}.{domain}",
         "record_value": _verification_token(account_id, domain),
     }
+    for field, default in claim_defaults().items():
+        out[field] = data.get(field, default)
+    return out
+
+
+def _policy_error(field: str, message: str) -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_400_BAD_REQUEST,
+        detail={"error": "invalid_policy", "field": field, "message": message},
+    )
+
+
+def _guest_address(raw: str, domain: str) -> str:
+    """Normalise one `guest_allowlist` entry, or refuse it.
+
+    Trimmed and lowercased, with plus-addressing stripped - `ginny+ci@` is
+    `ginny@`, or the allowlist would be a bypass one `+` wide (§8.1). DOM-6's
+    `normalize_email` is meant to be the one normaliser for claim and lookup
+    alike; this must be replaced by it, not kept alongside it.
+
+    The address must be in the claimed domain or below it. An address anywhere
+    else is never subject to this claim's lock, so exempting it does nothing
+    and listing it is a mistake worth saying out loud. Subdomains are accepted
+    whatever `allow_subdomains` says, so flipping that flag never invalidates
+    the list.
+    """
+    address = raw.strip().lower()
+    if len(address) > _MAX_ADDRESS_LENGTH or not _ADDRESS_RE.match(address):
+        raise _policy_error("guest_allowlist", f"{raw!r} is not an email address")
+    local, _, address_domain = address.partition("@")
+    local = local.split("+", 1)[0]
+    if not local:
+        raise _policy_error("guest_allowlist", f"{raw!r} is not an email address")
+    if address_domain != domain and not address_domain.endswith(f".{domain}"):
+        raise _policy_error(
+            "guest_allowlist", f"{raw!r} is not an address in {domain} or a subdomain of it"
+        )
+    return f"{local}@{address_domain}"
+
+
+def _policy_changes(body: DomainPolicyUpdate, domain: str) -> dict:
+    """Validate the fields the caller sent and return them normalised.
+
+    Lists are de-duplicated in first-seen order, so the stored value - and the
+    audit's before/after - reflects what the admin meant, not how many times
+    they pasted it.
+    """
+    sent = body.model_fields_set
+    for field in sent:
+        if getattr(body, field) is None and field != "contact_hint":
+            raise _policy_error(field, f"{field} cannot be null")
+
+    changes: dict = {}
+    if "auto_join" in sent:
+        changes["auto_join"] = body.auto_join
+    if "allow_subdomains" in sent:
+        changes["allow_subdomains"] = body.allow_subdomains
+    if "default_role" in sent:
+        if body.default_role not in DOMAIN_DEFAULT_ROLES:
+            raise _policy_error(
+                "default_role",
+                f"default_role must be one of {sorted(DOMAIN_DEFAULT_ROLES)}; "
+                "promote people individually once they have joined",
+            )
+        changes["default_role"] = body.default_role
+    if "default_workspaces" in sent:
+        names: List[str] = []
+        for name in body.default_workspaces:
+            # The same rule workspace creation applies. DOM-8 grants on these
+            # names, so one that could never be a workspace is refused here
+            # rather than discovered at a new hire's first sign-in.
+            try:
+                workspace_policy_pattern(name)
+            except ValueError as exc:
+                raise _policy_error("default_workspaces", str(exc)) from exc
+            if name not in names:
+                names.append(name)
+        if len(names) > MAX_DEFAULT_WORKSPACES:
+            raise _policy_error(
+                "default_workspaces", f"at most {MAX_DEFAULT_WORKSPACES} default workspaces"
+            )
+        changes["default_workspaces"] = names
+    if "guest_allowlist" in sent:
+        guests: List[str] = []
+        for raw in body.guest_allowlist:
+            address = _guest_address(raw, domain)
+            if address not in guests:
+                guests.append(address)
+        if len(guests) > MAX_GUEST_ALLOWLIST:
+            raise _policy_error(
+                "guest_allowlist", f"at most {MAX_GUEST_ALLOWLIST} guest addresses"
+            )
+        changes["guest_allowlist"] = guests
+    if "contact_hint" in sent:
+        hint = (body.contact_hint or "").strip() or None
+        if hint is not None and (
+            len(hint) > _MAX_ADDRESS_LENGTH or not _ADDRESS_RE.match(hint)
+        ):
+            raise _policy_error("contact_hint", f"{body.contact_hint!r} is not an email address")
+        changes["contact_hint"] = hint
+    return changes
 
 
 def _lookup_txt_records(domain: str) -> list[str]:
@@ -233,10 +478,12 @@ def claim_domain(
 
     doc = {
         "domain": domain,
+        "status": "pending",
         "verified": False,
         "verified_at": None,
         "claimed_at": int(time.time()),
         "claimed_by": identity,
+        **claim_defaults(),
     }
     _domains_collection(db, account_id).document(domain).set(doc)
     logger.audit(
@@ -322,7 +569,17 @@ def verify_domain(
             },
         )
 
-    updates = {"verified": True, "verified_at": int(time.time())}
+    # `status` and `verified` move together until §7 retires the boolean. The
+    # successful lookup is also the claim's first check, which DOM-5's
+    # re-verification counts from.
+    now = int(time.time())
+    updates = {
+        "status": "verified",
+        "verified": True,
+        "verified_at": now,
+        "last_checked_at": now,
+        "check_failures": 0,
+    }
     ref.update(updates)
     logger.audit(
         {
@@ -336,6 +593,80 @@ def verify_domain(
     return _domain_out(domain, {**data, **updates}, account_id)
 
 
+@router.patch("/v1/accounts/{account_id}/domains/{domain}", status_code=status.HTTP_200_OK)
+def update_domain_policy(
+    account_id: str,
+    domain: str,
+    body: DomainPolicyUpdate,
+    claims: Dict[str, Any] = Depends(require_bearer_token),
+) -> dict:
+    """Change a verified claim's policy (domain-locking.md §3.1, §10).
+
+    Only a claim that enforces - `verified`, or `at_risk`, which keeps its lock
+    through the grace period - can be configured: policy on a claim that
+    enforces nothing is a setting that silently does nothing, and it would come
+    into force unreviewed the day the claim verified. Anything else is a 409.
+
+    Every field that actually changes is audited once, as one
+    `domain.policy_changed` event carrying `before` and `after` for exactly
+    those fields. A PATCH that changes nothing writes nothing and audits
+    nothing.
+
+    Nothing reads this policy yet. It is stored and validated now so the
+    enforcement that reads it (DOM-6 onwards) lands against data that already
+    holds its invariants.
+    """
+    identity, _ = extract_identity_and_scopes_from_claims(claims)
+    domain = _normalize_domain(domain)
+    db = _get_firestore_client(database=get_config("CLIENTS_FIRESTORE_DATABASE", "(default)"))
+    _get_account_or_404(db, account_id)
+    _require_billing_admin(db, account_id, identity)
+    requested = _policy_changes(body, domain)
+
+    ref = _domains_collection(db, account_id).document(domain)
+    snap = ref.get()
+    if not snap.exists:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="domain has not been claimed"
+        )
+    data = snap.to_dict() or {}
+    current_status = claim_status(data)
+    if current_status not in ENFORCING_STATUSES:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "error": "claim_not_verified",
+                "message": "verify the domain before configuring what its claim enforces",
+                "status": current_status,
+            },
+        )
+
+    current = {**claim_defaults(), **data}
+    changed = {field: value for field, value in requested.items() if current[field] != value}
+    if not changed:
+        return _domain_out(domain, data, account_id)
+
+    try:
+        ref.update(changed)
+    except NotFound as exc:
+        # Released between the read and the write.
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="domain has not been claimed"
+        ) from exc
+    logger.audit(
+        {
+            "event": "domain.policy_changed",
+            "actor": identity,
+            "account_id": account_id,
+            "domain": domain,
+            "timestamp": int(time.time()),
+            "before": {field: current[field] for field in changed},
+            "after": changed,
+        }
+    )
+    return _domain_out(domain, {**data, **changed}, account_id)
+
+
 @router.delete("/v1/accounts/{account_id}/domains/{domain}", status_code=status.HTTP_200_OK)
 def release_domain(
     account_id: str,
@@ -347,9 +678,13 @@ def release_domain(
     Note this can widen who may sign up - a domain that was routing new
     `@customer.com` users into this account stops doing so - which is why it
     is billing_admin-only and audited.
+
+    The path is parsed but NOT checked against the public-provider blocklist:
+    a domain added to the list after it was claimed must still be releasable
+    (domain-locking.md §8.3).
     """
     identity, _ = extract_identity_and_scopes_from_claims(claims)
-    domain = _normalize_domain(domain)
+    domain = _parse_domain(domain)
     db = _get_firestore_client(database=get_config("CLIENTS_FIRESTORE_DATABASE", "(default)"))
     _get_account_or_404(db, account_id)
     _require_billing_admin(db, account_id, identity)

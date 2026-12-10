@@ -290,6 +290,9 @@ ROUTES = [
     pytest.param("POST", "/v1/accounts/{account}/domains", {"domain": "customer.com"}, id="claim"),
     pytest.param("POST", "/v1/accounts/{account}/domains/customer.com/verify", None, id="verify"),
     pytest.param("DELETE", "/v1/accounts/{account}/domains/customer.com", None, id="release"),
+    pytest.param(
+        "PATCH", "/v1/accounts/{account}/domains/customer.com", {"auto_join": True}, id="policy"
+    ),
 ]
 
 
@@ -671,19 +674,13 @@ def test_release_normalises_the_domain_in_the_path(db, as_caller):
     assert _stored_claim(db, "acct1", "customer.com") is None
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "BUG: release runs the public-provider blocklist on its path parameter, so a "
-        "domain added to the blocklist after it was claimed can never be released. "
-        "Releasing only ever reduces what an account holds; the check protects nothing "
-        "here. Reachable today only by a deploy that grows PUBLIC_EMAIL_DOMAINS, and by "
-        "config once DOM-3 moves the list there. Fix with DOM-3 and drop this marker."
-    ),
-)
 def test_a_domain_added_to_the_blocklist_after_it_was_claimed_can_still_be_released(
     db, as_caller, monkeypatch
 ):
+    """domain-locking.md §8.3. Releasing only ever reduces what an account
+    holds, so the blocklist protects nothing here; applying it stranded the
+    claim with no way out through the API. DOM-1 pinned this as a strict xfail;
+    DOM-3 fixed it."""
     _seed_account(db)
     _seed_member(db, "acct1", "alice")
     _seed_claim(db, "acct1", "customer.com", verified=True)
@@ -744,4 +741,525 @@ def test_repeats_and_refusals_audit_nothing(db, as_caller, dns, audit_events):
     as_caller("bob")
     client.delete("/v1/accounts/acct1/domains/customer.com")  # forbidden
 
+    assert audit_events == []
+
+
+# ---------------------------------------------------------------------------
+# DOM-3: the claim document (domain-locking.md §3.1)
+# ---------------------------------------------------------------------------
+
+
+def _seed_policy_claim(db, account_id, domain, status_="verified", **fields):
+    """A claim in the DOM-3 shape, at `status_`, with `fields` over the defaults."""
+    doc = {
+        "domain": domain,
+        "status": status_,
+        "verified": status_ in ("verified", "at_risk"),
+        "verified_at": 1_700_000_000 if status_ != "pending" else None,
+        "claimed_at": 1_699_000_000,
+        "claimed_by": "someone",
+        **domains_routes.claim_defaults(),
+        **fields,
+    }
+    db.seed(f"billing_accounts/{account_id}/domains/{domain}", doc)
+    return doc
+
+
+POLICY_FIELDS = {
+    "auto_join": False,
+    "default_role": "member",
+    "allow_subdomains": False,
+    "default_workspaces": [],
+    "guest_allowlist": [],
+    "contact_hint": None,
+    "last_checked_at": None,
+    "at_risk_since": None,
+    "check_failures": 0,
+    "revoked_at": None,
+    "revoked_by": None,
+}
+
+
+def test_a_new_claim_is_stored_pending_with_every_policy_default(db, as_caller):
+    """Spelled out rather than compared with `claim_defaults()`, so a default
+    that changes - `auto_join` turning on, above all - fails here on purpose."""
+    _seed_account(db)
+    _seed_member(db, "acct1", "alice")
+    as_caller("alice")
+
+    client.post("/v1/accounts/acct1/domains", json={"domain": "customer.com"})
+    stored = _stored_claim(db, "acct1", "customer.com")
+    assert stored["status"] == "pending"
+    assert stored["verified"] is False
+    assert {k: stored[k] for k in POLICY_FIELDS} == POLICY_FIELDS
+
+
+def test_verify_writes_status_and_the_boolean_together(db, as_caller, dns):
+    _seed_account(db)
+    _seed_member(db, "acct1", "alice")
+    as_caller("alice")
+    client.post("/v1/accounts/acct1/domains", json={"domain": "customer.com"})
+    dns.records = [_token("acct1", "customer.com")]
+
+    r = client.post("/v1/accounts/acct1/domains/customer.com/verify")
+    stored = _stored_claim(db, "acct1", "customer.com")
+    assert stored["status"] == "verified"
+    assert stored["verified"] is True
+    assert stored["last_checked_at"] == stored["verified_at"] is not None
+    assert stored["check_failures"] == 0
+    assert r.json()["status"] == "verified"
+
+
+@pytest.mark.parametrize("verified,expected", [(True, "verified"), (False, "pending")])
+def test_a_claim_from_before_dom3_answers_in_the_new_shape(db, as_caller, verified, expected):
+    """Until the backfill has run, old claims have neither `status` nor policy
+    fields. They are shown at their defaults, with `status` derived from
+    `verified` - and nothing is written just because someone looked."""
+    _seed_account(db)
+    _seed_member(db, "acct1", "alice")
+    _seed_claim(db, "acct1", "customer.com", verified=verified)
+    before = copy.deepcopy(db._store)
+    as_caller("alice")
+
+    listed = client.get("/v1/accounts/acct1/domains").json()["domains"][0]
+    reclaimed = client.post("/v1/accounts/acct1/domains", json={"domain": "customer.com"}).json()
+    for body in (listed, reclaimed):
+        assert body["status"] == expected
+        assert {k: body[k] for k in POLICY_FIELDS} == POLICY_FIELDS
+    assert db._store == before
+
+
+@pytest.mark.parametrize(
+    "data,expected",
+    [
+        pytest.param({"status": "at_risk", "verified": True}, "at_risk", id="status-wins"),
+        pytest.param({"status": "revoked", "verified": True}, "revoked", id="revoked"),
+        pytest.param({"status": "bogus", "verified": True}, "verified", id="unknown-falls-back"),
+        pytest.param({}, "pending", id="nothing"),
+    ],
+)
+def test_claim_status(data, expected):
+    assert domains_routes.claim_status(data) == expected
+
+
+def test_claim_defaults_are_never_shared_between_claims():
+    first = domains_routes.claim_defaults()
+    first["guest_allowlist"].append("x@customer.com")
+    first["default_workspaces"].append("analytics")
+    assert domains_routes.claim_defaults()["guest_allowlist"] == []
+    assert domains_routes.claim_defaults()["default_workspaces"] == []
+
+
+# ---------------------------------------------------------------------------
+# DOM-3: the blocklist in config, over an in-code floor (§8.3)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "configured",
+    [
+        pytest.param("customer.com", id="one"),
+        pytest.param("fastmail.com, Customer.COM. ,", id="list-normalised"),
+    ],
+)
+def test_config_adds_to_the_blocklist(db, as_caller, monkeypatch, configured):
+    monkeypatch.setenv("PUBLIC_EMAIL_DOMAINS", configured)
+    _seed_account(db)
+    _seed_member(db, "acct1", "alice")
+    as_caller("alice")
+
+    r = client.post("/v1/accounts/acct1/domains", json={"domain": "customer.com"})
+    assert r.status_code == 400
+    assert "public email provider" in r.json()["detail"]
+    assert _stored_claim(db, "acct1", "customer.com") is None
+
+
+def test_config_can_be_a_list(monkeypatch):
+    """The config document can hold a list as well as a string."""
+    real = domains_routes.get_config
+    monkeypatch.setattr(
+        domains_routes,
+        "get_config",
+        lambda key, default=None: (
+            ["customer.com", 42, "not a domain"]
+            if key == "PUBLIC_EMAIL_DOMAINS"
+            else real(key, default)
+        ),
+    )
+    blocked = domains_routes.public_email_domains()
+    assert "customer.com" in blocked
+    assert "not a domain" not in blocked
+
+
+@pytest.mark.parametrize(
+    "configured",
+    [
+        pytest.param("", id="empty"),
+        pytest.param(" , ,", id="only-commas"),
+        pytest.param("not a domain, ://", id="garbage"),
+        pytest.param("customer.com", id="unrelated-entry"),
+    ],
+)
+def test_config_can_never_remove_the_floor(db, as_caller, monkeypatch, configured):
+    """An empty, malformed or unrelated config value must not clear the
+    blocklist: every in-code provider is still refused."""
+    monkeypatch.setenv("PUBLIC_EMAIL_DOMAINS", configured)
+    assert domains_routes.PUBLIC_EMAIL_DOMAINS <= domains_routes.public_email_domains()
+
+    _seed_account(db)
+    _seed_member(db, "acct1", "alice")
+    as_caller("alice")
+    assert (
+        client.post("/v1/accounts/acct1/domains", json={"domain": "gmail.com"}).status_code == 400
+    )
+
+
+def test_a_domain_blocklisted_by_config_cannot_verify_but_can_be_released(
+    db, as_caller, dns, monkeypatch
+):
+    """§8.3 again, now that a config change - not a deploy - is what grows the
+    list: verifying is acquiring and is refused; releasing is not and works."""
+    _seed_account(db)
+    _seed_member(db, "acct1", "alice")
+    _seed_claim(db, "acct1", "customer.com")
+    dns.records = [_token("acct1", "customer.com")]
+    monkeypatch.setenv("PUBLIC_EMAIL_DOMAINS", "customer.com")
+    as_caller("alice")
+
+    assert client.post("/v1/accounts/acct1/domains/customer.com/verify").status_code == 400
+    assert dns.calls == []
+    assert client.delete("/v1/accounts/acct1/domains/customer.com").status_code == 200
+    assert _stored_claim(db, "acct1", "customer.com") is None
+
+
+def test_release_still_refuses_a_malformed_domain(db, as_caller):
+    """Taking the blocklist off release is not taking validation off it."""
+    _seed_account(db)
+    _seed_member(db, "acct1", "alice")
+    as_caller("alice")
+    assert client.delete("/v1/accounts/acct1/domains/not_a_domain").status_code == 400
+
+
+# ---------------------------------------------------------------------------
+# DOM-3: PATCH .../domains/{domain} (§10)
+# ---------------------------------------------------------------------------
+
+
+def _patch(body, domain="customer.com", account="acct1"):
+    return client.patch(f"/v1/accounts/{account}/domains/{domain}", json=body)
+
+
+@pytest.fixture
+def admin(db, as_caller):
+    """acct1 with billing_admin alice signed in."""
+    _seed_account(db)
+    _seed_member(db, "acct1", "alice")
+    as_caller("alice")
+
+
+def test_patch_sets_every_policy_field(db, admin):
+    _seed_policy_claim(db, "acct1", "customer.com")
+    body = {
+        "auto_join": True,
+        "default_role": "member",
+        "allow_subdomains": True,
+        "default_workspaces": ["analytics", "finance_reports"],
+        "guest_allowlist": ["contractor@customer.com"],
+        "contact_hint": "it-help@customer.com",
+    }
+
+    r = _patch(body)
+    assert r.status_code == 200
+    stored = _stored_claim(db, "acct1", "customer.com")
+    for field, value in body.items():
+        assert r.json()[field] == value
+        assert stored[field] == value
+
+
+def test_patch_changes_only_the_fields_sent(db, admin):
+    _seed_policy_claim(
+        db,
+        "acct1",
+        "customer.com",
+        default_workspaces=["analytics"],
+        contact_hint="it@customer.com",
+    )
+    before = copy.deepcopy(_stored_claim(db, "acct1", "customer.com"))
+
+    assert _patch({"auto_join": True}).status_code == 200
+    after = _stored_claim(db, "acct1", "customer.com")
+    assert after == {**before, "auto_join": True}
+
+
+@pytest.mark.parametrize(
+    "status_,allowed",
+    [
+        pytest.param("verified", True, id="verified"),
+        pytest.param("at_risk", True, id="at_risk-still-enforces"),
+        pytest.param("pending", False, id="pending"),
+        pytest.param("revoked", False, id="revoked"),
+    ],
+)
+def test_only_a_claim_that_enforces_can_be_configured(db, admin, audit_events, status_, allowed):
+    _seed_policy_claim(db, "acct1", "customer.com", status_=status_)
+    before = copy.deepcopy(db._store)
+
+    r = _patch({"auto_join": True})
+    if allowed:
+        assert r.status_code == 200
+    else:
+        assert r.status_code == 409
+        assert r.json()["detail"]["error"] == "claim_not_verified"
+        assert r.json()["detail"]["status"] == status_
+        assert db._store == before
+        assert audit_events == []
+
+
+@pytest.mark.parametrize("verified,code", [(True, 200), (False, 409)])
+def test_a_claim_from_before_dom3_is_judged_by_its_boolean(db, admin, verified, code):
+    """A claim the backfill has not reached has no `status`. Its `verified`
+    decides, and a successful PATCH writes only the fields it changes."""
+    _seed_claim(db, "acct1", "customer.com", verified=verified)
+
+    assert _patch({"auto_join": True}).status_code == code
+    if verified:
+        stored = _stored_claim(db, "acct1", "customer.com")
+        assert stored["auto_join"] is True
+        assert "status" not in stored  # the backfill's job, not this route's
+
+
+def test_patching_an_unclaimed_domain_is_404(db, admin):
+    r = _patch({"auto_join": True})
+    assert r.status_code == 404
+    assert _stored_claim(db, "acct1", "customer.com") is None
+
+
+def test_patching_another_accounts_claim_is_404(db, admin):
+    """The claim is looked up under the account in the path, never by domain."""
+    _seed_account(db, "acct2")
+    _seed_policy_claim(db, "acct2", "customer.com")
+
+    assert _patch({"auto_join": True}).status_code == 404
+    assert _stored_claim(db, "acct2", "customer.com")["auto_join"] is False
+
+
+def test_patch_normalises_the_domain_in_the_path(db, admin):
+    _seed_policy_claim(db, "acct1", "customer.com")
+    assert _patch({"auto_join": True}, domain="Customer.COM.").status_code == 200
+    assert _stored_claim(db, "acct1", "customer.com")["auto_join"] is True
+
+
+def test_patch_refuses_a_domain_since_added_to_the_blocklist(db, admin, monkeypatch):
+    """Configuring enforcement on a domain nobody may claim is acquiring more of
+    it, not less. Release is the way out (§8.3)."""
+    _seed_policy_claim(db, "acct1", "customer.com")
+    monkeypatch.setenv("PUBLIC_EMAIL_DOMAINS", "customer.com")
+    assert _patch({"auto_join": True}).status_code == 400
+    assert _stored_claim(db, "acct1", "customer.com")["auto_join"] is False
+
+
+@pytest.mark.parametrize("role", ["billing_admin", "service_account", "admin", "Member", ""])
+def test_default_role_is_member_and_nothing_else(db, admin, role):
+    """§3.1: anything wider is privilege escalation by sign-up."""
+    _seed_policy_claim(db, "acct1", "customer.com")
+    before = copy.deepcopy(db._store)
+
+    r = _patch({"default_role": role})
+    assert r.status_code == 400
+    assert r.json()["detail"]["field"] == "default_role"
+    assert db._store == before
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        pytest.param({"auto_join": "true"}, id="string-for-bool"),
+        pytest.param({"auto_join": 1}, id="int-for-bool"),
+        pytest.param({"autojoin": True}, id="misspelt-field"),
+        pytest.param({"default_workspaces": "analytics"}, id="string-for-list"),
+        pytest.param({"guest_allowlist": [1]}, id="int-in-list"),
+    ],
+)
+def test_a_malformed_body_is_refused_whole(db, admin, body):
+    _seed_policy_claim(db, "acct1", "customer.com")
+    before = copy.deepcopy(db._store)
+    assert _patch(body).status_code == 422
+    assert db._store == before
+
+
+@pytest.mark.parametrize(
+    "field",
+    ["auto_join", "default_role", "allow_subdomains", "default_workspaces", "guest_allowlist"],
+)
+def test_only_contact_hint_can_be_set_to_null(db, admin, field):
+    _seed_policy_claim(db, "acct1", "customer.com")
+    r = _patch({field: None})
+    assert r.status_code == 400
+    assert r.json()["detail"]["field"] == field
+
+
+@pytest.mark.parametrize("cleared", [None, "", "   "])
+def test_contact_hint_can_be_cleared(db, admin, cleared):
+    _seed_policy_claim(db, "acct1", "customer.com", contact_hint="it@customer.com")
+    assert _patch({"contact_hint": cleared}).status_code == 200
+    assert _stored_claim(db, "acct1", "customer.com")["contact_hint"] is None
+
+
+def test_contact_hint_may_be_outside_the_domain(db, admin):
+    """It is wherever the organisation's help desk is - often a vendor."""
+    _seed_policy_claim(db, "acct1", "customer.com")
+    assert _patch({"contact_hint": " help@vendor.example "}).status_code == 200
+    assert _stored_claim(db, "acct1", "customer.com")["contact_hint"] == "help@vendor.example"
+
+
+@pytest.mark.parametrize("hint", ["not an address", "a@b@c", "@customer.com", "it@", "a b@c.com"])
+def test_contact_hint_must_be_an_address(db, admin, hint):
+    _seed_policy_claim(db, "acct1", "customer.com")
+    r = _patch({"contact_hint": hint})
+    assert r.status_code == 400
+    assert r.json()["detail"]["field"] == "contact_hint"
+
+
+@pytest.mark.parametrize("name", ["Analytics", "my-workspace", "a.b", "../etc", "", "9lives"])
+def test_default_workspaces_must_be_names_a_workspace_could_have(db, admin, name):
+    """The rule workspace creation applies, so DOM-8 never grants on a name that
+    could not exist - or, worse, one that reaches outside a workspace."""
+    _seed_policy_claim(db, "acct1", "customer.com")
+    before = copy.deepcopy(db._store)
+    r = _patch({"default_workspaces": ["analytics", name]})
+    assert r.status_code == 400
+    assert r.json()["detail"]["field"] == "default_workspaces"
+    assert db._store == before
+
+
+def test_default_workspaces_are_deduplicated_in_order(db, admin):
+    _seed_policy_claim(db, "acct1", "customer.com")
+    _patch({"default_workspaces": ["finance", "analytics", "finance"]})
+    assert _stored_claim(db, "acct1", "customer.com")["default_workspaces"] == [
+        "finance",
+        "analytics",
+    ]
+
+
+def test_default_workspaces_are_bounded(db, admin):
+    _seed_policy_claim(db, "acct1", "customer.com")
+    limit = domains_routes.MAX_DEFAULT_WORKSPACES
+    assert _patch({"default_workspaces": [f"w{i}" for i in range(limit)]}).status_code == 200
+    assert _patch({"default_workspaces": [f"w{i}" for i in range(limit + 1)]}).status_code == 400
+
+
+def test_guest_addresses_are_normalised_and_deduplicated(db, admin):
+    """Case and plus-addressing are not distinct people (§8.1) - and a list that
+    treated them as such would be a lock bypassed by one `+`."""
+    _seed_policy_claim(db, "acct1", "customer.com")
+    _patch(
+        {
+            "guest_allowlist": [
+                " Contractor@Customer.com ",
+                "contractor+ci@customer.com",
+                "auditor@eu.customer.com",
+            ]
+        }
+    )
+    assert _stored_claim(db, "acct1", "customer.com")["guest_allowlist"] == [
+        "contractor@customer.com",
+        "auditor@eu.customer.com",
+    ]
+
+
+@pytest.mark.parametrize(
+    "address",
+    [
+        pytest.param("someone@gmail.com", id="other-domain"),
+        pytest.param("someone@evilcustomer.com", id="suffix-lookalike"),
+        pytest.param("someone@customer.com.evil.net", id="prefix-lookalike"),
+        pytest.param("customer.com", id="no-at"),
+        pytest.param("+x@customer.com", id="empty-after-plus"),
+        pytest.param("a@b@customer.com", id="two-ats"),
+    ],
+)
+def test_guest_addresses_must_be_in_the_claimed_domain(db, admin, address):
+    """An address outside the domain is never locked by this claim, so
+    exempting it is a mistake - and a lookalike passing would be a worse one."""
+    _seed_policy_claim(db, "acct1", "customer.com")
+    r = _patch({"guest_allowlist": ["ok@customer.com", address]})
+    assert r.status_code == 400
+    assert r.json()["detail"]["field"] == "guest_allowlist"
+    assert _stored_claim(db, "acct1", "customer.com")["guest_allowlist"] == []
+
+
+def test_guest_allowlist_is_bounded(db, admin):
+    _seed_policy_claim(db, "acct1", "customer.com")
+    limit = domains_routes.MAX_GUEST_ALLOWLIST
+    many = [f"g{i}@customer.com" for i in range(limit + 1)]
+    assert _patch({"guest_allowlist": many[:limit]}).status_code == 200
+    assert _patch({"guest_allowlist": many}).status_code == 400
+
+
+def test_one_bad_field_refuses_the_whole_patch(db, admin):
+    _seed_policy_claim(db, "acct1", "customer.com")
+    before = copy.deepcopy(db._store)
+    assert _patch({"auto_join": True, "default_role": "billing_admin"}).status_code == 400
+    assert db._store == before
+
+
+def test_policy_change_is_audited_with_before_and_after(db, admin, audit_events):
+    _seed_policy_claim(db, "acct1", "customer.com", default_workspaces=["analytics"])
+
+    _patch({"auto_join": True, "default_role": "member", "default_workspaces": ["finance"]})
+    assert len(audit_events) == 1
+    event = audit_events[0]
+    assert event["event"] == "domain.policy_changed"
+    assert event["actor"] == "alice"
+    assert event["account_id"] == "acct1"
+    assert event["domain"] == "customer.com"
+    assert isinstance(event["timestamp"], int)
+    # Only what changed: default_role was sent but was already "member".
+    assert event["before"] == {"auto_join": False, "default_workspaces": ["analytics"]}
+    assert event["after"] == {"auto_join": True, "default_workspaces": ["finance"]}
+
+
+def test_a_patch_that_changes_nothing_writes_nothing(db, admin, audit_events):
+    _seed_policy_claim(db, "acct1", "customer.com", auto_join=True)
+    path = "billing_accounts/acct1/domains/customer.com"
+    version = db._store.version(path)
+
+    r = _patch({"auto_join": True, "contact_hint": None})
+    assert r.status_code == 200
+    assert db._store.version(path) == version
+    assert audit_events == []
+    assert _patch({}).status_code == 200
+    assert db._store.version(path) == version
+
+
+def test_a_claim_released_mid_patch_is_404_not_500(db, admin, audit_events, monkeypatch):
+    """Released between the PATCH's read and its write: the update finds no
+    document. That is the claim not existing, and nothing is audited."""
+    _seed_policy_claim(db, "acct1", "customer.com")
+    path = "billing_accounts/acct1/domains/customer.com"
+    real_get = domains_routes._domains_collection
+
+    def _released_after_read(db_, account_id):
+        coll = real_get(db_, account_id)
+        ref = coll.document("customer.com")
+        snap = ref.get()
+
+        class _Ref:
+            def get(self, *a, **k):
+                del db._store[path]
+                return snap
+
+            def update(self, *a, **k):
+                return ref.update(*a, **k)
+
+        class _Coll:
+            def document(self, _):
+                return _Ref()
+
+        return _Coll()
+
+    monkeypatch.setattr(domains_routes, "_domains_collection", _released_after_read)
+    r = _patch({"auto_join": True})
+    assert r.status_code == 404
+    assert path not in db._store
     assert audit_events == []

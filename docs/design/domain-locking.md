@@ -1,9 +1,10 @@
 # Email-domain auto-registration and domain locking — design
 
 **Status: the six open questions were reviewed and decided on 2026-12-10 — see
-§13. DOM-1 and DOM-2, both test-only, are done. The rest of the design has not had
-a line-by-line review; DOM-3 onwards changes production behaviour and should get
-one before it is built.**
+§13. DOM-1 and DOM-2 (test-only) and DOM-3 (schema, policy route, backfill) are
+built. DOM-3 changes no sign-up or membership behaviour — nothing reads the policy
+yet — but its backfill (M1) has not been run against production. DOM-4 onwards is
+not built and has not had a line-by-line review.**
 
 An organisation claims an email domain. Once the claim is verified, anyone
 signing up with an address in that domain lands in that organisation's billing
@@ -781,6 +782,12 @@ DOM-1 pinned it as a strict `xfail`
 (`test_a_domain_added_to_the_blocklist_after_it_was_claimed_can_still_be_released`),
 which starts failing the moment the bug is fixed, so the fix has to remove it.
 
+**Fixed in DOM-3.** `_normalize_domain` is now `_parse_domain` (syntax) plus the
+blocklist; release uses `_parse_domain` alone, and the `xfail` is gone. The rule
+that came out of it: the blocklist applies to everything that *acquires* a domain
+or configures what it enforces — claim, verify and the policy `PATCH` — and to
+nothing that only gives one up.
+
 ### 8.4 Guests and contractors
 
 `guest_allowlist` on the claim: exact normalised addresses, exempted from the
@@ -1027,7 +1034,8 @@ unchanged; 38 cases are new.
   record cannot pass; a domain since added to the blocklist → 400 (§8.3).
 - **Release**: claim removed; a released verified domain becomes claimable by
   another account; unclaimed → 404; **member rows untouched**; path normalised;
-  and the blocklist bug in §8.3, as a strict `xfail`.
+  and the blocklist bug in §8.3, as a strict `xfail` (since fixed by DOM-3; the
+  test now passes as an ordinary one).
 - **Holder lookup unavailable** → 504 on both claim and verify, nothing written.
   Failing open here is two accounts verifying one domain.
 - **Audit**: claim, verify and release each emit exactly one event with `actor`,
@@ -1178,6 +1186,47 @@ re-verification fields. `PATCH .../domains/{domain}`.
 to config with the in-code floor — **and taken off the release path** (§8.3), in
 the same change, since config is what makes that bug reachable; remove the strict
 `xfail` DOM-1 left on it. Nothing reads the policy yet. Migration M1.
+
+**Done**, except running the backfill. What was decided while building it, where
+this document had not:
+
+- **`PATCH` accepts `verified` and `at_risk` claims** — the two that enforce —
+  and answers 409 `claim_not_verified` (with the current `status`) for `pending`
+  and `revoked`. It applies the blocklist; release does not (§8.3).
+- **Body:** unknown fields are a 422 and booleans are strict, so a misspelt
+  field or `"auto_join": "false"` cannot quietly do the opposite of what was
+  meant. Every field but `contact_hint` refuses `null`; `contact_hint` takes
+  `null` or `""` to clear. One bad field refuses the whole PATCH.
+- **`default_workspaces`** are checked with `workspace_policy_pattern`, the rule
+  workspace creation uses, de-duplicated, at most 20. **Not** checked: that the
+  workspace exists or belongs to this account. DOM-8 must check ownership at
+  grant time — a claim naming another account's workspace must grant nothing.
+- **`guest_allowlist`** entries are trimmed, lowercased and plus-stripped,
+  de-duplicated, at most 500, and must be in the claimed domain or a subdomain of
+  it (whatever `allow_subdomains` says, so flipping it never invalidates the
+  list). The normaliser is a local stand-in: **DOM-6's `normalize_email` must
+  replace it**, not sit beside it.
+- **`contact_hint`** may be any address, in or out of the domain.
+- **Audit:** one `domain.policy_changed` per PATCH that changes something,
+  carrying `before` and `after` for exactly the fields that changed. A PATCH
+  that changes nothing writes nothing and audits nothing.
+- **Verify** also sets `last_checked_at` and `check_failures: 0` — the first
+  check DOM-5 counts from.
+- **Reading an old claim** derives `status` from `verified` (`claim_status`) and
+  shows absent fields at their defaults, so the API answers in one shape before
+  and after the backfill, and a read never writes.
+- **Blocklist config** `PUBLIC_EMAIL_DOMAINS` is a comma-separated string or a
+  list. Entries are normalised; ones that are not domains are dropped. It only
+  ever adds to the in-code set.
+- **`scripts/backfill_domain_claims.py`** is a dry run unless `--apply`, reads
+  the `clients` database unless told otherwise (never the stale `(default)`),
+  adds only missing fields, and reports — without fixing — a `status`
+  contradicting `verified`, a `domain` field that is not the document ID, and a
+  domain verified by more than one account. Any of those exits 1.
+
+**To finish M1:** deploy, then run the backfill dry, read its report, and run it
+with `--apply`. A "SEVERAL VERIFIED" line in that report is the §4 race having
+already happened, and blocks M2.
 
 **DOM-4 — Registry and transactional verify.** `verified_domains/{domain}`,
 `verify_domain` moved to the §4 transaction, `_find_verified_holder` demoted to
