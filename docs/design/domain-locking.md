@@ -1,8 +1,9 @@
 # Email-domain auto-registration and domain locking — design
 
 **Status: the six open questions were reviewed and decided on 2026-12-10 — see
-§13. The rest of the design has not had a line-by-line review; anything beyond
-DOM-1 and DOM-2 (both test-only) should get one before it is built.**
+§13. DOM-1 and DOM-2, both test-only, are done. The rest of the design has not had
+a line-by-line review; DOM-3 onwards changes production behaviour and should get
+one before it is built.**
 
 An organisation claims an email domain. Once the claim is verified, anyone
 signing up with an address in that domain lands in that organisation's billing
@@ -319,12 +320,32 @@ Both writes in one transaction. The loser of a race sees the document and gets a
 reconciliation: a periodic job (DOM-5) compares it against `verified_domains` and
 reports divergence. It is no longer on the decision path for verification.
 
-**The test double does not support transactions.** `tests/fakes.py` has
-`FakeFirestore` with `collection`, `collection_group` and `batch`, and no
-`transaction()`. `tests/test_firestore_double_matches_the_real_client.py` asserts
-the double's surface matches the real client's, so adding transaction support
-means extending both. That is DOM-2's first task and the reason DOM-2 is sized the
-way it is.
+**The test double now supports transactions (DOM-2, done).** It did not, and an
+earlier draft of this section said the parity test already held the double's
+methods to the real client's — it held only the client *factory's* signature.
+Both are now true. What DOM-4 needs to know to build on it:
+
+- **Use the real `@firestore.transactional` decorator, unchanged.**
+  `FakeTransaction` implements the private members that decorator's retry loop
+  runs through, so the loop under test is the one production runs. The parity
+  test drives the real decorator over the double, so a library upgrade that
+  changes those members fails there by name.
+- **Read by key, with `ref.get(transaction=transaction)`.** That is the eager
+  form. `transaction.get(ref)` returns a *generator*, in the real client and the
+  double alike — using it as a snapshot is a production bug the double now
+  reproduces. Queries inside a transaction are deliberately not emulated, and
+  §4's design never needs one: the registry is read by document ID.
+- **Write the registry with `transaction.create`**, which fails the whole commit
+  with the real `AlreadyExists` if the document exists. Belt and braces with the
+  read: the read decides the 409, and `create` makes a stale decision impossible
+  to commit rather than merely unlikely.
+- **`FakeFirestore.interleave(fn)`** runs `fn` just before the next transaction
+  commits — how a test puts a competing verification between a transaction's read
+  and its commit. The double detects that what was read has moved, raises the real
+  `Aborted`, and the real decorator re-runs the function against the new state.
+  `tests/test_firestore_double_transactions.py` plays out exactly §4's race this
+  way, with a sketch of the verification step, as the template for DOM-4's route
+  test.
 
 ---
 
@@ -1058,10 +1079,12 @@ One test per call site, so a removed check fails a named test:
 - A `default_workspaces` name that does not exist → joined anyway, skipped
   workspace audited.
 
-### 11.6 Transaction and uniqueness — DOM-2
+### 11.6 Transaction and uniqueness — DOM-4, on DOM-2's double
 
-Needs `FakeFirestore.transaction()` plus `create()`, and a corresponding update to
-`tests/test_firestore_double_matches_the_real_client.py`.
+Route tests for DOM-4's transactional verify. The double they need is DOM-2's,
+already in place (§4); the concurrent case is written with
+`FakeFirestore.interleave`, following
+`test_two_accounts_verifying_one_domain_at_once_produce_exactly_one_holder`.
 
 - Two sequential verifies of one domain by different accounts → second 409.
 - A simulated concurrent verify (the second transaction sees the registry
@@ -1135,9 +1158,17 @@ domain tests moved out of `tests/test_idp_policy_endpoints.py` into it, and the
 gaps were filled. It found one bug, recorded in §8.3 and assigned to DOM-3, and
 pinned it as a strict `xfail` rather than as correct behaviour.
 
-**DOM-2 — Transactions in the test double.** `FakeFirestore.transaction()`,
-`FakeDocumentRef.create()`, and the parity test updated. No production code.
-§11.6's prerequisite.
+**DOM-2 — Transactions in the test double. Done.** `FakeFirestore.transaction()`
+driven by the real decorator, `create()` on references, batches and transactions,
+and `FakeFirestore.interleave` for staging a race. No production code.
+
+The double also became stricter in ways that apply to every existing test, and the
+suite passed unchanged under all of them: every commit — single write, batch or
+transaction — is all-or-nothing; `update` of a missing document raises the real
+`NotFound` rather than `KeyError`; a snapshot can no longer be used to edit the
+store; and write preconditions, field-list merges and transactional queries raise
+`NotImplementedError` instead of being approximated. The parity test now holds 18
+of the double's methods to the real client's signatures, not just the factory's.
 
 **DOM-3 — Claim schema and policy.** `status` (dual-written with `verified`),
 `auto_join`, `default_role` (validated to `member` only, §3.1),
@@ -1293,6 +1324,6 @@ feature is not described as covering more than it does.
   registered, so a lookalike is locked to whoever owns it, which is correct as far
   as it goes.
 
-Note that none of the six gates **DOM-1** (tests for the routes as they stand,
-now done) or **DOM-2** (transaction support in the Firestore double). Both are
-test-only and were unblocked before this review.
+Note that none of the six gated **DOM-1** (tests for the routes as they stand) or
+**DOM-2** (transaction support in the Firestore double). Both were test-only and
+unblocked before this review, and both are now done.
