@@ -1,6 +1,8 @@
 # Email-domain auto-registration and domain locking — design
 
-**Status: draft, awaiting human review. No implementation until reviewed.**
+**Status: the six open questions were reviewed and decided on 2026-12-10 — see
+§13. The rest of the design has not had a line-by-line review; anything beyond
+DOM-1 and DOM-2 (both test-only) should get one before it is built.**
 
 An organisation claims an email domain. Once the claim is verified, anyone
 signing up with an address in that domain lands in that organisation's billing
@@ -106,22 +108,41 @@ design therefore enforces:
   (`app/routes/v1/access.py:create_genesis_policies`);
 
 and explicitly **does not** cover ad-hoc `GRANT` of a locked-domain user into a
-foreign workspace via SQL. That needs a check inside `opteryx_access`, filed as
-DOM-9 (§10) and out of scope for the first release. The mitigation that makes this
-acceptable in the meantime: a locked user cannot hold membership of a foreign
-billing account, so a foreign grant gives them data access but no account
-standing, no billing attribution, and nothing to administer — a narrower hole than
-it first sounds, and one worth stating plainly rather than papering over.
+foreign workspace via SQL.
+
+That gap is accepted, and on reflection it is probably not a gap in this feature at
+all. For a locked user to be granted into a foreign workspace, somebody who owns
+that workspace has to deliberately issue `GRANT ... TO USER ...`. That is not the
+locked user slipping the lock — it is another organisation choosing to share data
+with an outside address, which already works that way today, for every identity,
+with or without domain locking. Nothing here makes it worse; it simply does not fix
+it.
+
+So the real question is not "does domain locking leak?" but **"should this platform
+permit cross-organisation workspace grants at all?"** — which predates domain
+locking, outlives it, and deserves its own decision rather than arriving as an
+enforcement detail inside this one. DOM-9 (§12) is reframed accordingly: a question
+to answer in `opteryx_access`'s own terms, not a patch to this design.
+
+What a locked user still cannot obtain is the part that matters: membership of a
+foreign billing account, billing attribution, invoices, or anything to administer.
+And the genesis path — a workspace created with its members, which is how
+workspaces normally acquire users — *is* covered here. What remains is stated
+plainly rather than papered over, and DOM-13 carries it into the customer-facing
+documentation so "domain locking" is not read as covering workspace grants it does
+not cover.
 
 ---
 
 ## 2. Concepts
 
 - **Claim** — an account's recorded intent to own a domain. Inert. Proves nothing.
-- **Verified claim** — ownership proven by DNS TXT. Only a verified claim enforces
-  anything. There is at most one per domain, system-wide.
-- **At-risk claim** — verified, but the TXT record has since disappeared.
-  Still enforcing, admins notified, grace period running.
+- **Verified claim** — ownership proven by DNS TXT. Nothing enforces until a claim
+  reaches this state (or lapses from it into at-risk, below). There is at most one
+  per domain, system-wide.
+- **At-risk claim** — verified, but the TXT record has since disappeared. The
+  lock still applies; auto-join is suspended. Admins notified, grace period
+  running. §5 argues for that split.
 - **Revoked claim** — was verified, now stops enforcing. Users stay exactly where
   they are. The document is kept so the audit trail still resolves.
 - **Lock** — the consequence of a verified claim: an address in that domain may
@@ -157,10 +178,11 @@ Existing fields (unchanged): `domain`, `claimed_at`, `claimed_by`,
 
   # --- policy ---
   "auto_join": False,              # default off, see §2
-  "default_role": "member",        # "member" | "billing_admin"; see below
+  "default_role": "member",        # "member" ONLY; see below
   "allow_subdomains": False,
   "default_workspaces": ["customer-analytics"],   # workspace names, not ids
   "guest_allowlist": ["contractor@customer.com"], # exact addresses, §8.4
+  "contact_hint": None,            # optional support address, §6.5
 
   # --- re-verification (§5) ---
   "last_checked_at": 1763600000,
@@ -173,10 +195,27 @@ Existing fields (unchanged): `domain`, `claimed_at`, `claimed_by`,
 }
 ```
 
-`default_role` accepts only `member` or `billing_admin` — the same
-`VALID_ROLES` set `app/routes/v1/members.py` enforces. `service_account` is
-excluded structurally, as it is everywhere else in this service: a domain claim
-must not be a way to mint machine identities.
+**`default_role` accepts `member` and nothing else.** It is deliberately
+narrower than `VALID_ROLES` in `app/routes/v1/members.py`, which exists for an
+admin deliberately naming a person. A billing_admin can change the payment
+method, read invoices, and invite and remove members; granting that
+automatically to anyone who registers with the right email suffix is privilege
+escalation by sign-up, applied to people nobody has vetted individually. An
+organisation wanting a second admin promotes one with a single `PATCH`, so
+nothing is lost — and widening the accepted set later is trivial, where
+narrowing it after a customer depends on it is not. `service_account` is
+excluded for the same structural reason it is everywhere else in this service: a
+domain claim must not be a way to mint machine identities.
+
+Validated in two places, because they are reachable independently: the `PATCH`
+route (§10) rejects anything else with a 400, and the join path (§6.1) refuses
+to write a member row with any other role even if one somehow reached the
+document.
+
+`contact_hint` is an optional address — `it-help@customer.com` — that the
+claiming organisation chooses to publish in the refusal a locked user gets from
+`POST /v1/accounts` (§6.5). Empty by default, and opt-in by construction: the
+only party who can set it is the one whose contact details it is.
 
 `default_workspaces` holds workspace **names**, matching
 `app/workspaces.py`'s `workspaces/{name}` keying. A name in this list that no
@@ -304,14 +343,37 @@ why this verification flow is not the usual flaky one.
 | Resolved, record absent | `status` → `at_risk`, `at_risk_since` set, `domain.at_risk` audited, billing admins notified via `app/notifications.py` |
 | At risk for > 14 days | Enforcement disabled: `status` → `revoked`, `verified_domains/{domain}` deleted, `domain.enforcement_disabled` audited, admins notified again |
 
-**An at-risk claim keeps enforcing.** The record disappearing is far more often a
-DNS migration or a mistaken cleanup than a domain changing hands, and switching the
-lock off the moment a TXT lookup comes back empty would hand every new sign-up in
-that domain to a stray free account — the exact failure the lock exists to prevent.
-Fourteen days of notified grace, then it lifts.
+**An at-risk claim keeps the lock and suspends auto-join.** Not one or the other,
+and this is the only place in the design where the two switches (§2) are driven
+apart by something other than an admin's choice. The reason is that they fail in
+opposite directions when a domain has genuinely changed hands.
+
+Take the case the grace period exists for: Acme sells `customer.com` to Beta, and
+the TXT record goes away. For the fourteen days that follow —
+
+- **The lock still blocking** is an inconvenience. Beta cannot claim the domain
+  yet, and Beta's people cannot be invited into Beta's own account. Nothing moves,
+  nobody sees anything they should not, and an admin gets an email about it.
+- **Auto-join still running** is a cross-organisation leak. Beta's new hires sign
+  up with `@customer.com` and land inside *Acme's* billing account and workspaces.
+
+Whereas in the overwhelmingly more common case — a DNS migration, or someone
+tidying up TXT records they did not recognise — switching the lock off the moment a
+lookup comes back empty would hand every new sign-up in that domain to a stray free
+account, which is the exact failure the lock exists to prevent.
+
+So the lock, whose worst case is an annoyed admin, rides out the grace period; and
+auto-join, whose worst case is one organisation's staff appearing inside another's
+account, stops at the first missing record and resumes on recovery. A suspended
+auto-join is not a status of its own — `check_assignment` reads `at_risk` as
+enforcing, and the self-join path (§6.1) treats it as `auto_join: false`.
 
 The grace period is config (`DOMAIN_REVERIFY_GRACE_DAYS`), as is the check
-interval, following `get_config` convention throughout this service.
+interval, following `get_config` convention throughout this service. The number
+itself is fairly arbitrary; **the notification cadence matters more** — at
+detection, at the halfway point, and at expiry. A single email on day zero will be
+missed, and an expiry nobody expected is how this turns into a support ticket about
+sign-ups mysteriously scattering.
 
 ---
 
@@ -335,15 +397,19 @@ first sign-in, driven by the user's own token.
       normalises it (§8), takes the domain
    b. reads verified_domains/{domain} (then the parent domain, if the
       claim allows subdomains)
-   c. no verified claim, or auto_join false → 204, nothing happens
-   d. claim found with auto_join → `check_assignment` (§6.5), then write
-      an ACTIVE member row with the claim's default_role
-   e. grant the claim's default_workspaces, via the same
+   c. no claim in verified or at_risk → 204, nothing happens
+   d. claim found, but auto_join false or at_risk (§5) → 409
+      domain_locked with the claim's contact_hint. They cannot self-join
+      AND cannot create their own account, so a bare 204 would leave them
+      with nothing to act on
+   e. claim found with auto_join, not at risk → `check_assignment` (§6.5),
+      then write an ACTIVE member row with the claim's default_role
+   f. grant the claim's default_workspaces, via the same
       `create_genesis_policies`-adjacent path workspace creation uses
-   f. audit `domain.auto_joined`
+   g. audit `domain.auto_joined`
 ```
 
-Three things about step (d).
+Three things about step (e).
 
 **Active, not pending.** There is nothing for the user to accept — nobody invited
 them. This is the same reasoning `new_genesis_member_doc` uses for an account
@@ -367,9 +433,33 @@ register with any address in a claimed domain and be auto-joined to that
 organisation's billing account. If the claim is absent from the token, the join is
 refused — absence is not proof.
 
-**Why not do this at token mint in authenticate.opteryx?** It would need to write
-memberships from the mint path, on a code path that runs on every refresh, in a
-service api-v2.md deliberately keeps read-only with respect to billing. Rejected.
+**`POST /v1/accounts` is the second trigger, and it is not optional.** As described
+so far, auto-join happens only if a client calls `/self-join` — so if the web UI
+does not, auto-join silently never happens and nothing surfaces the fact. That is
+too much of the feature resting on one caller remembering.
+
+So `create_account` (§6.5) does double duty: a user whose domain is locked to
+another account with `auto_join` on is **joined** rather than refused. They asked
+for a billing account; they get the right one. This needs no client cooperation, it
+is triggered by the thing a new user actually does when they find they have no
+account, and it puts the lock and the join on one code path instead of two that
+have to agree.
+
+`/self-join` remains the better path when it is called — it fires at first sign-in
+rather than waiting for someone to go looking for the Create Account button — but it
+is now the fast path, not the mechanism.
+
+**Rejected alternatives.** *At token mint, in authenticate.opteryx:* it would need
+to write memberships from the mint path, which runs on every refresh, in a service
+api-v2.md deliberately keeps read-only with respect to billing. *Called by
+register.opteryx at confirm-email time:* more immediate, but it inverts a
+dependency api-v2.md states outright — "register.opteryx itself needs **no** new
+access to billing.opteryx … the only integration point is email, and it's
+billing.opteryx that depends on register.opteryx, not the reverse" — and it would
+need a service-to-service credential, where the one existing integration between
+those two services (REG-2's invite email) deliberately forwards the calling human's
+own JWT rather than minting one. Fighting that grain twice, to save a user one
+click, is not a trade worth making.
 
 ### 6.2 Invitation to another account
 
@@ -492,9 +582,11 @@ comes back and a denial never enumerates more than it must):
 1. Email unparseable or absent → `deny(EMAIL_UNUSABLE)`. **Not** allow. An
    identity we cannot resolve an email for must not slip past the lock.
 2. `existing_member` has `domain_exempt` → allow (grandfathered, §6.3).
-3. Normalise (§8). No verified claim for the domain, or any parent domain
-   permitted by `allow_subdomains` → allow. This is the overwhelmingly common
-   answer and it costs one document read by key.
+3. Normalise (§8). No claim in `verified` **or** `at_risk` for the domain, or for
+   any parent domain permitted by `allow_subdomains` → allow. This is the
+   overwhelmingly common answer and it costs one document read by key. `at_risk`
+   counts as enforcing here; §5 is where that is argued, and this function is the
+   half of it that keeps applying.
 4. Claim's `guest_allowlist` contains this exact normalised address → allow,
    audit.
 5. `holding_account_id == target_account_id` → allow.
@@ -516,11 +608,32 @@ scatter checks", enumerated so a reviewer can confirm the list is complete):
 Deliberately **not** called from service-account creation: a service account has
 no email and is not a person.
 
-`create_account` is the one that closes the registration side door. A user whose
-domain is locked to someone else calling `POST /v1/accounts` gets a 409 pointing
-them at their own organisation's admins, instead of a fresh free account with the
-same corporate address — which is exactly the hole `domains.py`'s module docstring
-describes and which, today, is still open because nothing enforces the claim.
+`create_account` is the one that closes the registration side door, and it is
+where the enforcement and the auto-join meet. A user whose domain is locked to
+someone else no longer gets a fresh free account with the same corporate address —
+the hole `domains.py`'s module docstring describes and which, today, is still open
+because nothing enforces the claim. What they get instead depends on the claim:
+
+| Claim state | `POST /v1/accounts` by a locked-domain user |
+|---|---|
+| `auto_join: true`, not at risk | **Joined** to the claiming account (§6.1's second trigger). 200, not 201, with the account they are now in |
+| `auto_join: false`, or at risk | 409 `domain_locked` |
+| No claim | Unchanged — account created |
+
+The 409 says what to *do* without saying *who*:
+
+```json
+{"error": "domain_locked",
+ "message": "Accounts for customer.com are managed by your organisation. Ask an
+             administrator to invite you.",
+ "contact": "it-help@customer.com"}
+```
+
+`contact` is the claim's `contact_hint` (§3.1), omitted when unset. Which
+organisation holds `customer.com` is still not disclosed — the hint is an address
+the holder chose to publish, not an identity this service revealed, which is the
+same distinction §6.2 draws. Without a hint the message stands on its own; it is
+unhelpful, but it is unhelpful in the direction that leaks nothing.
 
 **Firestore read failure fails closed, with the same asymmetry
 `app/idp_policy.py:resolve` uses.** A membership write is rare and retryable;
@@ -679,8 +792,9 @@ No automatic transfer, ever. The new owner claims it, discovers the domain is he
 (`409`), and either the previous holder revokes, or a platform admin intervenes
 (§9) after whatever out-of-band checks that calls for. The re-verification job is
 the mechanism that makes an abandoned claim lapse on its own (§5) — an acquired
-domain whose old TXT record is gone goes at-risk, then stops enforcing after the
-grace period, and becomes claimable.
+domain whose old TXT record is gone goes at-risk — which stops auto-join at once,
+so the new owner's staff are never placed into the old owner's account — and then
+lifts the lock and becomes claimable at the end of the grace period.
 
 Memberships are never affected. People do not move because a domain did.
 
@@ -743,14 +857,25 @@ claim; hard delete for a pending one. Response gains `"revoked": true` alongside
 the existing `"released": true`, which is kept for one release so any deployed UI
 does not break.
 
+```
+POST   /v1/accounts
+```
+Unchanged for everyone with no locked domain, which is almost everyone. For a
+locked-domain caller it either joins them to the claiming account (200, with that
+account) or refuses (409 `domain_locked`, optionally carrying the claim's
+`contact_hint`) — see §6.5's table. Worth calling out as a changed endpoint even
+though no request field moves: a 200 where a client expected a 201, naming an
+account the caller did not ask for, is the kind of thing a UI notices.
+
 ### New
 ```
 PATCH  /v1/accounts/{account_id}/domains/{domain}
        {auto_join?, default_role?, allow_subdomains?, default_workspaces?,
-        guest_allowlist?}
+        guest_allowlist?, contact_hint?}
    → 200, the updated claim. billing_admin. Audits domain.policy_changed
      with before/after. 409 if the claim is not verified — there is no point
      configuring enforcement for a claim that does not enforce.
+     400 for any default_role other than "member" (§3.1).
 
 GET    /v1/accounts/{account_id}/domains/{domain}/affected
    → 200 {count, users: [{identity, email, account_id, account_name, role,
@@ -766,11 +891,12 @@ POST   /v1/accounts/{account_id}/domains/{domain}/affected/{identity}
 POST   /v1/domains/self-join
        (no body; the token is the input)
    → 200 {account_id, role, workspaces: [...]}   joined
-   → 204                                          no claim, or auto_join off
+   → 204                                          no claim for this domain
    → 403 email_not_verified
    → 409 already a member of a billing account
-   → 409 domain_locked  (claim exists for another account, auto_join off —
-         they need an invite from that account's admins)
+   → 409 domain_locked {contact?}  claim exists but is not joinable:
+         auto_join off, or the claim is at_risk (§5). They need an invite
+         from that account's admins
 
 GET    /v1/domains/lookup?email=...
    → 200 {locked: bool, auto_join: bool, same_account: bool}
@@ -803,8 +929,10 @@ the single enforcement point, so it gets the most tests, in the style of
 one decision function).
 
 - No claim → allowed. The common case, asserted first.
-- Pending / at-risk / revoked claim → allowed (pending, revoked), denied
-  (at-risk still enforces).
+- Pending claim → allowed. Revoked claim → allowed. At-risk claim → **denied**,
+  because the lock outlives a missing TXT record (§5). The other half of that
+  split — auto-join stopping immediately — is not visible from this function and
+  is asserted in §11.5 instead.
 - Verified claim, same account → allowed.
 - Verified claim, different account → denied, `DOMAIN_LOCKED`, and the
   **holding account id is absent from the message** (an explicit assertion, since
@@ -831,7 +959,10 @@ one decision function).
 - `normalize_email` / `normalize_domain` tables, including the IDN cases.
 - `new_domain_join_member_doc`: active, age-gate fields stamped,
   `invited_by: "domain:<domain>"`, `invite_expires_at: None`, and — asserted —
-  role never `service_account`.
+  the role is `member` and nothing else, even when the claim document says
+  otherwise. §3.1 validates `default_role` on the way in; this asserts the
+  join path does not trust it, since a document written by an older version
+  of the code is exactly the case that validation cannot cover.
 
 ### 11.3 Integration — `tests/test_domains_endpoints.py` (new, DOM-1)
 
@@ -858,8 +989,14 @@ lookup, override.
 
 One test per call site, so a removed check fails a named test:
 
-- `create_account` by a locked-domain user → 409, and **no account document
-  written** (asserted on the store, not just the status code).
+- `create_account` by a locked-domain user, `auto_join: false` → 409, and **no
+  account document written** (asserted on the store, not just the status code);
+  with the claim's `contact_hint` set, it appears in the body, and with it unset
+  the key is absent rather than null.
+- `create_account` by a locked-domain user, `auto_join: true` → 200, joined to
+  the claiming account, and **still no new account document** — the second
+  trigger from §6.1, and the assertion that distinguishes "joined" from
+  "created something and joined".
 - `invite_member` of a locked address into another account → 409, no member row.
 - `accept_invite` where the claim was verified after the invite → 409.
 - Same four, for an address in the claiming account → still succeed.
@@ -874,7 +1011,13 @@ One test per call site, so a removed check fails a named test:
   role, default workspaces granted, `domain.auto_joined` audited.
 - `email_verified` false or absent → 403, no member row. Two separate tests;
   absent is the one a refactor breaks.
-- `auto_join: false` → 409, no member row.
+- `auto_join: false` → 409 `domain_locked`, no member row.
+- No claim at all → 204, no member row. Distinct from the line above, and the
+  two status codes must not collapse into each other (§6.1 step c/d).
+- **Claim at risk with `auto_join: true` → 409, no member row** — auto-join is
+  suspended while the lock still applies (§5). The one test that pins the split;
+  if it passes while the lock test in §11.7 also passes, the asymmetry is real
+  and not an accident of ordering.
 - Already a member elsewhere → 409.
 - Account with an IdP policy → `idp_bound` stamped.
 - Age gate → `eligible_at` is `added_at + member_min_age_ms`.
@@ -896,9 +1039,14 @@ Needs `FakeFirestore.transaction()` plus `create()`, and a corresponding update 
 
 - Record present → `last_checked_at` updated, failures reset.
 - DNS failure → `check_failures` incremented, status unchanged, **not** at-risk.
-- Record absent → at-risk, admins notified, **still enforcing** (asserted via
-  `check_assignment` after the check runs — the behavioural assertion, not the
-  field).
+- Record absent → at-risk, admins notified, **the lock still applies** (asserted
+  via `check_assignment` after the check runs — the behavioural assertion, not
+  the field) **and auto-join is suspended** (asserted via `/self-join`
+  returning 409). Both halves of §5's split, asserted through behaviour on
+  either side rather than by reading `status`.
+- Notifications fire at detection, halfway through the grace period, and at
+  expiry — three sends, not one, and not three for the same stage on repeated
+  runs of the job.
 - At-risk past the grace period → enforcement off, registry entry deleted,
   notified.
 - Record reappears inside the grace period → recovered, `at_risk_since` cleared.
@@ -932,15 +1080,17 @@ Phase 2 — needs DOM-3 (and DOM-2 for DOM-4)
   DOM-6  app/domain_claims.py: check_assignment, normalisation, no call sites yet
 
 Phase 3 — needs DOM-6 (DOM-7 also needs DOM-4)
-  DOM-7  wire enforcement into the six call sites       ← behaviour change
-  DOM-8  self-join + auto-join
+  DOM-7  wire enforcement into the six call sites       ← behaviour change (lock)
+  DOM-8  self-join + auto-join (needs DOM-7)            ← behaviour change (join)
   DOM-10 affected-users listing, grandfather, migrate
   DOM-11 platform admin override
 
 Phase 4
   DOM-12 admin UI (separate repo)
-  DOM-13 docs: api-v2.md, implementation-tickets.md, operator runbook
-  DOM-9  opteryx_access: block foreign GRANT of a locked user (separate repo)
+  DOM-13 docs: api-v2.md, implementation-tickets.md, operator runbook,
+         and what domain locking does NOT cover
+  DOM-9  opteryx_access: should cross-org workspace grants be permitted?
+         (separate repo, not a prerequisite for anything above)
 ```
 
 ---
@@ -954,8 +1104,9 @@ prerequisite for touching a 399-line untested module at all.
 §11.6's prerequisite.
 
 **DOM-3 — Claim schema and policy.** `status` (dual-written with `verified`),
-`auto_join`, `default_role`, `allow_subdomains`, `default_workspaces`,
-`guest_allowlist`, re-verification fields. `PATCH .../domains/{domain}`.
+`auto_join`, `default_role` (validated to `member` only, §3.1),
+`allow_subdomains`, `default_workspaces`, `guest_allowlist`, `contact_hint`,
+re-verification fields. `PATCH .../domains/{domain}`.
 `scripts/backfill_domain_claims.py`. `domain.policy_changed` audit. Blocklist moved
 to config with the in-code floor. Nothing reads the policy yet. Migration M1.
 
@@ -965,9 +1116,12 @@ reconciliation, backfill extended to populate the registry (and to refuse a
 pre-existing duplicate). Migrations M2–M3. Needs DOM-2 to be testable.
 
 **DOM-5 — Re-verification.** The scheduled check, `at_risk`/grace/disable
-transitions, admin notifications via `app/notifications.py`, four new audit events.
+transitions, the lock-keeps/auto-join-suspends split (§5), admin notifications via
+`app/notifications.py` at detection, halfway and expiry, and four new audit events.
 Independent of enforcement — useful on its own, since it is what makes an abandoned
-claim lapse.
+claim lapse. The split itself only becomes observable once DOM-7 and DOM-8 land;
+until then it is a `status` transition with nothing reading it, which is why this
+ticket can ship early and out of order.
 
 **DOM-6 — The enforcement service.** `app/domain_claims.py`:
 `AssignmentDecision`, `DomainDenialReason`, `check_assignment`, `normalize_email`,
@@ -975,18 +1129,38 @@ claim lapse.
 from nowhere**. The whole point of shipping it alone is that a pure function with
 no call sites is reviewable on its merits and risk-free to land.
 
-**DOM-7 — Enforcement on.** The six call sites, `domain.assignment_blocked`,
-the structured error bodies, §11.4's tests, and the invariant test in §11.8.
-Migration M4. **The only behaviour-changing ticket, and a single revertable
-deploy.**
+**DOM-7 — Enforcement on.** The six call sites, `domain.assignment_blocked`, the
+structured error bodies including `contact_hint`, §11.4's tests, and the invariant
+test in §11.8. Migration M4.
+
+**DOM-7 refuses; it does not join.** A locked-domain user hits 409 at
+`create_account` here even when the claim has `auto_join: true` — the join arrives
+with DOM-8, which owns the join helper. That makes this ticket the one
+behaviour-changing deploy for the *lock*, and DOM-8 the one for *placement*, each
+revertable on its own. The order is the safe one: refusing is the conservative
+state, so a DOM-7 that ships without DOM-8 is merely strict, never wrong.
+
+**Before deploying M4, count the verified claims in production.** That number is
+this ticket's blast radius, and it is not visible from the repository. If it is
+zero, M4 is inert on day one and the first real exercise of the lock is a new
+claim. If it is not, each existing claim needs an owner who knows enforcement is
+about to start applying to it.
 
 **DOM-8 — Auto-join.** `POST /v1/domains/self-join`,
 `new_domain_join_member_doc`, default-workspace grants, `idp_bound` propagation,
-age-gate stamping, `GET /v1/domains/lookup`, `domain.auto_joined`. §11.5's tests.
+age-gate stamping, `GET /v1/domains/lookup`, `domain.auto_joined`, and the
+conversion of DOM-7's `create_account` refusal into a join where `auto_join` is on
+(§6.1's second trigger). §11.5's tests. The second behaviour-changing deploy, and
+the one that makes the feature's headline behaviour real.
 
-**DOM-9 — Foreign GRANT blocking** (opteryx_access, separate repo). The §1.1(e)
-gap. Needs its own design pass in that repo; filed here so the gap is tracked
-rather than forgotten.
+**DOM-9 — Should cross-organisation workspace grants be permitted at all?**
+(opteryx_access, separate repo.) Reframed from "block foreign GRANT of a
+locked-domain user": per §1.1(e), a foreign grant is a deliberate act by the
+workspace's own owners, it already works that way for every identity today, and
+domain locking neither creates nor worsens it. The question that actually wants an
+answer is the general one, in `opteryx_access`'s terms and on its own timetable —
+not a patch bolted onto this design. Filed here so the reframing is recorded and
+the question is not lost; **not a prerequisite for anything above.**
 
 **DOM-10 — Affected users.** The listing, `migratable`/`blockers`, grandfather
 (`domain_exempt`), migrate, and the four §6.3 constraints. Admin-facing and
@@ -1003,36 +1177,86 @@ editor, at-risk banner, affected-users review screen.
 
 **DOM-13 — Docs.** api-v2.md's Data model and Endpoints sections,
 implementation-tickets.md, and an operator runbook: how to resolve a disputed
-domain, how to use an override, what an at-risk claim means.
+domain, how to use an override, what an at-risk claim means (and why auto-join
+stops while the lock does not).
+
+Also, and not optionally: **state in the customer-facing documentation what domain
+locking does not cover.** It locks billing-account membership. It does not prevent
+another organisation from granting a locked user access to one of its workspaces
+(§1.1(e), DOM-9). Selling it as "cannot be added to any other workspace" would be a
+promise the implementation does not keep, and the fix is accurate words rather than
+more code.
 
 ---
 
-## 13. Open questions for review
+## 13. Decisions
 
-1. **Is first-sign-in self-join (§6.1) acceptable, or should register.opteryx gain
-   a billing.opteryx dependency after all?** Self-join keeps api-v2.md's dependency
-   direction and makes email verification free, at the cost of a user being briefly
-   accountless between registration and first sign-in — and of depending on the web
-   UI making the call. The alternative is a `POST /v1/domains/auto-join` called by
-   register.opteryx with a service credential, which is more immediate and
-   contradicts a decision api-v2.md states explicitly. **Recommendation:
-   self-join.**
-2. **Is 14 days the right at-risk grace period, and should an at-risk claim really
-   keep enforcing?** §5 argues yes to both. The opposite choice is defensible if
-   losing a domain to an acquisition is considered more likely than a botched DNS
-   migration.
-3. **`auto_join` default.** Proposed off (§2), so verifying a domain never silently
-   starts adding people. It does mean the brief's headline behaviour needs one more
-   deliberate click.
-4. **Should `default_role: "billing_admin"` be allowed at all?** It is accepted in
-   §3.1 for symmetry with `VALID_ROLES`, but a claim that makes every new hire a
-   billing admin is almost certainly a misconfiguration. Restricting it to `member`
-   costs nothing anyone is likely to want.
-5. **Does blocking `create_account` (§6.5) need a softer landing?** As specified, a
-   locked user gets a 409 naming no account. That is the right disclosure posture
-   and a poor user experience. `GET /v1/domains/lookup` lets the UI pre-empt it,
-   which only helps if the UI calls it.
-6. **DOM-9's gap** (§1.1(e)) — accept it for the first release, or block on the
-   opteryx_access change? The recommendation is to accept it, on the grounds that
-   the billing-account lock is the load-bearing half, but that is a judgement about
-   risk appetite rather than a technical conclusion.
+The six questions this document opened with, resolved in review on 2026-12-10.
+Recorded rather than deleted: the alternative in each case is defensible, and a
+future reader asking "why is it like this" deserves the argument rather than the
+conclusion alone.
+
+**1. Auto-join fires at first sign-in, and again at account creation.**
+`POST /v1/domains/self-join` on the user's own JWT (§6.1), *plus*
+`POST /v1/accounts` performing the join rather than refusing when `auto_join` is
+on. The second trigger is what makes this safe to rely on — self-join alone rests
+on the web UI remembering to call it, and a silently-never-happening auto-join
+surfaces nowhere.
+
+Rejected: register.opteryx calling in at confirm-email time (inverts a dependency
+api-v2.md states outright, and needs a service credential where the one existing
+integration deliberately forwards the caller's JWT); membership writes at token
+mint (hot path, wrong service).
+
+**2. An at-risk claim keeps the lock and suspends auto-join** (§5). Fourteen days
+of grace, config, with notifications at detection, halfway and expiry. The two
+switches fail in opposite directions when a domain changes hands: a stale lock
+inconveniences an admin, while a stale auto-join puts one organisation's new hires
+inside another's billing account. The grace period protects the common case — a DNS
+migration, not an acquisition — without carrying the one consequence that would
+actually leak.
+
+**3. `auto_join` defaults off** (§2). Verifying a domain is an act of *blocking* —
+that is the motivation in `domains.py`'s own module docstring — and it must not
+silently start acquiring members with billing attribution and workspace grants
+attached. The answer to "a safe default means nobody turns it on" is the admin UI
+asking at the verification success screen (DOM-12): safe default in the document,
+prompted default in the workflow.
+
+**4. `default_role` accepts `member` only** (§3.1). Not the full `VALID_ROLES`
+set. A claim is a standing rule applied to people nobody vetted individually, and
+billing_admin carries the payment method, the invoices and the member list;
+automatic promotion by email suffix is privilege escalation by sign-up. Validated
+at the `PATCH` route and again at the join path, since a document written by older
+code is the case validation cannot reach.
+
+**5. The 409 at `create_account` gets a softer landing, not a weaker one** (§6.5).
+Where `auto_join` is on there is no refusal at all. Where it is off, the body
+carries the claim's optional `contact_hint` — an address the holding organisation
+chose to publish. Which organisation holds the domain is still never disclosed;
+the hint is theirs to offer, not ours to reveal.
+
+**6. DOM-9's gap is accepted, and the ticket is reframed** (§1.1(e)). A foreign
+workspace grant is a deliberate act by that workspace's owners, it works that way
+today for every identity, and domain locking neither creates nor worsens it. The
+question worth answering is the general one — should cross-organisation workspace
+grants be permitted at all — and it belongs in `opteryx_access`, on its own
+timetable. DOM-13 carries the limitation into customer-facing documentation so the
+feature is not described as covering more than it does.
+
+### Still open, and not blocking
+
+- **How many verified domain claims exist in production?** Not visible from the
+  repository, and it is migration M4's blast radius. Answer before deploying
+  DOM-7, not before starting it.
+- **DOM-9 itself**, as reframed above — a product question, deliberately parked.
+- **Mixed-script and confusable domains** (§8.1) remain unaddressed, by decision
+  rather than oversight: the TXT record still proves control of whatever was
+  registered, so a lookalike is locked to whoever owns it, which is correct as far
+  as it goes.
+
+Note that none of the six gates **DOM-1** (tests for the routes as they stand) or
+**DOM-2** (transaction support in the Firestore double). Both are test-only, both
+were unblocked before this review, and DOM-1 in particular should not wait on
+anything — it is coverage for 399 lines of currently untested code that every
+later ticket edits.
