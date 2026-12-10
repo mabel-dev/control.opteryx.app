@@ -84,6 +84,18 @@ RESERVATIONS: dict[str, dict] = {
             "test_collection",
         ),
     },
+    "service_routed": {
+        # Not merely a name we would rather keep: a service already answers for
+        # it. OData resolves `job` to the job results store (odata's
+        # app/job_store.py) and never to the catalog, so a workspace by that
+        # name could be created but never read there.
+        "reason": (
+            "a service resolves it to something other than the catalog (`job` is "
+            "where OData serves job results), so a workspace by that name could never "
+            "be read"
+        ),
+        "names": ("job",),
+    },
     "platform_surface": {
         "reason": (
             "it is a name the first-party platform namespace could plausibly have used, "
