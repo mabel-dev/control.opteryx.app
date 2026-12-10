@@ -85,7 +85,7 @@ jobs:
             --quiet
 
       - name: Record SBOM (opteryx.app#583)
-        uses: mabel-dev/.github/actions/sbom-record@5491fda5b20a431f86e739e5f0aff5cf0de358bb
+        uses: mabel-dev/.github/actions/sbom-record@c88bcb12b1669fc5d81c056a9803e7fcd31e6c10
         with:
           image: ${{ env.IMAGE }}:${{ github.sha }}
           workload: //run.googleapis.com/projects/${{ env.PROJECT_ID }}/locations/${{ env.REGION }}/services/${{ env.CLOUD_RUN_SERVICE }}
