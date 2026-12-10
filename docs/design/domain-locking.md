@@ -54,9 +54,14 @@ Missing entirely:
    exist yet, and `identity_email()` in `app/billing_accounts.py` returns the
    **first** email it finds across an identity's IdP links, which is not good
    enough for a lock decision.
-6. **Tests.** `app/routes/v1/domains.py` has no test file. 399 lines, zero
-   coverage. This is the largest single risk in the plan and DOM-1 addresses it
-   before anything else changes.
+6. **Tests.** Thinner than they looked from the file list, though not absent: an
+   earlier draft of this document said the module had zero coverage, which was
+   wrong. Eleven tests for it lived in `tests/test_idp_policy_endpoints.py`,
+   written alongside the IdP policy routes, covering claim, verify and the
+   cross-account rules. Nothing covered release, the listing, the 403/404 split
+   on most routes, the audit events, or the fail-closed holder lookup. DOM-1
+   (done) moved those eleven into `tests/test_domains_endpoints.py` and filled
+   the gaps — §11.3.
 
 ### 1.1 Deviations from the brief, and why
 
@@ -743,6 +748,18 @@ entries, checked in `_normalize_domain`, with a clear error. Two changes:
 Verification re-checks the blocklist. A domain claimed before it was added to the
 list must not be able to verify afterwards.
 
+**Release must not.** Today it does: `release_domain` normalises its path
+parameter with the same `_normalize_domain` the claim route uses, blocklist
+included, so a domain added to the list after it was claimed can never be released
+— the `DELETE` answers 400 "cannot be claimed by an account". Releasing only ever
+reduces what an account holds, so the check protects nothing there and strands a
+claim, possibly a verified one, with no way out through the API. It is reachable
+today only by a deploy that grows `PUBLIC_EMAIL_DOMAINS`; moving the list to config
+makes it reachable by a config change, which is why the fix belongs to DOM-3.
+DOM-1 pinned it as a strict `xfail`
+(`test_a_domain_added_to_the_blocklist_after_it_was_claimed_can_still_be_released`),
+which starts failing the moment the bug is fixed, so the fix has to remove it.
+
 ### 8.4 Guests and contractors
 
 `guest_allowlist` on the claim: exact normalised addresses, exempted from the
@@ -918,8 +935,8 @@ Error bodies follow the structured shape `verify_domain` already uses —
 
 ## 11. Test plan
 
-`app/routes/v1/domains.py` has **no tests today**. The plan therefore starts by
-covering what exists, before changing it.
+The plan starts by covering what exists, before changing it — DOM-1, now done
+(§11.3).
 
 ### 11.1 Unit — `tests/test_domain_claims.py` (new)
 
@@ -964,23 +981,40 @@ one decision function).
   join path does not trust it, since a document written by an older version
   of the code is exactly the case that validation cannot cover.
 
-### 11.3 Integration — `tests/test_domains_endpoints.py` (new, DOM-1)
+### 11.3 Integration — `tests/test_domains_endpoints.py` (DOM-1, done)
 
-Covers today's behaviour first, with `tests/fakes.py`'s double and the
-monkeypatched `_lookup_txt_records` the module was written to allow, following
-`tests/test_members_endpoints.py`'s shape:
+Today's behaviour, pinned before anything changes it: 52 cases, with
+`tests/fakes.py`'s double and the monkeypatched `_lookup_txt_records` the module
+was written to allow, following `tests/test_members_endpoints.py`'s shape. Eleven
+tests (14 cases) moved from `tests/test_idp_policy_endpoints.py`, bodies
+unchanged; 38 cases are new.
 
-- claim → 201 with the TXT record; re-claim → idempotent, same token, verification
-  preserved; non-admin → 403; non-member → 404; unknown account → 404.
-- public provider → 400; malformed domain → 400; `*.` prefix stripped; trailing
-  dot stripped.
-- verify: record present → 200 and verified; record absent → 400
-  `record_not_found`; DNS raising → 400 `dns_lookup_failed`; token for another
-  account present → not accepted; already verified → idempotent 200.
-- claim a domain another account has verified → 409; claim one another account has
-  merely *claimed* → 201 (a claim proves nothing).
-- release/revoke → audited; revoke leaves memberships untouched (asserted by
-  reading the member rows after).
+- **Every route** (list, claim, verify, release): a plain member → 403; a
+  non-member → 404 with a body **identical** to an unknown account's; a pending
+  billing_admin → 404. Each refusal asserted to write nothing and touch no DNS.
+- **List**: each claim with its state and TXT record; another account's claims
+  absent; empty account → empty list.
+- **Claim**: 201 with the record; normalisation (`*.` prefix, trailing dot,
+  whitespace, case); `claimed_by` recorded; re-claim idempotent with a stable token
+  and verification preserved; public provider and malformed domains → 400; a
+  domain another account has verified → 409, one merely claimed elsewhere → 201.
+- **Verify**: record among several others → verified; missing record and DNS
+  failure reported differently, each carrying the record to publish and leaving
+  the claim unchanged; a token minted for another account refused; unclaimed →
+  404; repeat verify does not touch DNS and keeps the original `verified_at`;
+  another account verified in the meantime → 409 *before* DNS, so even a valid
+  record cannot pass; a domain since added to the blocklist → 400 (§8.3).
+- **Release**: claim removed; a released verified domain becomes claimable by
+  another account; unclaimed → 404; **member rows untouched**; path normalised;
+  and the blocklist bug in §8.3, as a strict `xfail`.
+- **Holder lookup unavailable** → 504 on both claim and verify, nothing written.
+  Failing open here is two accounts verifying one domain.
+- **Audit**: claim, verify and release each emit exactly one event with `actor`,
+  `account_id`, `domain` and `timestamp`; repeats and refusals emit none.
+
+Each of the ten properties most likely to regress was checked by mutating
+`domains.py` and confirming a named test failed — including applying the §8.3 fix,
+which turns the `xfail` into a failure.
 
 Then the new surface: `PATCH` policy, `affected`, grandfather, migrate, self-join,
 lookup, override.
@@ -1095,9 +1129,11 @@ Phase 4
 
 ---
 
-**DOM-1 — Tests for the existing domain routes.** `tests/test_domains_endpoints.py`
-per §11.3's first half. No production code. Ships alone, immediately, and is the
-prerequisite for touching a 399-line untested module at all.
+**DOM-1 — Tests for the existing domain routes. Done.**
+`tests/test_domains_endpoints.py`, per §11.3. No production code. The existing
+domain tests moved out of `tests/test_idp_policy_endpoints.py` into it, and the
+gaps were filled. It found one bug, recorded in §8.3 and assigned to DOM-3, and
+pinned it as a strict `xfail` rather than as correct behaviour.
 
 **DOM-2 — Transactions in the test double.** `FakeFirestore.transaction()`,
 `FakeDocumentRef.create()`, and the parity test updated. No production code.
@@ -1108,7 +1144,9 @@ prerequisite for touching a 399-line untested module at all.
 `allow_subdomains`, `default_workspaces`, `guest_allowlist`, `contact_hint`,
 re-verification fields. `PATCH .../domains/{domain}`.
 `scripts/backfill_domain_claims.py`. `domain.policy_changed` audit. Blocklist moved
-to config with the in-code floor. Nothing reads the policy yet. Migration M1.
+to config with the in-code floor — **and taken off the release path** (§8.3), in
+the same change, since config is what makes that bug reachable; remove the strict
+`xfail` DOM-1 left on it. Nothing reads the policy yet. Migration M1.
 
 **DOM-4 — Registry and transactional verify.** `verified_domains/{domain}`,
 `verify_domain` moved to the §4 transaction, `_find_verified_holder` demoted to
@@ -1255,8 +1293,6 @@ feature is not described as covering more than it does.
   registered, so a lookalike is locked to whoever owns it, which is correct as far
   as it goes.
 
-Note that none of the six gates **DOM-1** (tests for the routes as they stand) or
-**DOM-2** (transaction support in the Firestore double). Both are test-only, both
-were unblocked before this review, and DOM-1 in particular should not wait on
-anything — it is coverage for 399 lines of currently untested code that every
-later ticket edits.
+Note that none of the six gates **DOM-1** (tests for the routes as they stand,
+now done) or **DOM-2** (transaction support in the Firestore double). Both are
+test-only and were unblocked before this review.

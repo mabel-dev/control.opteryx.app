@@ -1,4 +1,6 @@
-"""Tests for `/v1/accounts/{id}/idp-policy` and `/v1/accounts/{id}/domains`.
+"""Tests for `/v1/accounts/{id}/idp-policy`.
+
+The domain claims that back it are tested in `test_domains_endpoints.py`.
 
 Same pattern as `test_members_endpoints.py`: mount the routers on a small
 self-contained app and fake out Firestore with `tests/fakes.py`.
@@ -14,7 +16,6 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-import app.routes.v1.domains as domains_routes
 import app.routes.v1.idp_policy as idp_routes
 from app.auth.deps import require_bearer_token
 from app.idp_policy import DenialReason
@@ -24,7 +25,6 @@ from tests.fakes import firestore_client_double
 
 app = FastAPI()
 app.include_router(idp_routes.router)
-app.include_router(domains_routes.router)
 
 client = TestClient(app)
 
@@ -36,7 +36,6 @@ OTHER_TENANT = "11111111-2222-3333-4444-555555555555"
 def db(monkeypatch):
     fake = FakeFirestore()
     monkeypatch.setattr(idp_routes, "_get_firestore_client", firestore_client_double(fake))
-    monkeypatch.setattr(domains_routes, "_get_firestore_client", firestore_client_double(fake))
     return fake
 
 
@@ -456,156 +455,3 @@ def test_denials_require_billing_admin(db, as_caller):
     _seed_member(db, "acct1", "bob", role="member")
     as_caller("bob")
     assert client.get("/v1/accounts/acct1/idp-policy/denials").status_code == 403
-
-
-# ---------------------------------------------------------------------------
-# Domains
-# ---------------------------------------------------------------------------
-
-
-def test_claim_returns_the_txt_record_to_publish(db, as_caller):
-    _seed_account(db)
-    _seed_member(db, "acct1", "alice")
-    as_caller("alice")
-
-    r = client.post("/v1/accounts/acct1/domains", json={"domain": "Customer.COM"})
-    assert r.status_code == 201
-    body = r.json()
-    assert body["domain"] == "customer.com"
-    assert body["verified"] is False
-    assert body["record_name"] == "opteryx-domain-verification.customer.com"
-    assert body["record_value"]
-
-
-def test_claim_is_idempotent_and_token_is_stable(db, as_caller):
-    """An operator who claims twice must not find the record they already
-    published no longer matches."""
-    _seed_account(db)
-    _seed_member(db, "acct1", "alice")
-    as_caller("alice")
-
-    first = client.post("/v1/accounts/acct1/domains", json={"domain": "customer.com"}).json()
-    second = client.post("/v1/accounts/acct1/domains", json={"domain": "customer.com"}).json()
-    assert first["record_value"] == second["record_value"]
-
-
-def test_token_differs_per_account(db, as_caller):
-    """Possession of the record has to prove control *by this account*, not
-    merely that somebody ran the endpoint."""
-    _seed_account(db, "acct1")
-    _seed_account(db, "acct2")
-    _seed_member(db, "acct1", "alice")
-    _seed_member(db, "acct2", "alice")
-    as_caller("alice")
-
-    a = client.post("/v1/accounts/acct1/domains", json={"domain": "customer.com"}).json()
-    b = client.post("/v1/accounts/acct2/domains", json={"domain": "customer.com"}).json()
-    assert a["record_value"] != b["record_value"]
-
-
-def test_public_email_domains_cannot_be_claimed(db, as_caller):
-    """Verifying gmail.com would let an account capture every consumer
-    sign-up on that provider."""
-    _seed_account(db)
-    _seed_member(db, "acct1", "alice")
-    as_caller("alice")
-
-    r = client.post("/v1/accounts/acct1/domains", json={"domain": "gmail.com"})
-    assert r.status_code == 400
-    assert "public email provider" in r.json()["detail"]
-
-
-@pytest.mark.parametrize("bad", ["not a domain", "http://customer.com", "customer", ""])
-def test_malformed_domains_rejected(db, as_caller, bad):
-    _seed_account(db)
-    _seed_member(db, "acct1", "alice")
-    as_caller("alice")
-    assert client.post("/v1/accounts/acct1/domains", json={"domain": bad}).status_code == 400
-
-
-def test_verify_succeeds_when_record_matches(db, as_caller, monkeypatch):
-    _seed_account(db)
-    _seed_member(db, "acct1", "alice")
-    as_caller("alice")
-
-    claimed = client.post("/v1/accounts/acct1/domains", json={"domain": "customer.com"}).json()
-    monkeypatch.setattr(
-        domains_routes, "_lookup_txt_records", lambda domain: [claimed["record_value"]]
-    )
-
-    r = client.post("/v1/accounts/acct1/domains/customer.com/verify")
-    assert r.status_code == 200
-    assert r.json()["verified"] is True
-    assert db._store["billing_accounts/acct1/domains/customer.com"]["verified"] is True
-
-
-def test_verify_rejects_a_token_minted_for_another_account(db, as_caller, monkeypatch):
-    _seed_account(db, "acct1")
-    _seed_account(db, "acct2")
-    _seed_member(db, "acct1", "alice")
-    _seed_member(db, "acct2", "alice")
-    as_caller("alice")
-
-    other = client.post("/v1/accounts/acct2/domains", json={"domain": "customer.com"}).json()
-    client.post("/v1/accounts/acct1/domains", json={"domain": "customer.com"})
-    monkeypatch.setattr(domains_routes, "_lookup_txt_records", lambda domain: [other["record_value"]])
-
-    r = client.post("/v1/accounts/acct1/domains/customer.com/verify")
-    assert r.status_code == 400
-    assert r.json()["detail"]["error"] == "record_not_found"
-
-
-def test_missing_record_and_dns_failure_are_reported_differently(db, as_caller, monkeypatch):
-    """"We resolved it and it is not there" is a cue to publish the record;
-    "we could not resolve this" is a cue to wait. Collapsing both is how
-    domain verification gets a reputation for being flaky."""
-    _seed_account(db)
-    _seed_member(db, "acct1", "alice")
-    as_caller("alice")
-    client.post("/v1/accounts/acct1/domains", json={"domain": "customer.com"})
-
-    monkeypatch.setattr(domains_routes, "_lookup_txt_records", lambda domain: ["something-else"])
-    missing = client.post("/v1/accounts/acct1/domains/customer.com/verify")
-    assert missing.json()["detail"]["error"] == "record_not_found"
-
-    def _boom(domain):
-        raise RuntimeError("NXDOMAIN")
-
-    monkeypatch.setattr(domains_routes, "_lookup_txt_records", _boom)
-    failed = client.post("/v1/accounts/acct1/domains/customer.com/verify")
-    assert failed.json()["detail"]["error"] == "dns_lookup_failed"
-
-
-def test_cannot_claim_a_domain_verified_by_another_account(db, as_caller):
-    _seed_account(db, "acct1")
-    _seed_account(db, "acct2")
-    _seed_member(db, "acct2", "alice")
-    db.seed(
-        "billing_accounts/acct1/domains/customer.com",
-        {"domain": "customer.com", "verified": True},
-    )
-    as_caller("alice")
-
-    r = client.post("/v1/accounts/acct2/domains", json={"domain": "customer.com"})
-    assert r.status_code == 409
-
-
-def test_unverified_claim_elsewhere_is_not_an_obstacle(db, as_caller):
-    """A claim proves nothing, so it must not reserve the name."""
-    _seed_account(db, "acct1")
-    _seed_account(db, "acct2")
-    _seed_member(db, "acct2", "alice")
-    db.seed(
-        "billing_accounts/acct1/domains/customer.com",
-        {"domain": "customer.com", "verified": False},
-    )
-    as_caller("alice")
-
-    assert client.post("/v1/accounts/acct2/domains", json={"domain": "customer.com"}).status_code == 201
-
-
-def test_domains_require_billing_admin(db, as_caller):
-    _seed_account(db)
-    _seed_member(db, "acct1", "bob", role="member")
-    as_caller("bob")
-    assert client.get("/v1/accounts/acct1/domains").status_code == 403
