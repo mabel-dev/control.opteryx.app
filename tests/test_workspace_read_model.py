@@ -189,18 +189,21 @@ def test_reserved_workspaces_never_consult_stored_policies(db):
     assert access.policies_for(db, "personal") == []
 
 
-def test_public_policies_are_read_while_its_implicit_grants_remain(db):
-    """`public` is no longer reserved (opteryx-access 0.2.23): its issued
-    policies -- `anonymous` reader, which publishes its fieldnotes -- must be
-    read, even while it stays in the transitional implicit set."""
+def test_public_policies_are_read(db):
+    """`public` is an ordinary workspace (opteryx-access 0.2.24 removed its
+    implicit grants): its issued policies -- `anonymous` reader, which
+    publishes its fieldnotes -- must be read."""
     seed_grant(db, "public", "anonymous", "reader")
 
     assert [p.principal for p in access.policies_for(db, "public")] == ["anonymous"]
 
 
-def test_public_is_readable_with_no_policies_at_all(db):
-    """permissions-test-plan A4 §7: `public` is a universal read-only override
-    requiring no policy, and it must hold for a principal with zero grants."""
+def test_public_is_readable_through_the_anonymous_policy_and_only_through_it(db):
+    """`public` holds no implicit grant: a signed-in principal with no grants of
+    their own reads it through the `anonymous` reader policy every token carries,
+    and reads nothing in it without one."""
+    assert access.can_read_workspace(db, "public", "a-stranger") is False
+    seed_grant(db, "public", "anonymous", "reader")
     assert access.can_read_workspace(db, "public", "a-stranger") is True
 
 
@@ -227,11 +230,11 @@ def test_an_unauthenticated_identity_is_answered_by_the_library(db):
     assert access.read_capable([], "public", None) is ("public" in anonymous)
 
 
-@pytest.mark.parametrize("workspace", ["public", "samples", "demo"])
+@pytest.mark.parametrize("workspace", ["samples", "demo"])
 def test_every_signed_in_identity_sees_the_shared_reserved_workspaces(db, workspace):
-    """`public` and `samples` are readable by every signed-in identity and
-    `demo` by everyone, all through implicit grants and with no policy. This
-    service used to know only about `public`; it now asks the library."""
+    """`samples` is readable by every signed-in identity and `demo` by everyone,
+    through implicit grants and with no policy. (`public` is not one: it is read
+    through an issued policy, see above.)"""
     assert access.can_read_workspace(db, workspace, "a-stranger") is True
 
 

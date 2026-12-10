@@ -474,16 +474,17 @@ def test_get_bound_redacts_ciphertext(db, binding_lib, as_identity):
     assert payload["version"] == 3
 
 
-@pytest.mark.parametrize("name", ["public", "personal"])
+@pytest.mark.parametrize("name", ["personal"])
 def test_get_reports_reserved_workspaces_as_native(db, binding_lib, as_identity, name):
-    """`public` and `personal` answer, for anyone.
+    """`personal` answers, for anyone. (`public` is not reserved: it is an
+    ordinary workspace and takes the ordinary path.)
 
-    Their access is decided by `implicit_grants`, never by a stored policy -
-    `validate_pattern` refuses to write one naming them - so the ownership
-    check every other route here uses can never pass, and before this they
-    404'd for every caller including their own owners. The UI's catalog-mark
-    fallback reads a 404 as "not looked up yet" and never caches it, so the two
-    names were re-requested on every page load, forever.
+    Its access is decided by `implicit_grants`, never by a stored policy -
+    `validate_pattern` refuses to write one naming it - so the ownership
+    check every other route here uses can never pass, and before this it
+    404'd for every caller including its own owner. The UI's catalog-mark
+    fallback reads a 404 as "not looked up yet" and never caches it, so the
+    name was re-requested on every page load, forever.
     """
     as_identity("wren")  # no grant anywhere; the point is that it does not matter
     response = client.get(f"/v1/workspaces/{name}/catalog")
@@ -498,7 +499,7 @@ def test_reserved_workspaces_answer_identically_to_any_other_unbound_one(
     _seed_workspace(db)
     as_identity("olive")  # owner of WS
     ordinary = client.get(f"/v1/workspaces/{WS}/catalog").json()
-    reserved = client.get("/v1/workspaces/public/catalog").json()
+    reserved = client.get("/v1/workspaces/personal/catalog").json()
     assert ordinary == {**reserved, "workspace": WS}
 
 
@@ -509,7 +510,7 @@ def test_get_reserved_does_not_consult_the_binding_store(db, binding_lib, as_ide
     ever started reading a real binding, the missing authority check would
     become a disclosure rather than a fixed string.
     """
-    binding_lib.bindings["public"] = FakeBindingRecord(
+    binding_lib.bindings["personal"] = FakeBindingRecord(
         kind="iceberg",
         config={"uri": "https://should-never-be-read"},
         auth_mode="stored",
@@ -517,13 +518,13 @@ def test_get_reserved_does_not_consult_the_binding_store(db, binding_lib, as_ide
         kms_key=KMS_KEY,
     )
     as_identity("wren")
-    response = client.get("/v1/workspaces/public/catalog")
-    assert response.json() == {"workspace": "public", "bound": False, "kind": "native"}
+    response = client.get("/v1/workspaces/personal/catalog")
+    assert response.json() == {"workspace": "personal", "bound": False, "kind": "native"}
     assert "should-never-be-read" not in response.text
     assert "SENTINEL-CIPHERTEXT" not in response.text
 
 
-@pytest.mark.parametrize("name", ["public", "personal"])
+@pytest.mark.parametrize("name", ["personal"])
 def test_reserved_workspaces_still_cannot_be_bound(db, binding_lib, as_identity, name):
     """The READ is a constant; the WRITE stays refused. These are Opteryx
     storage and rebinding one is not on offer, so the mutation routes keep

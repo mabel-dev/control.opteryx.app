@@ -228,12 +228,10 @@ def _check_pattern_access(db, workspace: str, identity: str, pattern: str) -> bo
 # BY CONSTRUCTION, so a grant-reading check answers "no" for every caller
 # forever. Their real permissions are the hardcoded `implicit_grants`.
 #
-# Plus `public`, TRANSITIONALLY: opteryx-access 0.2.23 lets policies be issued
-# on it, but still decides it by implicit grants (signed-in reader, platform
-# writer) until those grants are removed in favour of the issued `anonymous`
-# and owner policies. Drop it from here in the same change that removes them.
-_TRANSITIONAL_IMPLICIT_WORKSPACES = frozenset({"public"})
-IMPLICIT_WORKSPACES = frozenset(RESERVED_WORKSPACES) | _TRANSITIONAL_IMPLICIT_WORKSPACES
+# `public` is NOT here: since opteryx-access 0.2.24 it holds no implicit grant
+# and is an ordinary workspace, decided by its issued policies (`anonymous`
+# reader, owner for the platform identities).
+IMPLICIT_WORKSPACES = frozenset(RESERVED_WORKSPACES)
 
 
 def read_capable(policies, name: str, identity: str) -> bool:
@@ -250,8 +248,8 @@ def read_capable(policies, name: str, identity: str) -> bool:
     holds anywhere in the workspace - its implicit grants first, then the
     issued ones handed to it - and `action_allowed_for_role` is which of those
     may READ. The same declarations the engine enforces with, so this service
-    holds no list of its own of who implicitly reads what (`public` and
-    `samples` for every signed-in identity, `demo` for everyone, each identity
+    holds no list of its own of who implicitly reads what (`samples`
+    for every signed-in identity, `demo` for everyone, each identity
     its own `personal.<identity>`). Matching on the workspace segment is what
     makes `personal` work: every identity holds owner on
     `personal.<identity>.*` and never on `personal.*`, so a check for the
@@ -259,7 +257,11 @@ def read_capable(policies, name: str, identity: str) -> bool:
 
     What stays here is only which stored POLICIES are this identity's: its
     own, plus any wildcard-principal policy, because a human's token carries
-    wildcard grants and the tree shows them the workspace. An issued grant
+    wildcard grants and the tree shows them the workspace, plus an `anonymous`
+    policy that covers the WHOLE workspace (`ws.*`; reader only, by the library):
+    every signed-in token carries it (authenticate.opteryx), and it is how
+    `public` is read. A narrower `anonymous` policy (`ws.coll.*`) publishes that
+    data and not the workspace around it, so it does not count here. An issued grant
     qualifies wherever in the workspace it points: a reader granted
     `ws.coll.*` sees `ws`.
 
@@ -272,6 +274,7 @@ def read_capable(policies, name: str, identity: str) -> bool:
     Takes policies rather than reading them, so a caller testing N principals
     against one workspace pays for one read.
     """
+    from opteryx_access import ANONYMOUS_PRINCIPAL
     from opteryx_access import action_allowed_for_role
     from opteryx_access import workspace_roles
     from opteryx_access.patterns import normalize
@@ -283,6 +286,10 @@ def read_capable(policies, name: str, identity: str) -> bool:
             policy.as_grant()
             for policy in policies
             if normalize(policy.principal) in (me, WILDCARD_PRINCIPAL)
+            or (
+                normalize(policy.principal) == ANONYMOUS_PRINCIPAL
+                and normalize(policy.pattern) == f"{normalize(name)}.*"
+            )
         ]
 
     return any(
@@ -295,9 +302,9 @@ def policies_for(db, name: str):
     """A workspace's stored policies, or [] if they cannot be read. Failing
     closed here is what makes every caller fail closed.
 
-    Skips only the truly reserved workspaces, which can hold no policy: a
-    transitional one (`public`) has issued policies, and those decide who may
-    open its published fieldnotes."""
+    Skips only the truly reserved workspaces, which can hold no policy.
+    `public` is not one of them: its issued policies decide who may read it
+    and who may open its published fieldnotes."""
     if name in RESERVED_WORKSPACES:
         return []
     try:

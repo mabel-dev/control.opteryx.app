@@ -196,13 +196,20 @@ def test_a_grant_matched_case_insensitively_still_admits_the_caller(db, lib, as_
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("name", ["public", "personal"])
-def test_public_and_personal_are_starrable_with_no_grants_and_no_properties_doc(
-    db, lib, as_identity, name
-):
+def test_personal_is_starrable_with_no_grants_and_no_properties_doc(db, lib, as_identity):
     as_identity("adam")
-    assert client.put(f"/v1/workspaces/{name}/favourite").status_code == 204
-    assert lib.calls == [("star", name, "adam")]
+    assert client.put("/v1/workspaces/personal/favourite").status_code == 204
+    assert lib.calls == [("star", "personal", "adam")]
+
+
+def test_public_is_starrable_through_its_anonymous_policy(db, lib, as_identity):
+    # `public` is an ordinary workspace (no implicit grant): it has a properties
+    # document, and a caller with no grant of their own reads it through the
+    # `anonymous` reader policy.
+    _seed_workspace(db, "public", grants=[("anonymous", "reader", "public.*")])
+    as_identity("adam")
+    assert client.put("/v1/workspaces/public/favourite").status_code == 204
+    assert lib.calls == [("star", "public", "adam")]
 
 
 # ---------------------------------------------------------------------------
