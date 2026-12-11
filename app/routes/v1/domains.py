@@ -31,7 +31,6 @@ import re
 import time
 from typing import Any
 from typing import Dict
-from typing import Iterable
 from typing import List
 from typing import Optional
 
@@ -53,6 +52,15 @@ from app.auth.deps import require_bearer_token
 from app.billing_accounts import _account_ref
 from app.billing_accounts import _member_ref
 from app.core import _get_firestore_client
+from app.domain_claims import CLAIM_STATUSES  # noqa: F401 - re-exported
+from app.domain_claims import DOMAIN_RE
+from app.domain_claims import ENFORCING_STATUSES
+from app.domain_claims import PUBLIC_EMAIL_DOMAINS  # noqa: F401 - re-exported
+from app.domain_claims import VERIFIED_DOMAINS_COLLECTION
+from app.domain_claims import claim_defaults
+from app.domain_claims import claim_status
+from app.domain_claims import normalize_email
+from app.domain_claims import public_email_domains
 from app.idp_policy import DOMAINS_SUBCOLLECTION
 from app.models.policy import workspace_policy_pattern
 from opteryx_shared_services.config import get_config
@@ -64,60 +72,7 @@ router = APIRouter(tags=["Domains"])
 
 TXT_RECORD_PREFIX = "opteryx-domain-verification"
 
-# `verified_domains/{domain}` -> `{account_id, domain, verified_at}`: one
-# document per domain that some account holds verified (domain-locking.md
-# §3.2, §4). Firestore has no unique constraint, so "one holder per domain" is
-# held by making the domain a document ID and creating it inside the same
-# transaction that marks the claim verified.
-#
-# It lives in the CLIENTS database, beside the claims it indexes: a Firestore
-# transaction cannot span databases, and §4 needs the registry document and
-# the claim written in one.
-VERIFIED_DOMAINS_COLLECTION = "verified_domains"
-
-# Rejects the obvious nonsense (schemes, paths, ports, bare TLDs) without
-# pretending to be a full public-suffix implementation. The DNS lookup is the
-# real gate; this is here so an obviously malformed claim fails at the point
-# the operator can still see why.
-_DOMAIN_RE = re.compile(
-    r"^(?=.{1,253}$)(?!-)[a-z0-9-]{1,63}(?<!-)(\.(?!-)[a-z0-9-]{1,63}(?<!-))+$"
-)
-
-# Domains nobody may claim: verifying one would let an account capture every
-# consumer sign-up on that provider.
-#
-# This set is the FLOOR, not the whole list. `PUBLIC_EMAIL_DOMAINS` in config
-# adds to it - so a new free provider needs a config change rather than a
-# deploy - but can never take anything away: an empty, missing or malformed
-# config value leaves exactly this set in force (domain-locking.md §8.3).
-PUBLIC_EMAIL_DOMAINS = frozenset(
-    {
-        "gmail.com",
-        "googlemail.com",
-        "outlook.com",
-        "hotmail.com",
-        "live.com",
-        "yahoo.com",
-        "icloud.com",
-        "me.com",
-        "proton.me",
-        "protonmail.com",
-        "aol.com",
-        "gmx.com",
-        "mail.com",
-        "yandex.com",
-        "qq.com",
-    }
-)
-
-
 # --- The claim document (domain-locking.md §3.1) ----------------------------
-
-CLAIM_STATUSES = ("pending", "verified", "at_risk", "revoked")
-
-# The statuses in which a claim enforces anything. `at_risk` is one of them:
-# the lock rides out the grace period, only auto-join is suspended (§5).
-ENFORCING_STATUSES = frozenset({"verified", "at_risk"})
 
 # Deliberately narrower than `VALID_ROLES` in members.py. Granting
 # billing_admin to whoever registers with the right email suffix is privilege
@@ -132,71 +87,6 @@ _MAX_ADDRESS_LENGTH = 254
 # `local@domain`: exactly one `@`, neither side blank, no whitespace. Not an
 # RFC 5322 parser - these addresses are compared, never delivered to.
 _ADDRESS_RE = re.compile(r"^[^@\s]+@[^@\s]+$")
-
-
-def claim_defaults() -> dict:
-    """The policy, re-verification and revocation fields every claim carries,
-    at their defaults (§3.1).
-
-    A fresh dict, with fresh lists, on every call: a module-level constant
-    would let one caller's `append` edit every later claim.
-    """
-    return {
-        "auto_join": False,
-        "default_role": "member",
-        "allow_subdomains": False,
-        "default_workspaces": [],
-        "guest_allowlist": [],
-        "contact_hint": None,
-        "last_checked_at": None,
-        "at_risk_since": None,
-        "check_failures": 0,
-        "revoked_at": None,
-        "revoked_by": None,
-    }
-
-
-def claim_status(data: dict) -> str:
-    """The claim's status, derived from `verified` where it has none.
-
-    `status` and `verified` are dual-written until §7's field removal. A claim
-    with a recognised `status` is taken at its word; one without (written before
-    DOM-3, and not yet reached by `scripts/backfill_domain_claims.py`) is
-    `verified` or `pending` according to the old boolean.
-    """
-    current = data.get("status")
-    if current in CLAIM_STATUSES:
-        return current
-    return "verified" if data.get("verified") else "pending"
-
-
-def _configured_domains(value: Any) -> set:
-    """Parse the `PUBLIC_EMAIL_DOMAINS` config value.
-
-    A comma-separated string or a list, since the config document can hold
-    either. Any other type, and any entry that is not a domain, contributes
-    nothing - the safe way for a malformed value to fail, because this set only
-    ever adds to the floor.
-    """
-    if isinstance(value, str):
-        items: Iterable[Any] = value.split(",")
-    elif isinstance(value, (list, tuple, set, frozenset)):
-        items = value
-    else:
-        return set()
-    out = set()
-    for item in items:
-        if not isinstance(item, str):
-            continue
-        domain = item.strip().lower().rstrip(".")
-        if domain and _DOMAIN_RE.match(domain):
-            out.add(domain)
-    return out
-
-
-def public_email_domains() -> frozenset:
-    """The blocklist in force: the in-code floor, plus whatever config adds."""
-    return PUBLIC_EMAIL_DOMAINS | _configured_domains(get_config("PUBLIC_EMAIL_DOMAINS", None))
 
 
 class DomainClaimRequest(BaseModel):
@@ -226,7 +116,7 @@ def _parse_domain(raw: str) -> str:
     domain = (raw or "").strip().lower().rstrip(".")
     if domain.startswith("*."):
         domain = domain[2:]
-    if not domain or not _DOMAIN_RE.match(domain):
+    if not domain or not DOMAIN_RE.match(domain):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"{raw!r} is not a valid domain name",
@@ -457,10 +347,10 @@ def _policy_error(field: str, message: str) -> HTTPException:
 def _guest_address(raw: str, domain: str) -> str:
     """Normalise one `guest_allowlist` entry, or refuse it.
 
-    Trimmed and lowercased, with plus-addressing stripped - `ginny+ci@` is
-    `ginny@`, or the allowlist would be a bypass one `+` wide (§8.1). DOM-6's
-    `normalize_email` is meant to be the one normaliser for claim and lookup
-    alike; this must be replaced by it, not kept alongside it.
+    Through `domain_claims.normalize_email` - the normaliser the lock itself
+    compares with, so an entry stored here is exactly what `check_assignment`
+    will look for: lowercased, plus-addressing stripped (or the allowlist would
+    be a bypass one `+` wide), the domain in punycode (§8.1).
 
     The address must be in the claimed domain or below it. An address anywhere
     else is never subject to this claim's lock, so exempting it does nothing
@@ -468,18 +358,16 @@ def _guest_address(raw: str, domain: str) -> str:
     whatever `allow_subdomains` says, so flipping that flag never invalidates
     the list.
     """
-    address = raw.strip().lower()
-    if len(address) > _MAX_ADDRESS_LENGTH or not _ADDRESS_RE.match(address):
-        raise _policy_error("guest_allowlist", f"{raw!r} is not an email address")
-    local, _, address_domain = address.partition("@")
-    local = local.split("+", 1)[0]
-    if not local:
-        raise _policy_error("guest_allowlist", f"{raw!r} is not an email address")
+    try:
+        address = normalize_email(raw)
+    except ValueError as exc:
+        raise _policy_error("guest_allowlist", f"{raw!r} is not an email address") from exc
+    address_domain = address.partition("@")[2]
     if address_domain != domain and not address_domain.endswith(f".{domain}"):
         raise _policy_error(
             "guest_allowlist", f"{raw!r} is not an address in {domain} or a subdomain of it"
         )
-    return f"{local}@{address_domain}"
+    return address
 
 
 def _policy_changes(body: DomainPolicyUpdate, domain: str) -> dict:

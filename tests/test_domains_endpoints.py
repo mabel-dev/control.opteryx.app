@@ -18,6 +18,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 import app.routes.v1.domains as domains_routes
+from app import domain_claims
 from app.auth.deps import require_bearer_token
 
 from tests.fakes import FakeFirestore
@@ -559,9 +560,9 @@ def test_verify_refuses_a_domain_since_added_to_the_blocklist(db, as_caller, dns
     _seed_claim(db, "acct1", "customer.com")
     dns.records = [_token("acct1", "customer.com")]
     monkeypatch.setattr(
-        domains_routes,
+        domain_claims,
         "PUBLIC_EMAIL_DOMAINS",
-        domains_routes.PUBLIC_EMAIL_DOMAINS | {"customer.com"},
+        domain_claims.PUBLIC_EMAIL_DOMAINS | {"customer.com"},
     )
     as_caller("alice")
 
@@ -685,9 +686,9 @@ def test_a_domain_added_to_the_blocklist_after_it_was_claimed_can_still_be_relea
     _seed_member(db, "acct1", "alice")
     _seed_claim(db, "acct1", "customer.com", verified=True)
     monkeypatch.setattr(
-        domains_routes,
+        domain_claims,
         "PUBLIC_EMAIL_DOMAINS",
-        domains_routes.PUBLIC_EMAIL_DOMAINS | {"customer.com"},
+        domain_claims.PUBLIC_EMAIL_DOMAINS | {"customer.com"},
     )
     as_caller("alice")
 
@@ -876,9 +877,9 @@ def test_config_adds_to_the_blocklist(db, as_caller, monkeypatch, configured):
 
 def test_config_can_be_a_list(monkeypatch):
     """The config document can hold a list as well as a string."""
-    real = domains_routes.get_config
+    real = domain_claims.get_config
     monkeypatch.setattr(
-        domains_routes,
+        domain_claims,
         "get_config",
         lambda key, default=None: (
             ["customer.com", 42, "not a domain"]

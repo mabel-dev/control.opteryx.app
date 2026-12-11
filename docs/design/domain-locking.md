@@ -2,11 +2,12 @@
 
 **Status: the six open questions were reviewed and decided on 2026-12-10 — see
 §13. DOM-1 and DOM-2 (test-only), DOM-3 (schema, policy route), DOM-4
-(registry, transactional verify) and DOM-5 (re-verification) are built. None
-changes sign-up or membership behaviour — nothing enforces yet. Not yet done in
+(registry, transactional verify), DOM-5 (re-verification) and DOM-6 (the
+enforcement function, called from nowhere) are built. None changes sign-up or
+membership behaviour — nothing enforces yet. Not yet done in
 production: the backfill that carries M1 and M2, and the scheduler and config
 DOM-5's trigger needs (without them it is closed and nothing is re-checked).
-DOM-6 onwards is not built and has not had a line-by-line review.**
+DOM-7 onwards is not built and has not had a line-by-line review.**
 
 An organisation claims an email domain. Once the claim is verified, anyone
 signing up with an address in that domain lands in that organisation's billing
@@ -877,6 +878,16 @@ For the self-join path (§6.1) only the token's own verified email is used — t
 the address the user demonstrably controls right now, and it is the one that
 determines which account they land in.
 
+**Gap found building DOM-6: nothing records whether an email is verified.**
+`clients/{identity}/identities/*`, written by register.opteryx, holds `email`,
+`provider`, `account_id` and `created_at` — no `email_verified`. Every address
+there came from an OAuth provider at registration, so `identity_emails` counts
+them all, which errs toward the lock applying. It skips any entry marked
+`email_verified: false`, so the rule above starts working the day register.opteryx
+records the flag. Until then "unverified emails are ignored" is not enforceable,
+in either direction: a guest-allowlist exemption rests on the provider having
+checked the address.
+
 ### 8.6 Races
 
 | Race | Resolution |
@@ -1361,6 +1372,47 @@ ticket can ship early and out of order.
 `normalize_domain`, `identity_emails`. Fully unit-tested (§11.1–11.2), **called
 from nowhere**. The whole point of shipping it alone is that a pure function with
 no call sites is reviewable on its merits and risk-free to land.
+
+**Done**, in `app/domain_claims.py` with `tests/test_domain_claims.py`. What was
+decided while building it, where §6.5 had not:
+
+- **The registry decides; the claim supplies the policy.** One read of
+  `verified_domains/{domain}` answers "locked, and to whom"; the holder's claim is
+  then read for `allow_subdomains`, `guest_allowlist` and `contact_hint`. A
+  registry entry with no enforcing claim behind it still locks (fail closed); one
+  naming no account is `CLAIM_UNAVAILABLE`. The legacy collection-group query is
+  **not** consulted — which is exactly why M4 must follow M2 (§7): before M2, a
+  verified domain with no registry entry is not locked.
+- **Signature:** `check_assignment(db, emails, target_account_id, *,
+  existing_member, override, now)`. `emails` is every address (§8.5), not one.
+  `target_workspace` is dropped — nothing in the decision used it; DOM-7 passes
+  the genesis workspace's billing account as the target.
+  `check_identity_assignment(db, identity, …)` reads the emails itself and turns
+  an unreadable list into `CLAIM_UNAVAILABLE` rather than "no email".
+- **Order with several addresses:** each locked address is found
+  (most specific first); one on its claim's guest list is exempt. Locked to two
+  accounts → `CONFLICTING_CLAIMS` even when the target is one of them, unless a
+  valid override (target matches, not expired) resolves it. Otherwise holder →
+  allow, override → allow, else `DOMAIN_LOCKED`.
+- **Depth:** the walk reads at most five levels. An address deeper than that is
+  refused (`EMAIL_UNUSABLE`) rather than walked part-way, which would leave the
+  parent claim unread and make a long address a way round the lock.
+- **Blocklist** is checked at every level walked and on the address's own domain.
+- **Fail closed** on no email, any unparseable email, and any read failure.
+- **Normalisation** is IDNA2008 with UTS #46 (the `idna` package, now pinned) and
+  NFKC on the whole address. The PATCH route's guest-list normaliser now uses
+  `normalize_email`, as DOM-3 promised.
+- **`denial_body`** gives the §6.5 error body: the domain and the holder's
+  published `contact_hint`, never the holding account. **`audit_assignment`**
+  emits `domain.assignment_blocked` for every denial (with the holder, which the
+  audit stream may see) and `domain.override_used` for an override. A guest-list
+  allow is not audited: the address got onto the list through an audited
+  `domain.policy_changed`, and each use is the ordinary case.
+- **Shared primitives moved** — domain syntax, blocklist, claim statuses and
+  defaults, registry name — from `app/routes/v1/domains.py` into
+  `app/domain_claims.py`, so DOM-8's routes can import the enforcement without a
+  cycle. `domains.py` re-exports the old names.
+- `new_domain_join_member_doc` (§11.2) is DOM-8's, not built here.
 
 **DOM-7 — Enforcement on.** The six call sites, `domain.assignment_blocked`, the
 structured error bodies including `contact_hint`, §11.4's tests, and the invariant

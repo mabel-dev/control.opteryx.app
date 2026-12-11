@@ -15,6 +15,10 @@ dependencies = [
     "fastapi==0.165.2",
     "google-cloud-firestore==2.34.2",
     "google-cloud-secret-manager==2.33.0",
+    # IDNA2008 for domain-claim normalisation (app/domain_claims.py). Already
+    # here through requests; pinned because the lock imports it directly, and
+    # the stdlib's `encodings.idna` is IDNA2003.
+    "idna==3.21",
     "opteryx-shared-services[web,storage,secrets]==0.3.5",
     "opteryx-core==0.10.3",
     "opteryx-catalog[kms]==0.4.197",
