@@ -16,13 +16,19 @@ from fastapi import status
 
 from app import domain_reverification
 from app.auth.deps import require_reverification_caller
+from app.docs import docs_metadata
 from app.core import _get_firestore_client
 from opteryx_shared_services.config import get_config
 
 router = APIRouter(tags=["Domains"])
 
 
-@router.post("/v1/internal/domains/reverify", status_code=status.HTTP_200_OK)
+# Scheduler-only, so it is left out of the public API reference.
+@router.post(
+    "/v1/internal/domains/reverify",
+    status_code=status.HTTP_200_OK,
+    **docs_metadata(public=False),
+)
 def reverify_domains(caller: str = Depends(require_reverification_caller)) -> dict:
     db = _get_firestore_client(database=get_config("CLIENTS_FIRESTORE_DATABASE", "(default)"))
     return domain_reverification.run(db)
