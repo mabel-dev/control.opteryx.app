@@ -1,4 +1,5 @@
-"""Bring every domain claim up to the DOM-3 shape - migration M1.
+"""Bring every domain claim up to the DOM-3 shape and build the DOM-4
+registry - migrations M1 and M2.
 
 docs/design/domain-locking.md §3.1 adds `status`, the policy fields
 (`auto_join`, `default_role`, `allow_subdomains`, `default_workspaces`,
@@ -14,6 +15,10 @@ is present:
   else           auto_join is FALSE, so nothing starts auto-joining because
                  this script ran
 
+Then (M2) it creates `verified_domains/{domain}` for every domain exactly
+one account holds - `status` verified or at_risk - and that has no registry
+document yet. Created with `create()`, so it can never overwrite one.
+
 Idempotent: a second run finds nothing missing and writes nothing.
 
 It REPORTS, and does not fix, what is a decision rather than a gap:
@@ -24,9 +29,19 @@ It REPORTS, and does not fix, what is a decision rather than a gap:
   ID MISMATCH        the document's `domain` field is not its ID. The ID is
                      what every lookup uses.
   SEVERAL VERIFIED   one domain verified by more than one account - possible
-                     under the race §4 describes. M2 (DOM-4) refuses to build
-                     the registry until a human has resolved it; it is listed
-                     here so it is seen early.
+                     under the race §4 describes. NO registry document is
+                     created for it: the script must not pick a winner. A
+                     human resolves it, and the next run registers the one
+                     that is left.
+  REGISTRY DISAGREES the registry names a different account from the one
+                     claim that enforces. Left as it is.
+  REGISTRY ORPHANED  a registry document with no enforcing claim behind it,
+                     so it locks a domain nobody claims. Left as it is; the
+                     claim's account should release or re-verify.
+
+A claim that is reported as STATUS DISAGREES or ID MISMATCH is not registered
+either: the registry is what enforcement will trust, and it should not be
+built from a document someone still has to make a decision about.
 
 Claims live in the CLIENTS database. A local run with no config falls back to
 `(default)`, which holds a stale copy of `billing_accounts`, so the database is
@@ -51,7 +66,10 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from app.core import _get_firestore_client
 from app.idp_policy import DOMAINS_SUBCOLLECTION
 from app.routes.v1.domains import CLAIM_STATUSES
+from app.routes.v1.domains import ENFORCING_STATUSES
+from app.routes.v1.domains import VERIFIED_DOMAINS_COLLECTION
 from app.routes.v1.domains import claim_defaults
+from app.routes.v1.domains import claim_status
 
 DEFAULT_DATABASE = "clients"
 
@@ -87,21 +105,27 @@ def backfill(db, apply: bool) -> int:
     written = current = 0
     disagree: list[tuple[str, str, str, bool]] = []
     mismatched: list[tuple[str, str, str]] = []
-    verified_by: dict[str, list[str]] = defaultdict(list)
+    # domain -> [(account_id, claim data)] for every claim that enforces,
+    # judged as it will read once M1's fields are in place.
+    enforcing: dict[str, list[tuple[str, dict]]] = defaultdict(list)
+    # Domains with a claim nobody should register until a human has looked.
+    unsettled: set[str] = set()
 
     for snap in db.collection_group(DOMAINS_SUBCOLLECTION).stream():
         parent = snap.reference.parent.parent
         account_id = parent.id if parent else "?"
         data = snap.to_dict() or {}
+        missing = missing_fields(data)
 
         if data.get("domain") != snap.id:
             mismatched.append((account_id, snap.id, str(data.get("domain"))))
+            unsettled.add(snap.id)
         if status_disagrees(data):
             disagree.append((account_id, snap.id, data.get("status"), bool(data.get("verified"))))
-        if data.get("verified") and data.get("status") != "revoked":
-            verified_by[snap.id].append(account_id)
+            unsettled.add(snap.id)
+        if claim_status({**data, **missing}) in ENFORCING_STATUSES:
+            enforcing[snap.id].append((account_id, data))
 
-        missing = missing_fields(data)
         if not missing:
             current += 1
             continue
@@ -116,12 +140,42 @@ def backfill(db, apply: bool) -> int:
             snap.reference.update(missing)
         written += 1
 
-    several = {domain: accounts for domain, accounts in verified_by.items() if len(accounts) > 1}
+    # --- M2: the registry ------------------------------------------------
+    registry = {
+        snap.id: (snap.to_dict() or {}).get("account_id")
+        for snap in db.collection(VERIFIED_DOMAINS_COLLECTION).stream()
+    }
+    several = {
+        domain: sorted(account for account, _ in claims)
+        for domain, claims in enforcing.items()
+        if len(claims) > 1
+    }
+    registered = 0
+    registry_disagrees: list[tuple[str, str, str]] = []
+    for domain, claims in sorted(enforcing.items()):
+        if domain in several or domain in unsettled:
+            continue
+        account_id, data = claims[0]
+        if domain in registry:
+            if registry[domain] != account_id:
+                registry_disagrees.append((domain, str(registry[domain]), account_id))
+            continue
+        print(f"  {'REGISTERED' if apply else 'WOULD REGISTER'} {domain} -> {account_id}")
+        if apply:
+            db.collection(VERIFIED_DOMAINS_COLLECTION).document(domain).create(
+                {"account_id": account_id, "domain": domain, "verified_at": data.get("verified_at")}
+            )
+        registered += 1
+    orphaned = sorted(
+        (domain, str(holder)) for domain, holder in registry.items() if domain not in enforcing
+    )
 
     print(
         f"\n{written} {'updated' if apply else 'to update'}, {current} already current, "
+        f"{registered} {'registered' if apply else 'to register'}; "
         f"{len(disagree)} status disagreement(s), {len(mismatched)} id mismatch(es), "
-        f"{len(several)} domain(s) verified more than once"
+        f"{len(several)} domain(s) verified more than once, "
+        f"{len(registry_disagrees)} registry disagreement(s), {len(orphaned)} orphaned"
     )
     if disagree:
         print("\nSTATUS DISAGREES (enforcement reads `status`; decide which is right):")
@@ -132,10 +186,19 @@ def backfill(db, apply: bool) -> int:
         for account_id, doc_id, field in mismatched:
             print(f"  {account_id}/{doc_id}: domain field is {field!r}")
     if several:
-        print("\nSEVERAL VERIFIED (M2 will refuse to build the registry until resolved):")
+        print("\nSEVERAL VERIFIED (not registered; a human must pick, the script will not):")
         for domain, accounts in sorted(several.items()):
-            print(f"  {domain}: {', '.join(sorted(accounts))}")
-    return 1 if (disagree or mismatched or several) else 0
+            print(f"  {domain}: {', '.join(accounts)}")
+    if registry_disagrees:
+        print("\nREGISTRY DISAGREES (registry left as it is):")
+        for domain, holder, claimant in registry_disagrees:
+            print(f"  {domain}: registry says {holder!r}, the enforcing claim is {claimant!r}")
+    if orphaned:
+        print("\nREGISTRY ORPHANED (locks a domain no enforcing claim backs):")
+        for domain, holder in orphaned:
+            print(f"  {domain} -> {holder}")
+    problems = disagree or mismatched or several or registry_disagrees or orphaned
+    return 1 if problems else 0
 
 
 def main() -> int:

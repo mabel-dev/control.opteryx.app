@@ -176,3 +176,114 @@ def test_the_database_defaults_to_clients(monkeypatch):
 
     assert script.main() == 0
     assert opened == ["clients"]
+
+
+# ---------------------------------------------------------------------------
+# M2: the registry (DOM-4)
+# ---------------------------------------------------------------------------
+
+REGISTRY = "verified_domains/customer.com"
+
+
+def _registered(db):
+    return {p: d for p, d in db._store.items() if p.startswith("verified_domains/")}
+
+
+@pytest.mark.parametrize(
+    "doc",
+    [
+        pytest.param(_legacy("customer.com", True), id="legacy-verified"),
+        pytest.param({**_legacy("customer.com", True), "status": "at_risk"}, id="at_risk"),
+    ],
+)
+def test_a_domain_one_account_holds_is_registered(doc):
+    db = _seeded(("acct1", "customer.com", doc))
+
+    assert script.backfill(db, apply=True) == 0
+    assert db._store[REGISTRY] == {
+        "account_id": "acct1",
+        "domain": "customer.com",
+        "verified_at": 1_700_000_000,
+    }
+
+
+@pytest.mark.parametrize(
+    "doc",
+    [
+        pytest.param(_legacy("customer.com", False), id="legacy-pending"),
+        pytest.param({**_legacy("customer.com", True), "status": "revoked"}, id="revoked"),
+    ],
+)
+def test_a_claim_that_does_not_enforce_is_not_registered(doc):
+    db = _seeded(("acct1", "customer.com", doc))
+    assert script.backfill(db, apply=True) == 0
+    assert _registered(db) == {}
+
+
+def test_a_dry_run_registers_nothing(capsys):
+    db = _seeded(("acct1", "customer.com", _legacy("customer.com", True)))
+    script.backfill(db, apply=False)
+    assert _registered(db) == {}
+    assert "WOULD REGISTER customer.com -> acct1" in capsys.readouterr().out
+
+
+def test_a_domain_verified_twice_is_not_registered_for_either():
+    """§7 M2: the script must not pick a winner."""
+    db = _seeded(
+        ("acct1", "customer.com", _legacy("customer.com", True)),
+        ("acct2", "customer.com", {**_legacy("customer.com", True), "status": "at_risk"}),
+        ("acct3", "example.org", _legacy("example.org", True)),
+    )
+    assert script.backfill(db, apply=True) == 1
+    assert REGISTRY not in db._store
+    assert db._store["verified_domains/example.org"]["account_id"] == "acct3"
+
+
+@pytest.mark.parametrize(
+    "doc",
+    [
+        pytest.param(
+            {**_legacy("customer.com", False), "status": "verified"}, id="status-disagrees"
+        ),
+        pytest.param(_legacy("Customer.com", True), id="id-mismatch"),
+    ],
+)
+def test_a_claim_awaiting_a_decision_is_not_registered(doc):
+    db = _seeded(("acct1", "customer.com", doc))
+    assert script.backfill(db, apply=True) == 1
+    assert _registered(db) == {}
+
+
+def test_a_registry_document_that_agrees_is_left_alone():
+    db = _seeded(("acct1", "customer.com", _legacy("customer.com", True)))
+    db.seed(REGISTRY, {"account_id": "acct1", "domain": "customer.com", "verified_at": 5})
+    version = db._store.version(REGISTRY)
+
+    assert script.backfill(db, apply=True) == 0
+    assert db._store.version(REGISTRY) == version
+
+
+def test_a_registry_document_naming_someone_else_is_reported_not_changed(capsys):
+    db = _seeded(("acct1", "customer.com", _legacy("customer.com", True)))
+    db.seed(REGISTRY, {"account_id": "acct9", "domain": "customer.com", "verified_at": 5})
+
+    assert script.backfill(db, apply=True) == 1
+    assert db._store[REGISTRY]["account_id"] == "acct9"
+    assert "REGISTRY DISAGREES" in capsys.readouterr().out
+
+
+def test_a_registry_document_with_no_enforcing_claim_is_reported(capsys):
+    db = _seeded(("acct1", "customer.com", _legacy("customer.com", False)))
+    db.seed(REGISTRY, {"account_id": "acct1", "domain": "customer.com", "verified_at": 5})
+
+    assert script.backfill(db, apply=True) == 1
+    assert REGISTRY in db._store
+    assert "REGISTRY ORPHANED" in capsys.readouterr().out
+
+
+def test_registering_is_idempotent():
+    db = _seeded(("acct1", "customer.com", _legacy("customer.com", True)))
+    assert script.backfill(db, apply=True) == 0
+    version = db._store.version(REGISTRY)
+    assert script.backfill(db, apply=True) == 0
+    assert db._store.version(REGISTRY) == version

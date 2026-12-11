@@ -1,10 +1,11 @@
 # Email-domain auto-registration and domain locking — design
 
 **Status: the six open questions were reviewed and decided on 2026-12-10 — see
-§13. DOM-1 and DOM-2 (test-only) and DOM-3 (schema, policy route, backfill) are
-built. DOM-3 changes no sign-up or membership behaviour — nothing reads the policy
-yet — but its backfill (M1) has not been run against production. DOM-4 onwards is
-not built and has not had a line-by-line review.**
+§13. DOM-1 and DOM-2 (test-only), DOM-3 (schema, policy route) and DOM-4
+(registry, transactional verify) are built. Neither changes sign-up or membership
+behaviour — nothing enforces yet — but the backfill that carries M1 and M2 has not
+been run against production. DOM-5 onwards is not built and has not had a
+line-by-line review.**
 
 An organisation claims an email domain. Once the claim is verified, anyone
 signing up with an address in that domain lands in that organisation's billing
@@ -244,9 +245,13 @@ its removal.
 ```
 
 One document per verified domain, the domain as the document ID, in the
-`(default)` database alongside `billing_accounts`. Created by a transactional
-create-if-absent during verification and deleted on revocation. Nothing else
-writes it.
+**`clients`** database (`CLIENTS_FIRESTORE_DATABASE`) alongside `billing_accounts`.
+An earlier draft said `(default)`; that is where a stale copy of
+`billing_accounts` lives, not the live one, and §4's transaction has to write the
+registry and the claim together, which Firestore cannot do across databases.
+Created by a transactional create-if-absent during verification and deleted on
+release (or revocation). The backfill (M2) creates it for claims verified before
+it existed. Nothing else writes it.
 
 Its entire purpose is uniqueness. Firestore has no unique constraints and no
 cross-document validation, so "only one verified claim per domain" can only be
@@ -320,6 +325,13 @@ Both writes in one transaction. The loser of a race sees the document and gets a
 `_find_verified_holder`'s collection-group query stays, but demoted to
 reconciliation: a periodic job (DOM-5) compares it against `verified_domains` and
 reports divergence. It is no longer on the decision path for verification.
+
+**As built (DOM-4), not yet.** Until M2 has run, a domain verified before the
+registry existed has no registry document, and the registry alone would answer
+"nobody holds it". So the early check (`_current_holder`, before DNS) asks the
+registry and *then* the old query, and either failing is a 504. The transaction is
+still what makes the decision stick. Taking the query off the request path is for
+after M2's report comes back clean — DOM-5, with the reconciliation job.
 
 **The test double now supports transactions (DOM-2, done).** It did not, and an
 earlier draft of this section said the parity test already held the double's
@@ -690,6 +702,11 @@ resolves that; the script must not pick a winner.
 
 **M3 — verification becomes transactional.** `verify_domain` moves to the §4
 transaction. From here, uniqueness is an invariant.
+
+M2 and M3 shipped together, in DOM-4, so M3 is live before M2 has run. That is
+safe because verify keeps the old query as a fallback (§4): a legacy verified
+claim with no registry document still blocks a second account. Run the backfill
+once the deploy is out.
 
 **M4 — enforcement on.** `check_assignment` is wired into the six call sites.
 This is the only step with user-visible behaviour change, and it is a single
@@ -1100,6 +1117,11 @@ already in place (§4); the concurrent case is written with
   `verified_domains/{domain}` holds the winner.
 - Registry and claim land together: a transaction aborted partway leaves neither.
 
+**Done**, in `tests/test_domains_endpoints.py`'s DOM-4 section, through the real
+route rather than a sketch — plus the stale-read case that only `create` can
+stop, release freeing the registry (and never another account's), the
+double-click, and the contention errors.
+
 ### 11.7 Re-verification — DOM-5
 
 - Record present → `last_checked_at` updated, failures reset.
@@ -1232,6 +1254,37 @@ already happened, and blocks M2.
 `verify_domain` moved to the §4 transaction, `_find_verified_holder` demoted to
 reconciliation, backfill extended to populate the registry (and to refuse a
 pre-existing duplicate). Migrations M2–M3. Needs DOM-2 to be testable.
+
+**Done**, except running the backfill. What was decided while building it:
+
+- **The registry is in `clients`**, not `(default)` (§3.2).
+- **The old query stays as a fallback** on claim and verify until M2 has run
+  clean (§4, §7).
+- **Verify's transaction** reads the registry and the claim, refuses if another
+  account holds the domain, `create`s the registry document and updates the
+  claim. A claim already verified by the time the transaction reads it — a
+  double-click — writes and audits nothing more. A claim released mid-flight is a
+  404 and leaves no registry document.
+- **Errors.** `AlreadyExists` at commit (a stale read) is re-checked: another
+  holder is the usual 409, anything else 503 `contended`. Retries running out is
+  503 `contended`. Any other `ValueError` is let through as the bug it is.
+- **Release is transactional too.** It deletes the registry document with the
+  claim when this account holds it, and never when another account does, so
+  releasing a *pending* claim cannot free someone else's domain. A registry
+  document of this account's with no claim behind it is released as well;
+  otherwise it would be a lock with no way out (§8.3's reasoning).
+- **Backfill (M2)** registers every domain exactly one account holds as
+  `verified` or `at_risk`, with `create()`. It registers nothing for a domain
+  held twice, or one whose claim is reported as STATUS DISAGREES or ID MISMATCH,
+  and it reports, without changing, a registry document naming a different
+  account (REGISTRY DISAGREES) or backed by no enforcing claim (REGISTRY
+  ORPHANED). Any of those exits 1.
+
+**Not assigned to any ticket:** §6.4 and §10's change of `DELETE` from a hard
+delete to a *revoke* for verified claims (document kept, `status: "revoked"`,
+`revoked_at`/`revoked_by`, `domain.revoked`). DOM-4's release still hard-deletes,
+now with the registry document. It needs an owner before DOM-7, because once
+enforcement is on, the audit trail of who held a domain is worth keeping.
 
 **DOM-5 — Re-verification.** The scheduled check, `at_risk`/grace/disable
 transitions, the lock-keeps/auto-join-suspends split (§5), admin notifications via

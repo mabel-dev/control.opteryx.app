@@ -1263,3 +1263,308 @@ def test_a_claim_released_mid_patch_is_404_not_500(db, admin, audit_events, monk
     assert r.status_code == 404
     assert path not in db._store
     assert audit_events == []
+
+
+# ---------------------------------------------------------------------------
+# DOM-4: the registry and the transactional verify (§3.2, §4, §11.6)
+# ---------------------------------------------------------------------------
+
+REGISTRY = "verified_domains/customer.com"
+
+
+def _two_claimants(db, verified_first=False):
+    """acct1 (alice) and acct2 (bob) both claiming customer.com."""
+    for account, admin_ in (("acct1", "alice"), ("acct2", "bob")):
+        _seed_account(db, account)
+        _seed_member(db, account, admin_)
+    _seed_policy_claim(
+        db, "acct1", "customer.com", status_="verified" if verified_first else "pending"
+    )
+    _seed_policy_claim(db, "acct2", "customer.com", status_="pending")
+
+
+def _verify_as(as_caller, identity, account):
+    as_caller(identity)
+    return client.post(f"/v1/accounts/{account}/domains/customer.com/verify")
+
+
+def test_verify_takes_the_registry_document(db, as_caller, dns):
+    _two_claimants(db)
+    dns.records = [_token("acct1", "customer.com")]
+
+    assert _verify_as(as_caller, "alice", "acct1").status_code == 200
+    claim = _stored_claim(db, "acct1", "customer.com")
+    assert db._store[REGISTRY] == {
+        "account_id": "acct1",
+        "domain": "customer.com",
+        "verified_at": claim["verified_at"],
+    }
+
+
+def test_a_second_account_is_refused_once_the_first_has_verified(db, as_caller, dns):
+    _two_claimants(db)
+    dns.records = [_token("acct1", "customer.com"), _token("acct2", "customer.com")]
+    assert _verify_as(as_caller, "alice", "acct1").status_code == 200
+    dns.calls.clear()
+
+    r = _verify_as(as_caller, "bob", "acct2")
+    assert r.status_code == 409
+    assert dns.calls == []
+    assert db._store[REGISTRY]["account_id"] == "acct1"
+    assert _stored_claim(db, "acct2", "customer.com")["status"] == "pending"
+
+
+@pytest.mark.parametrize("route", ["claim", "verify"])
+def test_the_registry_alone_is_enough_to_refuse(db, as_caller, dns, route):
+    """A registry document with no verified claim the old query could find - the
+    registry is consulted, not just the query."""
+    _seed_account(db, "acct2")
+    _seed_member(db, "acct2", "bob")
+    if route == "verify":
+        _seed_policy_claim(db, "acct2", "customer.com", status_="pending")
+    db.seed(REGISTRY, {"account_id": "acct1", "domain": "customer.com", "verified_at": 1})
+    dns.records = [_token("acct2", "customer.com")]
+    as_caller("bob")
+
+    if route == "claim":
+        r = client.post("/v1/accounts/acct2/domains", json={"domain": "customer.com"})
+    else:
+        r = client.post("/v1/accounts/acct2/domains/customer.com/verify")
+    assert r.status_code == 409
+    assert dns.calls == []
+
+
+def test_an_unreadable_registry_refuses_rather_than_allows(db, as_caller, dns, monkeypatch):
+    _two_claimants(db)
+    dns.records = [_token("acct2", "customer.com")]
+    real_collection = db.collection
+
+    def _registry_down(name):
+        if name == "verified_domains":
+            raise RuntimeError("deadline exceeded")
+        return real_collection(name)
+
+    monkeypatch.setattr(db, "collection", _registry_down)
+    assert _verify_as(as_caller, "bob", "acct2").status_code == 504
+    assert dns.calls == []
+
+
+def test_a_verification_that_lands_mid_flight_wins_and_the_other_is_refused(
+    db, as_caller, dns, audit_events
+):
+    """§4's race through the real route. acct1 passes the early check and DNS;
+    acct2's whole verification commits between acct1's transaction reading the
+    registry (empty) and committing. acct1's commit aborts, the decorator re-runs
+    it, it sees acct2, and it is refused. Exactly one holder."""
+    _two_claimants(db)
+    dns.records = [_token("acct1", "customer.com")]
+    acct2_updates = {
+        "status": "verified",
+        "verified": True,
+        "verified_at": 1_800_000_000,
+        "last_checked_at": 1_800_000_000,
+        "check_failures": 0,
+    }
+    db.interleave(
+        lambda: domains_routes._commit_verification(
+            db.transaction(), db, "acct2", "customer.com", acct2_updates
+        )
+    )
+
+    r = _verify_as(as_caller, "alice", "acct1")
+    assert r.status_code == 409
+    assert db._store[REGISTRY]["account_id"] == "acct2"
+    assert _stored_claim(db, "acct1", "customer.com")["status"] == "pending"
+    assert _stored_claim(db, "acct1", "customer.com")["verified"] is False
+    assert _stored_claim(db, "acct2", "customer.com")["status"] == "verified"
+    # acct1's first attempt, acct2's, acct1's retry.
+    assert db.transaction_attempts == 3
+    assert audit_events == []
+
+
+def test_a_claim_released_mid_verification_leaves_no_registry_document(db, as_caller, dns):
+    """Registry and claim land together or not at all (§11.6)."""
+    _two_claimants(db)
+    dns.records = [_token("acct1", "customer.com")]
+    db.interleave(lambda: db._store.pop("billing_accounts/acct1/domains/customer.com"))
+
+    r = _verify_as(as_caller, "alice", "acct1")
+    assert r.status_code == 404
+    assert REGISTRY not in db._store
+    assert _stored_claim(db, "acct1", "customer.com") is None
+
+
+def test_a_double_click_verifies_and_audits_once(db, as_caller, dns, audit_events):
+    """The same account's own verification lands mid-flight. The retry finds the
+    claim already verified and its own registry document: nothing more to write,
+    nothing more to audit."""
+    _two_claimants(db)
+    dns.records = [_token("acct1", "customer.com")]
+    first = {
+        "status": "verified",
+        "verified": True,
+        "verified_at": 1_800_000_000,
+        "last_checked_at": 1_800_000_000,
+        "check_failures": 0,
+    }
+    db.interleave(
+        lambda: domains_routes._commit_verification(
+            db.transaction(), db, "acct1", "customer.com", first
+        )
+    )
+
+    r = _verify_as(as_caller, "alice", "acct1")
+    assert r.status_code == 200
+    assert r.json()["verified_at"] == 1_800_000_000
+    assert _stored_claim(db, "acct1", "customer.com")["verified_at"] == 1_800_000_000
+    assert audit_events == []
+
+
+def test_a_registry_document_already_ours_is_kept_and_the_claim_verified(db, as_caller, dns):
+    """E.g. a claim the backfill registered but whose status was then reset by
+    hand. Verify completes the claim and does not try to create the document
+    again (which would fail the commit)."""
+    _two_claimants(db)
+    db.seed(REGISTRY, {"account_id": "acct1", "domain": "customer.com", "verified_at": 1})
+    dns.records = [_token("acct1", "customer.com")]
+
+    assert _verify_as(as_caller, "alice", "acct1").status_code == 200
+    assert _stored_claim(db, "acct1", "customer.com")["status"] == "verified"
+    assert db._store[REGISTRY]["verified_at"] == 1
+
+
+@pytest.mark.parametrize("holder,code", [("acct2", 409), ("acct1", 503), (None, 503)])
+def test_a_registry_document_created_under_a_stale_read_is_handled(
+    db, as_caller, dns, monkeypatch, holder, code
+):
+    """`create` refusing at commit: whoever made the document holds the domain.
+    Somebody else is the ordinary 409; us, or nobody by now, is a retry."""
+    _two_claimants(db)
+    dns.records = [_token("acct1", "customer.com")]
+    if holder:
+        db.seed(REGISTRY, {"account_id": holder, "domain": "customer.com", "verified_at": 1})
+    real_holder = domains_routes._current_holder
+    calls = []
+
+    def _first_says_nobody(db_, domain):
+        calls.append(domain)
+        return None if len(calls) == 1 else real_holder(db_, domain)
+
+    def _already_exists(*a, **k):
+        raise domains_routes.AlreadyExists("verified_domains/customer.com")
+
+    monkeypatch.setattr(domains_routes, "_current_holder", _first_says_nobody)
+    monkeypatch.setattr(domains_routes, "_commit_verification", _already_exists)
+    assert _verify_as(as_caller, "alice", "acct1").status_code == code
+
+
+def test_contention_that_outlasts_the_retries_is_a_503(db, as_caller, dns, monkeypatch):
+    _two_claimants(db)
+    dns.records = [_token("acct1", "customer.com")]
+
+    def _exhausted(*a, **k):
+        try:
+            raise domains_routes.Aborted("contention")
+        except domains_routes.Aborted as exc:
+            raise ValueError("Failed to commit transaction in 5 attempts.") from exc
+
+    monkeypatch.setattr(domains_routes, "_commit_verification", _exhausted)
+    r = _verify_as(as_caller, "alice", "acct1")
+    assert r.status_code == 503
+    assert r.json()["detail"]["error"] == "contended"
+
+
+def test_any_other_value_error_is_not_passed_off_as_contention(db, as_caller, dns, monkeypatch):
+    _two_claimants(db)
+    dns.records = [_token("acct1", "customer.com")]
+
+    def _bug(*a, **k):
+        raise ValueError("a programming error")
+
+    monkeypatch.setattr(domains_routes, "_commit_verification", _bug)
+    as_caller("alice")
+    with pytest.raises(ValueError, match="a programming error"):
+        client.post("/v1/accounts/acct1/domains/customer.com/verify")
+
+
+def test_releasing_a_verified_domain_deletes_its_registry_document(db, as_caller, dns):
+    """Otherwise a released domain stays locked to an account that no longer
+    claims it - and nobody else could ever verify it."""
+    _two_claimants(db)
+    dns.records = [_token("acct1", "customer.com"), _token("acct2", "customer.com")]
+    assert _verify_as(as_caller, "alice", "acct1").status_code == 200
+
+    assert client.delete("/v1/accounts/acct1/domains/customer.com").status_code == 200
+    assert REGISTRY not in db._store
+    assert _verify_as(as_caller, "bob", "acct2").status_code == 200
+    assert db._store[REGISTRY]["account_id"] == "acct2"
+
+
+def test_releasing_a_pending_claim_never_frees_another_accounts_domain(db, as_caller):
+    _two_claimants(db, verified_first=True)
+    db.seed(REGISTRY, {"account_id": "acct1", "domain": "customer.com", "verified_at": 1})
+    as_caller("bob")
+
+    assert client.delete("/v1/accounts/acct2/domains/customer.com").status_code == 200
+    assert _stored_claim(db, "acct2", "customer.com") is None
+    assert db._store[REGISTRY]["account_id"] == "acct1"
+
+
+def test_a_claim_released_concurrently_is_404_and_frees_nothing_of_anyone_elses(db, as_caller):
+    """acct2's pending claim disappears mid-release. The retry finds nothing of
+    acct2's to delete; acct1's registry document is untouched."""
+    _two_claimants(db, verified_first=True)
+    db.seed(REGISTRY, {"account_id": "acct1", "domain": "customer.com", "verified_at": 1})
+    db.interleave(lambda: db._store.pop("billing_accounts/acct2/domains/customer.com"))
+    as_caller("bob")
+
+    r = client.delete("/v1/accounts/acct2/domains/customer.com")
+    assert r.status_code == 404
+    assert db._store[REGISTRY]["account_id"] == "acct1"
+
+
+def test_an_orphaned_registry_document_of_our_own_can_be_released(db, as_caller):
+    """The claim is gone but the registry still names this account: a lock with
+    no claim behind it. Release clears it rather than answering 404 forever."""
+    _seed_account(db)
+    _seed_member(db, "acct1", "alice")
+    db.seed(REGISTRY, {"account_id": "acct1", "domain": "customer.com", "verified_at": 1})
+    as_caller("alice")
+
+    assert client.delete("/v1/accounts/acct1/domains/customer.com").status_code == 200
+    assert REGISTRY not in db._store
+
+
+def test_release_contention_that_outlasts_the_retries_is_a_503(db, as_caller, monkeypatch):
+    _two_claimants(db, verified_first=True)
+
+    def _exhausted(*a, **k):
+        try:
+            raise domains_routes.Aborted("contention")
+        except domains_routes.Aborted as exc:
+            raise ValueError("Failed to commit transaction in 5 attempts.") from exc
+
+    monkeypatch.setattr(domains_routes, "_commit_release", _exhausted)
+    as_caller("alice")
+    assert client.delete("/v1/accounts/acct1/domains/customer.com").status_code == 503
+    assert _stored_claim(db, "acct1", "customer.com") is not None
+
+
+def test_a_stale_read_still_cannot_overwrite_another_holder(db, as_caller, dns):
+    """§4's belt and braces. acct2's registry document appears after acct1's
+    transaction read the registry as empty, in a way the read-tracking does
+    not see (`dict.__setitem__` skips the double's version counter: the
+    stand-in for a read Firestore failed to protect). Only `create` stands
+    between acct1 and overwriting acct2 - and it refuses, so acct1 is refused."""
+    _two_claimants(db)
+    dns.records = [_token("acct1", "customer.com")]
+    db.interleave(
+        lambda: dict.__setitem__(
+            db._store, REGISTRY, {"account_id": "acct2", "domain": "customer.com", "verified_at": 1}
+        )
+    )
+
+    r = _verify_as(as_caller, "alice", "acct1")
+    assert r.status_code == 409
+    assert db._store[REGISTRY]["account_id"] == "acct2"
+    assert _stored_claim(db, "acct1", "customer.com")["status"] == "pending"

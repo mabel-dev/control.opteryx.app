@@ -39,7 +39,10 @@ from fastapi import APIRouter
 from fastapi import Depends
 from fastapi import HTTPException
 from fastapi import status
+from google.api_core.exceptions import Aborted
+from google.api_core.exceptions import AlreadyExists
 from google.api_core.exceptions import NotFound
+from google.cloud import firestore
 from pydantic import BaseModel
 from pydantic import ConfigDict
 from pydantic import StrictBool
@@ -60,6 +63,17 @@ logger = get_logger()
 router = APIRouter(tags=["Domains"])
 
 TXT_RECORD_PREFIX = "opteryx-domain-verification"
+
+# `verified_domains/{domain}` -> `{account_id, domain, verified_at}`: one
+# document per domain that some account holds verified (domain-locking.md
+# §3.2, §4). Firestore has no unique constraint, so "one holder per domain" is
+# held by making the domain a document ID and creating it inside the same
+# transaction that marks the claim verified.
+#
+# It lives in the CLIENTS database, beside the claims it indexes: a Firestore
+# transaction cannot span databases, and §4 needs the registry document and
+# the claim written in one.
+VERIFIED_DOMAINS_COLLECTION = "verified_domains"
 
 # Rejects the obvious nonsense (schemes, paths, ports, bare TLDs) without
 # pretending to be a full public-suffix implementation. The DNS lookup is the
@@ -267,6 +281,132 @@ def _domains_collection(db, account_id: str):
     return _account_ref(db, account_id).collection(DOMAINS_SUBCOLLECTION)
 
 
+def _registry_ref(db, domain: str):
+    return db.collection(VERIFIED_DOMAINS_COLLECTION).document(domain)
+
+
+def _held_by_another(domain: str) -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_409_CONFLICT,
+        detail="this domain is already verified by another account",
+    )
+
+
+def _current_holder(db, domain: str) -> Optional[str]:
+    """The account holding `domain` verified, if any - asked of the registry
+    first, then of the collection-group query that predates it.
+
+    The query stays on this path until the M2 backfill has been run and its
+    report is clean (domain-locking.md §7). Until then a domain verified before
+    the registry existed has no registry document, and the registry alone would
+    answer "nobody" for it. Both are read by the caller BEFORE any DNS lookup or
+    transaction, so they decide the early 409; the transaction in
+    `_commit_verification` is what makes the decision stick.
+
+    Either read failing is a 504, never a "nobody": failing open here is two
+    accounts verifying one domain.
+    """
+    try:
+        snap = _registry_ref(db, domain).get()
+    except Exception as exc:
+        logger.error(f"_current_holder: registry read failed for domain={domain}: {exc}")
+        raise HTTPException(
+            status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+            detail="dependent service unavailable: firestore",
+        ) from exc
+    if snap.exists:
+        return (snap.to_dict() or {}).get("account_id")
+    return _find_verified_holder(db, domain)
+
+
+@firestore.transactional
+def _commit_verification(transaction, db, account_id: str, domain: str, updates: dict) -> dict:
+    """§4: take `verified_domains/{domain}` and mark the claim verified, as one.
+
+    Re-run by the decorator if anything it read moved before it committed, so a
+    competing verification that lands mid-flight is SEEN on the retry and
+    answered with a 409, rather than overwritten.
+
+    Returns `{"claim": <claim data>, "written": bool}`. `written` is False when
+    the claim was already enforcing by the time the transaction read it - a
+    double-click - so the caller does not audit a second verification.
+    """
+    registry_ref = _registry_ref(db, domain)
+    claim_ref = _domains_collection(db, account_id).document(domain)
+    # Every read before any write: Firestore refuses a read after a write in a
+    # transaction. `ref.get(transaction=)` is the eager read; `transaction.get`
+    # would hand back a generator.
+    held = registry_ref.get(transaction=transaction)
+    claim = claim_ref.get(transaction=transaction)
+
+    if held.exists and (held.to_dict() or {}).get("account_id") != account_id:
+        raise _held_by_another(domain)
+    if not claim.exists:
+        # Released between the DNS check and now.
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="domain has not been claimed"
+        )
+    data = claim.to_dict() or {}
+    if held.exists and claim_status(data) in ENFORCING_STATUSES:
+        return {"claim": data, "written": False}
+
+    if not held.exists:
+        # `create`, not `set`: if the read above is somehow stale, the commit
+        # fails with AlreadyExists instead of overwriting another holder.
+        transaction.create(
+            registry_ref,
+            {"account_id": account_id, "domain": domain, "verified_at": updates["verified_at"]},
+        )
+    transaction.update(claim_ref, updates)
+    return {"claim": {**data, **updates}, "written": True}
+
+
+@firestore.transactional
+def _commit_release(transaction, db, account_id: str, domain: str) -> bool:
+    """Delete the claim and, if this account holds it, the registry document -
+    as one. False if there was neither to delete.
+
+    Without the registry delete a released domain would stay locked to an
+    account that no longer claims it, with nothing anyone could do through the
+    API. The ownership check matters just as much the other way: releasing a
+    merely *pending* claim must never free another account's verified domain.
+
+    A registry document of this account's with no claim behind it (only
+    reachable through inconsistent data - the backfill reports it as
+    ORPHANED) is released too, for the same reason §8.3 took the blocklist off
+    this path: otherwise it is a lock with no way out through the API.
+    """
+    registry_ref = _registry_ref(db, domain)
+    claim_ref = _domains_collection(db, account_id).document(domain)
+    claim = claim_ref.get(transaction=transaction)
+    held = registry_ref.get(transaction=transaction)
+    ours = held.exists and (held.to_dict() or {}).get("account_id") == account_id
+    if not claim.exists and not ours:
+        return False
+    if claim.exists:
+        transaction.delete(claim_ref)
+    if ours:
+        transaction.delete(registry_ref)
+    return True
+
+
+def _contended() -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        detail={
+            "error": "contended",
+            "message": "this domain was being changed by another request at the same time; retry",
+        },
+    )
+
+
+def _is_exhausted_retries(exc: ValueError) -> bool:
+    """The transactional decorator gives up after `max_attempts` aborts by
+    raising ValueError from the last `Aborted`. Any other ValueError is a bug
+    and must not be dressed up as contention."""
+    return isinstance(exc.__cause__, Aborted)
+
+
 def _get_account_or_404(db, account_id: str) -> dict:
     snap = _account_ref(db, account_id).get()
     if not snap.exists:
@@ -469,12 +609,9 @@ def claim_domain(
     if existing_snap.exists:
         return _domain_out(domain, existing_snap.to_dict() or {}, account_id)
 
-    holder = _find_verified_holder(db, domain)
+    holder = _current_holder(db, domain)
     if holder and holder != account_id:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="this domain is already verified by another account",
-        )
+        raise _held_by_another(domain)
 
     doc = {
         "domain": domain,
@@ -528,12 +665,11 @@ def verify_domain(
     if data.get("verified"):
         return _domain_out(domain, data, account_id)
 
-    holder = _find_verified_holder(db, domain)
+    # Early, and outside the transaction, so a domain already held elsewhere is
+    # refused before DNS is asked anything - even a valid record cannot pass.
+    holder = _current_holder(db, domain)
     if holder and holder != account_id:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="this domain is already verified by another account",
-        )
+        raise _held_by_another(domain)
 
     expected = _verification_token(account_id, domain)
     try:
@@ -580,17 +716,31 @@ def verify_domain(
         "last_checked_at": now,
         "check_failures": 0,
     }
-    ref.update(updates)
-    logger.audit(
-        {
-            "event": "domain.verified",
-            "actor": identity,
-            "account_id": account_id,
-            "domain": domain,
-            "timestamp": int(time.time()),
-        }
-    )
-    return _domain_out(domain, {**data, **updates}, account_id)
+    try:
+        result = _commit_verification(db.transaction(), db, account_id, domain, updates)
+    except AlreadyExists as exc:
+        # The registry document appeared after the transaction read it as
+        # absent. Whoever made it holds the domain; if that is somebody else,
+        # this is the same 409 the read would have given.
+        holder = _current_holder(db, domain)
+        if holder and holder != account_id:
+            raise _held_by_another(domain) from exc
+        raise _contended() from exc
+    except ValueError as exc:
+        if _is_exhausted_retries(exc):
+            raise _contended() from exc
+        raise
+    if result["written"]:
+        logger.audit(
+            {
+                "event": "domain.verified",
+                "actor": identity,
+                "account_id": account_id,
+                "domain": domain,
+                "timestamp": int(time.time()),
+            }
+        )
+    return _domain_out(domain, result["claim"], account_id)
 
 
 @router.patch("/v1/accounts/{account_id}/domains/{domain}", status_code=status.HTTP_200_OK)
@@ -689,10 +839,14 @@ def release_domain(
     _get_account_or_404(db, account_id)
     _require_billing_admin(db, account_id, identity)
 
-    ref = _domains_collection(db, account_id).document(domain)
-    if not ref.get().exists:
+    try:
+        released = _commit_release(db.transaction(), db, account_id, domain)
+    except ValueError as exc:
+        if _is_exhausted_retries(exc):
+            raise _contended() from exc
+        raise
+    if not released:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="domain not found")
-    ref.delete()
     logger.audit(
         {
             "event": "domain.released",
@@ -707,6 +861,12 @@ def release_domain(
 
 def _find_verified_holder(db, domain: str) -> Optional[str]:
     """Return the account id that has verified `domain`, if any.
+
+    No longer the decision on its own: `_current_holder` asks the registry
+    first and falls back to this only for domains verified before the registry
+    existed. Once M2 has run clean this leaves the request path and becomes
+    DOM-5's reconciliation check - comparing the two and reporting where they
+    disagree (domain-locking.md §4).
 
     A collection-group query across every account's `domains` subcollection,
     the same shape `find_existing_membership` uses for members. A domain may
