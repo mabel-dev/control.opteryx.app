@@ -1,11 +1,12 @@
 # Email-domain auto-registration and domain locking — design
 
 **Status: the six open questions were reviewed and decided on 2026-12-10 — see
-§13. DOM-1 and DOM-2 (test-only), DOM-3 (schema, policy route) and DOM-4
-(registry, transactional verify) are built. Neither changes sign-up or membership
-behaviour — nothing enforces yet — but the backfill that carries M1 and M2 has not
-been run against production. DOM-5 onwards is not built and has not had a
-line-by-line review.**
+§13. DOM-1 and DOM-2 (test-only), DOM-3 (schema, policy route), DOM-4
+(registry, transactional verify) and DOM-5 (re-verification) are built. None
+changes sign-up or membership behaviour — nothing enforces yet. Not yet done in
+production: the backfill that carries M1 and M2, and the scheduler and config
+DOM-5's trigger needs (without them it is closed and nothing is re-checked).
+DOM-6 onwards is not built and has not had a line-by-line review.**
 
 An organisation claims an email domain. Once the claim is verified, anyone
 signing up with an address in that domain lands in that organisation's billing
@@ -196,6 +197,7 @@ Existing fields (unchanged): `domain`, `claimed_at`, `claimed_by`,
   "last_checked_at": 1763600000,
   "at_risk_since": None,           # set when the record goes missing
   "check_failures": 0,
+  "at_risk_notices": [],           # DOM-5: notices sent this episode
 
   # --- revocation ---
   "revoked_at": None,
@@ -331,7 +333,9 @@ registry existed has no registry document, and the registry alone would answer
 "nobody holds it". So the early check (`_current_holder`, before DNS) asks the
 registry and *then* the old query, and either failing is a 504. The transaction is
 still what makes the decision stick. Taking the query off the request path is for
-after M2's report comes back clean — DOM-5, with the reconciliation job.
+after M2's report comes back clean and a re-verification run (DOM-5, which now
+logs and counts every divergence) has reported none — a small change of its own,
+not yet assigned.
 
 **The test double now supports transactions (DOM-2, done).** It did not, and an
 earlier draft of this section said the parity test already held the double's
@@ -413,6 +417,41 @@ itself is fairly arbitrary; **the notification cadence matters more** — at
 detection, at the halfway point, and at expiry. A single email on day zero will be
 missed, and an expiry nobody expected is how this turns into a support ticket about
 sign-ups mysteriously scattering.
+
+**As built (DOM-5)**, `app/domain_reverification.py`:
+
+- **Trigger:** `POST /v1/internal/domains/reverify`, run once per call, meant to be
+  called daily by Cloud Scheduler. Opened only by a Google OIDC token for
+  `DOMAIN_REVERIFY_OIDC_AUDIENCE` from a service account whose numeric `sub` is in
+  `DOMAIN_REVERIFY_CALLER_SUBS`, the way dispatch.opteryx's `/tick` is. Closed to
+  everyone while that list is empty. **Not** the notification producers' shared
+  secret: the worker that runs customer SQL holds that, and it must not be able to
+  start a job that can lift a lock.
+- **Cadence:** a claim is re-checked once `DOMAIN_REVERIFY_INTERVAL_HOURS` (default
+  20, deliberately under a day, so a daily trigger that fires early never skips a
+  day) have passed since its last check. At most `DOMAIN_REVERIFY_MAX_CHECKS`
+  (default 100) per run, longest-unchecked first. Bad or non-positive config falls
+  back to the default: a grace period of 0 would revoke everything at risk.
+- **Expiry needs evidence.** The grace period ends only on a run that resolved the
+  name and still found no record. A DNS failure changes `check_failures` and
+  nothing else, so an outage of ours can never lift a customer's lock.
+- **Expiry** sets `status: "revoked"` *and* `verified: False` (the old query still
+  reads the boolean), stamps `revoked_by: "system:domain-reverification"`, and
+  deletes the registry document if it names this account. Re-verifying a lapsed
+  claim through the normal route restores it and clears the lapse fields.
+- **Notices** are worked out from state each run, not fired at transitions:
+  `detected` while at risk, `halfway` once half the grace period has passed (even
+  between checks), `expired` for a claim this job revoked. Recorded in
+  `at_risk_notices` only once every active billing admin's bell is written, and
+  sent under ids fixed per stage and episode, so a failed or repeated run neither
+  loses nor duplicates one. The detection notice mentions auto-join only if the
+  claim had it on.
+- **Each transition is a transaction** that stands down if the claim moved since
+  the run read it: released, or re-verified by its admin. No notice is sent from a
+  state the run did not write.
+- **Reconciliation** is in the same pass: an enforcing claim with no registry
+  document naming its account, or a registry document with no enforcing claim, is
+  logged as an error and counted, and repaired by nobody.
 
 ---
 
@@ -1138,6 +1177,12 @@ double-click, and the contention errors.
   notified.
 - Record reappears inside the grace period → recovered, `at_risk_since` cleared.
 
+**Done** in `tests/test_domain_reverification.py`, except the two behavioural
+assertions, which need code that does not exist yet: the lock is asserted through
+the registry document surviving `at_risk` (what DOM-7's `check_assignment` will
+read), and auto-join suspension waits for DOM-8's `/self-join`. **Add both when
+those land.**
+
 ### 11.8 Existing suites
 
 `tests/test_authorization_invariants.py` is the natural home for one more
@@ -1293,6 +1338,23 @@ Independent of enforcement — useful on its own, since it is what makes an aban
 claim lapse. The split itself only becomes observable once DOM-7 and DOM-8 land;
 until then it is a `status` transition with nothing reading it, which is why this
 ticket can ship early and out of order.
+
+**Done** — see "As built" in §5. Corrections and open ends:
+
+- **Three audit events, not four:** `domain.at_risk`, `domain.recovered`,
+  `domain.enforcement_disabled` (§3.4 lists exactly those three for this). DNS
+  failures and divergences are logged, not audited: they change nothing.
+- **Needs infrastructure before it does anything** (opteryx-infra): a service
+  account for the scheduler, a daily Cloud Scheduler job POSTing the trigger with
+  an OIDC token for that account and audience, and `DOMAIN_REVERIFY_CALLER_SUBS`
+  set to that account's numeric unique id. Until then the trigger refuses every
+  call and no claim is re-checked.
+- **Re-verifying an `at_risk` claim by hand does not recover it.** The verify route
+  still returns early for any claim with `verified: true`, so an admin who
+  republishes the record waits up to a day for the next run. Worth changing
+  before DOM-12 puts an at-risk banner and a verify button side by side.
+- **No notice on recovery.** §5 asks for three; a fourth saying "fixed" would be
+  kind, and is not built.
 
 **DOM-6 — The enforcement service.** `app/domain_claims.py`:
 `AssignmentDecision`, `DomainDenialReason`, `check_assignment`, `normalize_email`,

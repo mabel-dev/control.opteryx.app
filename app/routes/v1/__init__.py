@@ -2,6 +2,7 @@ from fastapi import APIRouter
 
 from .accounts import router as accounts_router
 from .catalog_kinds import router as catalog_kinds_router
+from .domain_reverification import router as domain_reverification_router
 from .domains import router as domains_router
 from .favourites import router as favourites_router
 from .health import router as health_router
@@ -47,6 +48,7 @@ router.include_router(catalog_kinds_router)
 # registered alongside, not shadowed by, `/v1/accounts/{account_id}`.
 router.include_router(idp_policy_router)
 router.include_router(domains_router)
+router.include_router(domain_reverification_router)
 
 # The bell feed (`/v1/notifications`). Static-segment paths only, and none of
 # them take a recipient - the feed is resolved from the caller's token.

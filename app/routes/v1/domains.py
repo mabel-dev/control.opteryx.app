@@ -707,7 +707,9 @@ def verify_domain(
 
     # `status` and `verified` move together until §7 retires the boolean. The
     # successful lookup is also the claim's first check, which DOM-5's
-    # re-verification counts from.
+    # re-verification counts from. A claim that lapsed (`revoked` by
+    # re-verification) and is verified again starts clean: no leftover
+    # at-risk episode, revocation or record of notices sent.
     now = int(time.time())
     updates = {
         "status": "verified",
@@ -715,6 +717,10 @@ def verify_domain(
         "verified_at": now,
         "last_checked_at": now,
         "check_failures": 0,
+        "at_risk_since": None,
+        "at_risk_notices": [],
+        "revoked_at": None,
+        "revoked_by": None,
     }
     try:
         result = _commit_verification(db.transaction(), db, account_id, domain, updates)

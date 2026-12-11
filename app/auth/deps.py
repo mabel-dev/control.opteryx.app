@@ -227,14 +227,14 @@ def verify_google_identity(token: str, audience: str) -> dict:
     return id_token.verify_oauth2_token(token, google_requests.Request(), audience=audience)
 
 
-def _producer_subs() -> frozenset:
-    """The allow-listed producer `sub`s from config.
+def _allowed_subs(key: str, log_prefix: str) -> frozenset:
+    """Allow-listed service account `sub`s from the config key `key`.
 
     An entry that is not all digits is dropped and logged, not matched: it is
     almost certainly an email pasted where the unique id belongs, and matching
     on it would be exactly the recycled-name binding this list exists to avoid.
     """
-    raw = get_config(PRODUCER_SUBS_KEY, "") or ""
+    raw = get_config(key, "") or ""
     subs = set()
     for entry in str(raw).split(","):
         entry = entry.strip()
@@ -242,12 +242,17 @@ def _producer_subs() -> frozenset:
             continue
         if not entry.isdigit():
             logger.error(
-                f"notifications.producer_subs_invalid_entry - {PRODUCER_SUBS_KEY} holds "
+                f"{log_prefix}_subs_invalid_entry - {key} holds "
                 f"{entry!r}, which is not a service account's numeric unique id; ignored"
             )
             continue
         subs.add(entry)
     return frozenset(subs)
+
+
+def _producer_subs() -> frozenset:
+    """The allow-listed notification producer `sub`s from config."""
+    return _allowed_subs(PRODUCER_SUBS_KEY, "notifications.producer")
 
 
 def _bearer(authorization: Optional[str]) -> Optional[str]:
@@ -380,3 +385,63 @@ def require_notification_token(
         return
 
     raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="invalid notification token")
+
+
+# ---------------------------------------------------------------------------
+# The domain re-verification trigger (docs/design/domain-locking.md §5).
+#
+# `POST /v1/internal/domains/reverify` is called by a scheduler, never a person,
+# with a Google OIDC token minted for its own service account - the pattern
+# dispatch.opteryx's `/tick` uses. OIDC only: the shared notification secret is
+# held by every producer, the customer-SQL worker included, and must not be able
+# to start a job that can lift a customer's domain lock.
+# ---------------------------------------------------------------------------
+
+REVERIFY_CALLER_SUBS_KEY = "DOMAIN_REVERIFY_CALLER_SUBS"
+REVERIFY_OIDC_AUDIENCE_KEY = "DOMAIN_REVERIFY_OIDC_AUDIENCE"
+DEFAULT_REVERIFY_OIDC_AUDIENCE = "https://control.opteryx.app/v1/internal/domains/reverify"
+
+
+def require_reverification_caller(authorization: Optional[str] = Header(None)) -> str:
+    """The allow-listed scheduler's `sub`, or HTTPException.
+
+    With no caller configured the route is closed to everyone, refused before
+    the token is even looked at - a misdeployed service fails closed.
+    """
+    allowed = _allowed_subs(REVERIFY_CALLER_SUBS_KEY, "domains.reverify_caller")
+    if not allowed:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="no re-verification caller is configured",
+        )
+    token = _bearer(authorization)
+    if not token:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="a Google OIDC identity token is required",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    audience = (
+        get_config(REVERIFY_OIDC_AUDIENCE_KEY, DEFAULT_REVERIFY_OIDC_AUDIENCE)
+        or DEFAULT_REVERIFY_OIDC_AUDIENCE
+    )
+    try:
+        claims = verify_google_identity(token, audience)
+    except Exception as exc:  # any verification failure is a 401, whatever its type
+        logger.info(f"domains.reverify_token_rejected - {type(exc).__name__}: {exc}")
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="invalid or expired identity token",
+            headers={"WWW-Authenticate": "Bearer"},
+        ) from exc
+    sub = str(claims.get("sub") or "")
+    if sub not in allowed:
+        logger.warning(
+            f"domains.reverify_not_allowed - sub={sub or '(absent)'} "
+            f"email={claims.get('email') or '(absent)'}"
+        )
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="this identity may not run re-verification",
+        )
+    return sub
