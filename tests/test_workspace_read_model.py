@@ -216,26 +216,22 @@ def test_personal_is_visible_to_every_authenticated_identity(db):
 
 def test_an_unauthenticated_identity_is_answered_by_the_library(db):
     """With no identity there is no `personal.<identity>.*` grant, so
-    `personal` answers no. What an anonymous session reads elsewhere is
-    opteryx-access's to say: `demo` (the one workspace readable without
-    signing in), `public` only for the library's transitional anonymous
-    collections, and never `samples`. Asserted against the library rather
-    than as literals, so this follows it when the transitional grants go."""
+    `personal` answers no. An anonymous session holds no implicit grant
+    anywhere: what it reads comes from policies issued to `anonymous`, and
+    `demo` (dropped, reserved) reaches nobody."""
     from opteryx_access import implicitly_readable_workspaces
 
-    anonymous = implicitly_readable_workspaces(None)
-    assert access.read_capable([], "personal", None) is False
-    assert access.read_capable([], "demo", None) is True
-    assert access.read_capable([], "samples", None) is False
-    assert access.read_capable([], "public", None) is ("public" in anonymous)
+    assert implicitly_readable_workspaces(None) == set()
+    for workspace in ("personal", "demo", "samples", "public"):
+        assert access.read_capable([], workspace, None) is False
 
 
-@pytest.mark.parametrize("workspace", ["samples", "demo"])
-def test_every_signed_in_identity_sees_the_shared_reserved_workspaces(db, workspace):
-    """`samples` is readable by every signed-in identity and `demo` by everyone,
-    through implicit grants and with no policy. (`public` is not one: it is read
-    through an issued policy, see above.)"""
-    assert access.can_read_workspace(db, workspace, "a-stranger") is True
+def test_every_signed_in_identity_sees_samples_and_nobody_sees_demo(db):
+    """`samples` is readable by every signed-in identity through an implicit
+    grant and with no policy. `demo` was dropped; the name is reserved and
+    reaches nobody. (`public` is read through an issued policy, see above.)"""
+    assert access.can_read_workspace(db, "samples", "a-stranger") is True
+    assert access.can_read_workspace(db, "demo", "a-stranger") is False
 
 
 def test_a_planted_policy_on_a_reserved_workspace_confers_nothing(db):

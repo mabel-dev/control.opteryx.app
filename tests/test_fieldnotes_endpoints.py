@@ -2,7 +2,8 @@
 
 What these pin: who may read (per fieldnote: a grant on the fieldnote itself,
 or, signed in, the caller's own READ on every dataset it reads; anyone at all
-for `demo`), who may write (a WRITE-capable grant over the whole workspace),
+for a workspace whose data is published to `anonymous`, as `public`'s is), who
+may write (a WRITE-capable grant over the whole workspace),
 that an anonymous caller learns nothing about workspaces that need sign-in,
 and that a stored fieldnote cannot name code or files outside the site's own.
 """
@@ -134,20 +135,37 @@ def test_anonymous_is_401_for_any_workspace_that_needs_sign_in(db, as_identity):
     assert client.get(f"/v1/workspaces/{WS}/fieldnotes").status_code == 401
 
 
-def test_demo_fieldnotes_need_no_token(db, as_identity):
-    _seed_fieldnote(db, "demo", "cve-trends")
+def _seed_public(db):
+    """`public` as it is live: an ordinary workspace whose data is published to
+    `anonymous` with a reader policy over the whole of it."""
+    db.seed("public/$properties", {"billing-account-id": "acct-1", "timestamp-ms": 1})
+    db.seed(
+        "public/$policies/access/seed-anonymous",
+        {"principal": "anonymous", "role": "reader", "pattern": "public.*"},
+    )
+
+
+def test_public_fieldnotes_need_no_token(db, as_identity):
+    _seed_public(db)
+    _seed_fieldnote(db, "public", "cve-trends")
     as_identity(None)
-    response = client.get("/v1/workspaces/demo/fieldnotes/cve-trends")
+    response = client.get("/v1/workspaces/public/fieldnotes/cve-trends")
     assert response.status_code == 200, response.text
     assert response.json()["can_edit"] is False
-    listing = client.get("/v1/workspaces/demo/fieldnotes").json()
+    listing = client.get("/v1/workspaces/public/fieldnotes").json()
     assert [n["name"] for n in listing["fieldnotes"]] == ["cve-trends"]
     assert "document" not in listing["fieldnotes"][0]
 
 
-def test_a_missing_demo_fieldnote_is_404(db, as_identity):
+def test_demo_fieldnotes_reach_nobody(db, as_identity):
+    # `demo` was dropped; the name is reserved and nothing in it is readable,
+    # not even a fieldnote left behind in it.
+    _seed_fieldnote(db, "demo", "cve-trends")
     as_identity(None)
-    assert client.get("/v1/workspaces/demo/fieldnotes/nope").status_code == 404
+    assert client.get("/v1/workspaces/demo/fieldnotes/cve-trends").status_code == 401
+    assert client.get("/v1/workspaces/demo/fieldnotes").status_code == 401
+    as_identity("adam")
+    assert client.get("/v1/workspaces/demo/fieldnotes/cve-trends").status_code == 404
 
 
 # --- writing -----------------------------------------------------------------
@@ -186,7 +204,8 @@ def test_a_stranger_cannot_tell_the_workspace_exists_by_saving(db, as_identity):
 def test_an_ordinary_user_cannot_write_demo(db, as_identity):
     as_identity("adam")
     response = client.put("/v1/workspaces/demo/fieldnotes/mine", json={"document": DOC})
-    assert response.status_code == 403
+    # 404, not 403: `demo` reaches nobody, so it is answered as if absent.
+    assert response.status_code == 404
 
 
 @pytest.mark.parametrize(
@@ -221,25 +240,27 @@ def test_a_bad_name_is_refused(db, as_identity, name):
 
 
 def test_the_old_notebooks_path_still_reads_and_says_it_is_deprecated(db, as_identity):
-    _seed_fieldnote(db, "demo", "cve")
+    _seed_public(db)
+    _seed_fieldnote(db, "public", "cve")
     as_identity(None)
-    one = client.get("/v1/workspaces/demo/notebooks/cve")
+    one = client.get("/v1/workspaces/public/notebooks/cve")
     assert one.status_code == 200, one.text
     assert one.json()["document"] == DOC
     assert one.headers["Deprecation"] == "true"
-    assert one.headers["Link"] == '</v1/workspaces/demo/fieldnotes>; rel="successor-version"'
-    listing = client.get("/v1/workspaces/demo/notebooks")
+    assert one.headers["Link"] == '</v1/workspaces/public/fieldnotes>; rel="successor-version"'
+    listing = client.get("/v1/workspaces/public/notebooks")
     assert listing.headers["Deprecation"] == "true"
     assert [n["name"] for n in listing.json()["notebooks"]] == ["cve"]
     assert "fieldnotes" not in listing.json()
 
 
 def test_the_new_path_is_not_marked_deprecated(db, as_identity):
-    _seed_fieldnote(db, "demo", "cve")
+    _seed_public(db)
+    _seed_fieldnote(db, "public", "cve")
     as_identity(None)
-    response = client.get("/v1/workspaces/demo/fieldnotes/cve")
+    response = client.get("/v1/workspaces/public/fieldnotes/cve")
     assert "Deprecation" not in response.headers
-    assert "notebooks" not in client.get("/v1/workspaces/demo/fieldnotes").json()
+    assert "notebooks" not in client.get("/v1/workspaces/public/fieldnotes").json()
 
 
 def test_the_old_path_writes_to_the_new_storage(db, as_identity):

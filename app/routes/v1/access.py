@@ -249,8 +249,8 @@ def read_capable(policies, name: str, identity: str) -> bool:
     issued ones handed to it - and `action_allowed_for_role` is which of those
     may READ. The same declarations the engine enforces with, so this service
     holds no list of its own of who implicitly reads what (`samples`
-    for every signed-in identity, `demo` for everyone, each identity
-    its own `personal.<identity>`). Matching on the workspace segment is what
+    for every signed-in identity, each identity its own
+    `personal.<identity>`). Matching on the workspace segment is what
     makes `personal` work: every identity holds owner on
     `personal.<identity>.*` and never on `personal.*`, so a check for the
     latter is unanswerable by design.

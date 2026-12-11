@@ -58,7 +58,7 @@ router.include_router(notifications_router)
 # and the deprecated `/notebooks` alias), stored in each workspace's
 # `$fieldnotes` document. Static trailing segment,
 # like the catalog and favourite routes. The one route family here that an
-# anonymous caller can reach, and only for `demo`.
+# anonymous caller can reach, and only for what is published to `anonymous`.
 router.include_router(fieldnotes_router)
 
 router.include_router(health_router)

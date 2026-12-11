@@ -128,8 +128,8 @@ router = APIRouter(tags=["Workspace Catalog"])
 # `$policies/access` collection is empty BY CONSTRUCTION and every
 # grant-reading authority check answers "no" for every caller, forever. Their
 # real permissions are the library's `implicit_grants`: every signed-in
-# identity reads `public` and `samples`, every session reads `demo`, and each
-# identity owns its own `personal.<identity>.*`.
+# identity reads `samples`, each identity owns its own
+# `personal.<identity>.*`, and `demo` (dropped, the name kept) reaches nobody.
 #
 # They are also Opteryx storage and cannot be anything else - binding one to an
 # external catalog is not a thing the product offers - so "what backs this

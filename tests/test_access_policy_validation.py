@@ -110,7 +110,7 @@ def test_non_grantable_reservations_match_the_library():
     # system-owned name whose access is ordinary policies, not a reserved one.
     assert "public" in module.RESERVATIONS["system_owned"]["names"]
     assert "public" not in RESERVED_WORKSPACES
-    assert "without signing in" in statuses["demo"]
+    assert "old /demo links" in statuses["demo"]
 
 
 # --- _lookup_user_record ------------------------------------------------------

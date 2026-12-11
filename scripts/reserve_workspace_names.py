@@ -262,9 +262,9 @@ REASONS: dict[str, str] = {
         "a grant on it can never be written"
     ),
     "demo": (
-        "it is the one workspace readable without signing in - opteryx-access grants every "
-        "session, anonymous or not, read on it - so it is the platform's to fill, and a "
-        "grant on it can never be written"
+        "it was the workspace readable without signing in until December 2026; it is "
+        "dropped and the name is kept so old /demo links cannot be claimed, and a grant "
+        "on it can never be written"
     ),
     "opteryx": (
         "it is the house billing account and the ops namespace it owns, including "

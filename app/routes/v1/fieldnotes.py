@@ -21,7 +21,8 @@ caller may read one when either holds:
                     by `{workspace}.fieldnotes.*` and `{workspace}.*` too. To
                     the principal `anonymous` it PUBLISHES the fieldnote:
                     anyone, signed in or not, opens it, and nothing else in
-                    the workspace. `demo`'s are open by its implicit grant.
+                    the workspace. `public`'s are open this way: its
+                    `anonymous` reader policy covers `public.*`.
     reads           signed in, and the caller's OWN grants (their policies,
                     wildcard ones, implicit ones - never those issued to
                     `anonymous`) let them READ every dataset the fieldnote
@@ -176,7 +177,8 @@ def _not_found() -> HTTPException:
 
 
 def _anonymous_may_read(workspace: str) -> bool:
-    """Whether a caller with no identity reads `workspace` (today: `demo`).
+    """Whether a caller with no identity reads `workspace` through an implicit
+    grant (today: none - `demo` was the one, and is dropped).
 
     DECIDED BY `opteryx_access`, from the same implicit grants the engine
     enforces with, so this service keeps no list of its own."""
@@ -209,9 +211,9 @@ def _require_read(db, workspace: str, identity: Optional[str]) -> None:
 def _published(db, workspace: str) -> list:
     """The grants `workspace`'s owners have issued to `anonymous`, as the check takes them.
 
-    Read from the same stored policies as every other check here; `[]` for an
-    implicit workspace (`demo` is open by its implicit grant instead) and, as
-    `policies_for` fails closed, when they cannot be read."""
+    Read from the same stored policies as every other check here; `[]` for a
+    reserved workspace and, as `policies_for` fails closed, when they cannot
+    be read."""
     from opteryx_access import ANONYMOUS_PRINCIPAL
     from opteryx_access.patterns import normalize
 
@@ -259,8 +261,7 @@ def _may_read_fieldnote(
 
     resource = fieldnote_resource(workspace, name)
     try:
-        # Published (asked as the anonymous caller), or open by an implicit
-        # grant to anyone at all (`demo`).
+        # Published (asked as the anonymous caller).
         if can_perform_action(published, resource, "READ", identity=None):
             return True
         if not identity:
