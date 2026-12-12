@@ -9,7 +9,7 @@ lock on) is pushed.** Production had no domain claims at all when it shipped, so
 it locked nobody on day one; the first verified claim is the lock's first real
 use — see DOM-7's "Done" note. **DOM-8 (auto-join) is pushed**; its proof of an
 address is `email_confirmed`, not the token (see DOM-8's "Done" note). **DOM-10
-(affected users) is built.** Not yet done in
+(affected users) is pushed; DOM-11 (platform override) is deferred.** Not yet done in
 production: the backfill that carries M1 and M2, and the scheduler and config
 DOM-5's trigger needs (without them it is closed and nothing is re-checked).
 DOM-9 onwards is not built and has not had a line-by-line review.**
@@ -1619,6 +1619,17 @@ itself works.
 **DOM-11 — Platform override.** `POST /v1/admin/domains/{domain}/override`,
 `domain_overrides/{id}` with a TTL, required reason, a platform-admin gate (not `require_notification_token`),
 `domain.override_used` at grant and at use.
+
+**Deferred (2026-12-12).** Complexity for cases that are rare and unlikely ever
+to arise: an address in two organisations' verified domains, a disputed or
+acquired domain, a one-off exception neither customer will grant. Not worth a
+new platform-admin credential — the one real cost, since this service has no such
+gate and must not reuse the notification token — until one actually happens.
+Until then the answer to "the lock is wrong for this person" is a claim change by
+a customer: the holder adds them to `guest_allowlist`, grandfathers them (DOM-10),
+or revokes the claim. `check_assignment` keeps its `override` parameter and its
+tests (DOM-6), so building this later is the route, the `domain_overrides`
+documents and loading them at the call sites, none of which pass one today.
 
 **DOM-12 — Admin UI** (web repo). Claim, show the TXT record, verify, policy
 editor, at-risk banner, affected-users review screen.
