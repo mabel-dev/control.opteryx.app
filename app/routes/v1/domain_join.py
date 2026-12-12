@@ -347,6 +347,113 @@ def self_join(response: Response, claims: Dict[str, Any] = Depends(require_beare
 
 
 # --------------------------------------------------------------------------
+# Where the caller stands
+# --------------------------------------------------------------------------
+
+# `GET /v1/domains/me`'s `state`, in the order a person meets them.
+MY_UNMANAGED = "unmanaged"  # no organisation manages any of your addresses
+MY_INVITE_ONLY = "invite_only"  # managed, but joining is by invite (or paused)
+MY_CONFIRM_EMAIL = "confirm_email"  # would join, once `email` is confirmed
+MY_JOINABLE = "joinable"  # self-join would join you now
+MY_CONFLICTING = "conflicting_claims"  # two organisations claim your addresses
+MY_EMAIL_UNUSABLE = "email_unusable"  # no address on record to decide by
+
+
+def _address_to_confirm(db, identity: str, holder: str, lock_domain: str) -> Optional[str]:
+    """One of the caller's unconfirmed addresses that THIS lock covers - the one
+    to send a confirmation link to. None if there is none."""
+    for data in domain_claims._identity_records(db, identity):
+        raw = data.get("email")
+        if not raw or data.get("email_confirmed") is True:
+            continue
+        try:
+            address = domain_claims.normalize_email(raw)
+        except ValueError:
+            continue
+        lock = domain_claims.find_lock(db, _domain_of(address))
+        if (
+            lock is not None
+            and lock.holder == holder
+            and lock.domain == lock_domain
+            and not domain_claims._guest_listed(address, lock.claim)
+        ):
+            return raw
+    return None
+
+
+@router.get("/v1/domains/me", status_code=status.HTTP_200_OK)
+def my_domain(claims: Dict[str, Any] = Depends(require_bearer_token)) -> dict:
+    """What domain locking means for the caller, so the web app can say it.
+
+    For the account-less screen: "your organisation manages acme.com - join
+    it", "confirm alice@acme.com first", or "ask its admins for an invite".
+    About the caller's own addresses only, so it answers nothing `lookup`
+    refuses to: never the holding account, and `email` is one of the caller's
+    own. Reads only; `POST /v1/domains/self-join` is what joins.
+
+    `{state, domain, email, contact, member, same_account}`: `state` is one of
+    the `MY_*` values; `domain` the managed domain; `email` an unconfirmed
+    address of yours in it, for `confirm_email`; `contact` the claim's
+    `contact_hint`; `member` whether you already belong to a billing account,
+    `same_account` whether it is the one holding the domain.
+    """
+    identity, _ = extract_identity_and_scopes_from_claims(claims)
+    db = _clients_db()
+    out = {
+        "state": MY_UNMANAGED,
+        "domain": None,
+        "email": None,
+        "contact": None,
+        "member": False,
+        "same_account": False,
+    }
+    try:
+        emails = domain_claims.identity_emails(db, identity)
+        decision = domain_claims.check_assignment(db, emails, _NO_TARGET)
+        own = find_existing_membership(db, identity)
+        out["member"] = own is not None
+        if decision.allowed:
+            return out
+        if decision.reason == DomainDenialReason.CONFLICTING_CLAIMS:
+            out["state"] = MY_CONFLICTING
+            return out
+        if decision.reason == DomainDenialReason.EMAIL_UNUSABLE:
+            out["state"] = MY_EMAIL_UNUSABLE
+            return out
+        if decision.reason != DomainDenialReason.DOMAIN_LOCKED:
+            raise RuntimeError(f"lock decision unavailable: {decision.reason}")
+
+        holder = decision.holding_account_id
+        claim = decision.claim or {}
+        lock_domain = decision.detail["domain"]
+        out["domain"] = lock_domain
+        out["contact"] = claim.get("contact_hint")
+        out["same_account"] = bool(own) and own.get("_account_id") == holder
+        joinable = (
+            domain_claims.claim_status(claim) == "verified"
+            and claim.get("auto_join") is True
+            and claim.get("default_role", JOIN_ROLE) == JOIN_ROLE
+            and _account_ref(db, holder).get().exists
+        )
+        if not joinable:
+            out["state"] = MY_INVITE_ONLY
+        elif _proven(db, identity, holder, lock_domain):
+            out["state"] = MY_JOINABLE
+        else:
+            out["state"] = MY_CONFIRM_EMAIL
+            out["email"] = _address_to_confirm(db, identity, holder, lock_domain)
+        return out
+    except Exception as exc:
+        logger.error(f"domain_join.me: read failed for {identity}: {exc}")
+        raise HTTPException(
+            status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+            detail=domain_claims.denial_body(
+                AssignmentDecision(allowed=False, reason=DomainDenialReason.CLAIM_UNAVAILABLE)
+            ),
+        ) from exc
+
+
+# --------------------------------------------------------------------------
 # Lookup
 # --------------------------------------------------------------------------
 

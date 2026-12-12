@@ -1669,16 +1669,39 @@ every state (`&devDomainsMode=dns-missing` / `dns-down` for a failing check).
 - `billing-client.js`'s `errorMessage` read an `{error, message}` detail as
   "[object Object]" — every domain and lock refusal. Fixed for the whole page.
 
-**Still to do before anyone auto-joins** — the open end from DOM-8, now
-pinned down. Joining needs `email_confirmed: true`, and nothing can set it:
-register.opteryx never sends the confirmation email (only its `POST
-/v1/confirm-email` does, and nothing calls that); its link points at
-`opteryx.app/confirm-email`, a page web.opteryx does not have; and no service
-tells the web app a signed-in user's address or whether it is confirmed
-(authenticate.opteryx's `/me` has no email). Closing it needs a landing page for
-the link, something that asks for the email (at sign-up, or a prompt for a
-locked-domain user, which needs a "my domain status" read in this service), and
-the self-join call (`POST /v1/domains/self-join`) on the account-less screen.
+**Confirming an address, and joining** (built after DOM-12; it was the gap
+between this design and anyone actually auto-joining). Joining needs
+`email_confirmed: true`, and nothing could set it: register.opteryx sent no
+confirmation, its link pointed at a page the web app did not have, and nothing
+told the web app a user's address. Now, across three repos:
+
+- **control:** `GET /v1/domains/me` - where the caller stands: `state`
+  (`unmanaged`, `invite_only`, `confirm_email`, `joinable`,
+  `conflicting_claims`, `email_unusable`), the managed `domain`, for
+  `confirm_email` the `email` to confirm (one of the caller's own unconfirmed
+  addresses in that domain), the claim's `contact`, and `member` /
+  `same_account`. About the caller only, and like `lookup` it never names the
+  holding account. Its joinability test is self-join's, so the two agree.
+- **register:** `POST /v1/confirm-email/me`, signed in. It mails a link only to
+  the caller's own unconfirmed addresses - the address comes from their
+  identity records, never from the request (`{"email"}` only narrows) - at most
+  once a minute. The email now names the Opteryx account it confirms for:
+  confirming is what lets an organisation take an account in, so someone who
+  does not recognise the account should know not to click.
+- **web:** `/confirm-email` lands the link and confirms on a click, not on
+  load, so a mail scanner opening the link cannot spend the token; the token
+  is kept out of the referrer and the address bar. Billing's no-account screen
+  shows, from `/v1/domains/me`: "join your organisation" (self-join), "confirm
+  this address first" (sends the email, then "I've confirmed it" re-checks),
+  or "ask its administrators for an invite" with the contact - and withdraws
+  "Create billing account" in each, since creating one would be refused.
+
+Still open:
+- The prompt is on the Billing page only. Someone who never opens Billing is
+  never asked; a nudge elsewhere in Studio would reach them.
+- register's older `POST /v1/confirm-email` takes any address, unauthenticated,
+  and mails every identity holding it. Nothing in the web app calls it now; it
+  is worth retiring, since a confirmation now carries weight.
 
 **DOM-13 — Docs.** api-v2.md's Data model and Endpoints sections,
 implementation-tickets.md, and an operator runbook: how to resolve a disputed

@@ -521,3 +521,148 @@ def test_a_confirmed_address_must_be_in_the_domain_that_decides_the_join(db, cal
     caller("ginny")
 
     assert _self_join().status_code == 403
+
+
+# ---------------------------------------------------------------------------
+# GET /v1/domains/me - where the caller stands
+# ---------------------------------------------------------------------------
+
+
+def _me():
+    r = client.get("/v1/domains/me")
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def test_me_with_no_managed_domain(db, caller):
+    _person(db, email="ginny@elsewhere.org")
+    caller("ginny")
+    assert _me() == {
+        "state": "unmanaged",
+        "domain": None,
+        "email": None,
+        "contact": None,
+        "member": False,
+        "same_account": False,
+    }
+
+
+def test_me_joinable_never_names_the_account(db, caller):
+    _acme(db, contact_hint="it@acme.com")
+    _person(db)
+    caller("ginny")
+    me = _me()
+    assert me == {
+        "state": "joinable",
+        "domain": "acme.com",
+        "email": None,
+        "contact": "it@acme.com",
+        "member": False,
+        "same_account": False,
+    }
+    assert _row(db) is None  # a read; joining is self-join's
+
+
+def test_me_asks_for_the_unconfirmed_address_in_the_domain(db, caller):
+    _acme(db)
+    _person(db, email="ginny@elsewhere.org", confirmed=False, n=0)
+    _person(db, email="Ginny@acme.com", confirmed=False, n=1)
+    caller("ginny")
+    me = _me()
+    assert (me["state"], me["email"]) == ("confirm_email", "Ginny@acme.com")
+
+
+def test_a_confirmed_address_elsewhere_does_not_make_you_joinable(db, caller):
+    _acme(db)
+    _person(db, email="ginny@elsewhere.org", confirmed=True, n=0)
+    _person(db, email="ginny@acme.com", confirmed=False, n=1)
+    caller("ginny")
+    assert _me()["state"] == "confirm_email"
+
+
+@pytest.mark.parametrize(
+    "setup",
+    [
+        pytest.param({"auto_join": False}, id="auto-join-off"),
+        pytest.param({"status_": "at_risk"}, id="at-risk-pauses-it"),
+        pytest.param({"default_role": "billing_admin"}, id="bad-role"),
+    ],
+)
+def test_me_invite_only(db, caller, setup):
+    _acme(db, **setup)
+    _person(db)
+    caller("ginny")
+    me = _me()
+    assert (me["state"], me["domain"], me["email"]) == ("invite_only", "acme.com", None)
+
+
+def test_me_says_when_you_already_belong_to_the_holder(db, caller):
+    _acme(db)
+    db.seed(f"{HOLDER}/members/ginny", {"identity": "ginny", "role": "member", "status": "active"})
+    _person(db)
+    caller("ginny")
+    me = _me()
+    assert (me["member"], me["same_account"]) == (True, True)
+
+
+def test_me_says_when_you_belong_elsewhere(db, caller):
+    _acme(db)
+    db.seed("billing_accounts/beta", {"name": "Beta", "status": "active"})
+    db.seed("billing_accounts/beta/members/ginny", {"identity": "ginny", "role": "member", "status": "active"})
+    _person(db)
+    caller("ginny")
+    me = _me()
+    assert (me["member"], me["same_account"]) == (True, False)
+
+
+def test_me_conflicting_claims(db, caller):
+    _acme(db)
+    db.seed("billing_accounts/beta", {"name": "Beta", "status": "active"})
+    db.seed(
+        "billing_accounts/beta/domains/beta.org",
+        {"domain": "beta.org", "status": "verified", "verified": True, **domain_claims.claim_defaults()},
+    )
+    db.seed("verified_domains/beta.org", {"account_id": "beta", "domain": "beta.org"})
+    _person(db, email="ginny@acme.com", n=0)
+    _person(db, email="ginny@beta.org", n=1)
+    caller("ginny")
+    me = _me()
+    assert me["state"] == "conflicting_claims"
+    assert me["domain"] is None
+
+
+def test_me_with_no_address_on_record(db, caller):
+    caller("ginny")
+    assert _me()["state"] == "email_unusable"
+
+
+def test_me_is_504_when_the_answer_cannot_be_read(db, caller, monkeypatch):
+    _acme(db)
+    _person(db)
+
+    def _boom(*a, **k):
+        raise RuntimeError("down")
+
+    monkeypatch.setattr(domain_claims, "identity_emails", _boom)
+    caller("ginny")
+    r = client.get("/v1/domains/me")
+    assert r.status_code == 504
+    assert r.json()["detail"]["error"] == "claim_unavailable"
+
+
+def test_me_offers_an_address_in_the_domain_it_names(db, caller):
+    """The holder has two domains. The address to confirm is one in the domain
+    the answer names - confirming one in the other would not make you joinable
+    by this answer's lights."""
+    _acme(db)
+    db.seed(
+        f"{HOLDER}/domains/acme.co.uk",
+        {"domain": "acme.co.uk", "status": "verified", "verified": True, **domain_claims.claim_defaults(), "auto_join": True},
+    )
+    db.seed("verified_domains/acme.co.uk", {"account_id": "acme", "domain": "acme.co.uk"})
+    _person(db, email="ginny@acme.com", confirmed=False, n=0)
+    _person(db, email="ginny@acme.co.uk", confirmed=False, n=1)
+    caller("ginny")
+    me = _me()
+    assert me["state"] == "confirm_email"
+    assert me["email"].partition("@")[2] == me["domain"]
