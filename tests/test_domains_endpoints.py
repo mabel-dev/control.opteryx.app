@@ -1737,3 +1737,113 @@ def test_a_claim_revoked_concurrently_is_left_revoked(db, as_caller, audit_event
         _stored_claim(db, "acct1", "customer.com")["revoked_by"] == "system:domain-reverification"
     )
     assert audit_events == []
+
+
+# ---------------------------------------------------------------------------
+# An at-risk claim, checked by hand (DOM-12: the banner and its button)
+# ---------------------------------------------------------------------------
+
+
+def _at_risk(db, since=1_700_100_000, **fields):
+    _seed_account(db)
+    _seed_member(db, "acct1", "alice")
+    _seed_policy_claim(
+        db,
+        "acct1",
+        "customer.com",
+        status_="at_risk",
+        at_risk_since=since,
+        at_risk_notices=["detected"],
+        check_failures=0,
+        auto_join=True,
+        **fields,
+    )
+    db.seed("verified_domains/customer.com", {"account_id": "acct1", "domain": "customer.com"})
+
+
+def test_checking_an_at_risk_claim_whose_record_is_back_recovers_it(
+    db, as_caller, dns, audit_events
+):
+    _at_risk(db)
+    dns.records = [domains_routes._verification_token("acct1", "customer.com")]
+    as_caller("alice")
+
+    r = client.post("/v1/accounts/acct1/domains/customer.com/verify")
+    assert r.status_code == 200
+    assert r.json()["status"] == "verified"
+    assert r.json()["grace_ends_at"] is None
+    stored = _stored_claim(db, "acct1", "customer.com")
+    assert stored["status"] == "verified"
+    assert stored["at_risk_since"] is None
+    assert stored["at_risk_notices"] == []
+    assert stored["verified_at"] == 1_700_000_000  # the date it was proven, kept
+    assert stored["auto_join"] is True  # policy survives the episode
+    assert db._store["verified_domains/customer.com"]["account_id"] == "acct1"
+    [event] = audit_events
+    assert (event["event"], event["actor"]) == ("domain.recovered", "alice")
+
+
+def test_checking_an_at_risk_claim_whose_record_is_still_missing_changes_nothing(
+    db, as_caller, dns, audit_events
+):
+    """Only a scheduled run moves a grace period on: a button press must not
+    start, extend or end one."""
+    _at_risk(db)
+    dns.records = ["something-else"]
+    as_caller("alice")
+    before = dict(_stored_claim(db, "acct1", "customer.com"))
+
+    r = client.post("/v1/accounts/acct1/domains/customer.com/verify")
+    assert r.status_code == 400
+    assert r.json()["detail"]["error"] == "record_not_found"
+    assert _stored_claim(db, "acct1", "customer.com") == before
+    assert audit_events == []
+
+
+def test_a_dns_failure_on_an_at_risk_check_changes_nothing(db, as_caller, dns):
+    _at_risk(db)
+    dns.error = RuntimeError("SERVFAIL")
+    as_caller("alice")
+    before = dict(_stored_claim(db, "acct1", "customer.com"))
+
+    r = client.post("/v1/accounts/acct1/domains/customer.com/verify")
+    assert r.json()["detail"]["error"] == "dns_lookup_failed"
+    assert _stored_claim(db, "acct1", "customer.com") == before
+
+
+def test_a_claim_that_left_at_risk_mid_check_is_not_overwritten(db, as_caller, dns, audit_events):
+    """Revoked by the scheduler between the DNS answer and the write: the
+    transaction sees it and leaves it revoked."""
+    _at_risk(db)
+    dns.records = [domains_routes._verification_token("acct1", "customer.com")]
+    path = "billing_accounts/acct1/domains/customer.com"
+    db.interleave(
+        lambda: db._store.__setitem__(
+            path, {**db._store[path], "status": "revoked", "verified": False}
+        )
+    )
+    as_caller("alice")
+
+    r = client.post("/v1/accounts/acct1/domains/customer.com/verify")
+    assert r.status_code == 200
+    assert r.json()["status"] == "revoked"
+    assert audit_events == []
+
+
+def test_an_at_risk_claim_says_when_its_grace_period_ends(db, as_caller, monkeypatch):
+    monkeypatch.setenv("DOMAIN_REVERIFY_GRACE_DAYS", "14")
+    _at_risk(db, since=1_700_100_000)
+    as_caller("alice")
+
+    [claim] = client.get("/v1/accounts/acct1/domains").json()["domains"]
+    assert claim["grace_ends_at"] == 1_700_100_000 + 14 * 86400
+
+
+def test_only_an_at_risk_claim_has_a_grace_period(db, as_caller):
+    _seed_account(db)
+    _seed_member(db, "acct1", "alice")
+    _seed_policy_claim(db, "acct1", "customer.com", at_risk_since=1_700_100_000)
+    as_caller("alice")
+
+    [claim] = client.get("/v1/accounts/acct1/domains").json()["domains"]
+    assert claim["grace_ends_at"] is None

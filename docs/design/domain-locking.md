@@ -9,7 +9,8 @@ lock on) is pushed.** Production had no domain claims at all when it shipped, so
 it locked nobody on day one; the first verified claim is the lock's first real
 use — see DOM-7's "Done" note. **DOM-8 (auto-join) is pushed**; its proof of an
 address is `email_confirmed`, not the token (see DOM-8's "Done" note). **DOM-10
-(affected users) is pushed; DOM-11 (platform override) is deferred.** Not yet done in
+(affected users) is pushed; DOM-11 (platform override) is deferred. DOM-12
+(admin UI) is built.** Not yet done in
 production: the backfill that carries M1 and M2, and the scheduler and config
 DOM-5's trigger needs (without them it is closed and nothing is re-checked).
 DOM-9 onwards is not built and has not had a line-by-line review.**
@@ -1386,10 +1387,9 @@ ticket can ship early and out of order.
   an OIDC token for that account and audience, and `DOMAIN_REVERIFY_CALLER_SUBS`
   set to that account's numeric unique id. Until then the trigger refuses every
   call and no claim is re-checked.
-- **Re-verifying an `at_risk` claim by hand does not recover it.** The verify route
-  still returns early for any claim with `verified: true`, so an admin who
-  republishes the record waits up to a day for the next run. Worth changing
-  before DOM-12 puts an at-risk banner and a verify button side by side.
+- **Re-verifying an `at_risk` claim by hand did not recover it** — the verify
+  route returned early for any claim with `verified: true`. Fixed with DOM-12:
+  see its "Done" note.
 - **No notice on recovery.** §5 asks for three; a fourth saying "fixed" would be
   kind, and is not built.
 
@@ -1633,6 +1633,52 @@ documents and loading them at the call sites, none of which pass one today.
 
 **DOM-12 — Admin UI** (web repo). Claim, show the TXT record, verify, policy
 editor, at-risk banner, affected-users review screen.
+
+**Done.** A Domains section on web.opteryx's `studio/billing.html`, inside the
+billing-admin-only block, drawn by `static/js/billing-domains.js` with the calls
+in `billing-client.js`; `tests/billing-domains.test.mjs`; `?dev=1` fixtures for
+every state (`&devDomainsMode=dns-missing` / `dns-down` for a failing check).
+
+- **One card per claim.** Pending and lapsed claims show the TXT record with copy
+  buttons and Check DNS. Verified and at-risk claims show their policy as
+  sentences, with Edit policy, People elsewhere and Release (which asks for the
+  domain to be typed). A lapsed claim says whether it lapsed (`revoked_by` is the
+  scheduler) or someone released it.
+- **§13 decision 3's prompt.** The verification that turns a claim on asks,
+  there and then, whether new sign-ups should auto-join, and reports
+  `affected_users` with a link to review them. Nothing is turned on unasked.
+- **At-risk banner** names the date the record went missing and `grace_ends_at`.
+  Two server changes in this repo make it honest:
+  - `verify` on an `at_risk` claim now checks DNS and, if the record is back,
+    recovers it at once: the scheduler's own `plan_transition` and `_apply`
+    (written only if the claim is still at risk), audited `domain.recovered`
+    with the admin as actor. A record still missing is the usual 400 and writes
+    nothing — only a scheduled run that resolved the name moves a grace period
+    on, so a button cannot start, extend or end one.
+  - Claims carry `grace_ends_at` (`at_risk_since` + the grace period; `null`
+    unless at risk): the earliest a scheduled check can revoke it.
+- **Policy editor** sends only the fields changed, so a save neither audits
+  untouched fields nor puts back a value someone else changed meanwhile.
+  Default workspaces are chosen from this account's own (the only ones DOM-8
+  grants); a stored name the account no longer has stays visible and ticked.
+  The role is shown, not offered.
+- **People elsewhere** lists each person with their account, role and any
+  blocker in words; Move is disabled with the reason, and its confirm says the
+  person's access in the old account's workspaces is left as it is, and names
+  the workspaces left with nobody if they are the last person there.
+- `billing-client.js`'s `errorMessage` read an `{error, message}` detail as
+  "[object Object]" — every domain and lock refusal. Fixed for the whole page.
+
+**Still to do before anyone auto-joins** — the open end from DOM-8, now
+pinned down. Joining needs `email_confirmed: true`, and nothing can set it:
+register.opteryx never sends the confirmation email (only its `POST
+/v1/confirm-email` does, and nothing calls that); its link points at
+`opteryx.app/confirm-email`, a page web.opteryx does not have; and no service
+tells the web app a signed-in user's address or whether it is confirmed
+(authenticate.opteryx's `/me` has no email). Closing it needs a landing page for
+the link, something that asks for the email (at sign-up, or a prompt for a
+locked-domain user, which needs a "my domain status" read in this service), and
+the self-join call (`POST /v1/domains/self-join`) on the account-less screen.
 
 **DOM-13 — Docs.** api-v2.md's Data model and Endpoints sections,
 implementation-tickets.md, and an operator runbook: how to resolve a disputed

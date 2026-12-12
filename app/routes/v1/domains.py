@@ -362,6 +362,15 @@ def _domain_out(domain: str, data: dict, account_id: str) -> dict:
     }
     for field, default in claim_defaults().items():
         out[field] = data.get(field, default)
+    # When an at-risk claim's grace period runs out: the earliest moment the
+    # next scheduled check that still finds no record revokes it (DOM-5 never
+    # revokes on elapsed time alone). None for any other claim.
+    out["grace_ends_at"] = None
+    since = data.get("at_risk_since")
+    if out["status"] == "at_risk" and isinstance(since, (int, float)):
+        from app.domain_reverification import grace_seconds
+
+        out["grace_ends_at"] = int(since) + grace_seconds()
     return out
 
 
@@ -485,6 +494,49 @@ def _lookup_txt_records(domain: str) -> list[str]:
 # ---------------------------------------------------------------------------
 
 
+def _require_record(account_id: str, domain: str) -> None:
+    """The TXT record this account was asked to publish is there, or a 400
+    saying which of two different things went wrong.
+
+    A DNS failure and a missing record are reported differently on purpose:
+    "we could not resolve this" is a cue to wait and retry, "we resolved it and
+    the record is not there" a cue to go and publish it.
+    """
+    expected = _verification_token(account_id, domain)
+    try:
+        records = _lookup_txt_records(domain)
+    except Exception as exc:
+        logger.warning(f"verify_domain: DNS lookup failed for {domain}: {exc}")
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "error": "dns_lookup_failed",
+                "message": (
+                    f"could not read TXT records for {TXT_RECORD_PREFIX}.{domain}; "
+                    "if you have just published the record, DNS may not have "
+                    "propagated yet"
+                ),
+                "record_name": f"{TXT_RECORD_PREFIX}.{domain}",
+                "record_value": expected,
+            },
+        ) from exc
+
+    # compare_digest for the same reason it is used on any token comparison:
+    # the token is unguessable only as long as it cannot be discovered a byte
+    # at a time.
+    if not any(hmac.compare_digest(record, expected) for record in records):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "error": "record_not_found",
+                "message": f"no matching TXT record at {TXT_RECORD_PREFIX}.{domain}",
+                "record_name": f"{TXT_RECORD_PREFIX}.{domain}",
+                "record_value": expected,
+                "records_found": len(records),
+            },
+        )
+
+
 @router.get("/v1/accounts/{account_id}/domains", status_code=status.HTTP_200_OK)
 def list_domains(
     account_id: str,
@@ -578,6 +630,8 @@ def verify_domain(
             status_code=status.HTTP_404_NOT_FOUND, detail="domain has not been claimed"
         )
     data = snap.to_dict() or {}
+    if claim_status(data) == "at_risk":
+        return _recover_at_risk(db, identity, account_id, domain)
     if data.get("verified"):
         return _domain_out(domain, data, account_id)
 
@@ -587,39 +641,7 @@ def verify_domain(
     if holder and holder != account_id:
         raise _held_by_another(domain)
 
-    expected = _verification_token(account_id, domain)
-    try:
-        records = _lookup_txt_records(domain)
-    except Exception as exc:
-        logger.warning(f"verify_domain: DNS lookup failed for {domain}: {exc}")
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail={
-                "error": "dns_lookup_failed",
-                "message": (
-                    f"could not read TXT records for {TXT_RECORD_PREFIX}.{domain}; "
-                    "if you have just published the record, DNS may not have "
-                    "propagated yet"
-                ),
-                "record_name": f"{TXT_RECORD_PREFIX}.{domain}",
-                "record_value": expected,
-            },
-        ) from exc
-
-    # compare_digest for the same reason it is used on any token comparison:
-    # the token is unguessable only as long as it cannot be discovered a byte
-    # at a time.
-    if not any(hmac.compare_digest(record, expected) for record in records):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail={
-                "error": "record_not_found",
-                "message": f"no matching TXT record at {TXT_RECORD_PREFIX}.{domain}",
-                "record_name": f"{TXT_RECORD_PREFIX}.{domain}",
-                "record_value": expected,
-                "records_found": len(records),
-            },
-        )
+    _require_record(account_id, domain)
 
     # `status` and `verified` move together until §7 retires the boolean. The
     # successful lookup is also the claim's first check, which DOM-5's
@@ -671,6 +693,48 @@ def verify_domain(
 
     out["affected_users"] = affected_summary(db, account_id, domain, result["claim"])
     return out
+
+
+def _recover_at_risk(db, identity: str, account_id: str, domain: str) -> dict:
+    """Check DNS now for an at-risk claim, and recover it if the record is back.
+
+    What the scheduled re-verification does on finding the record (DOM-5),
+    brought forward so an admin who republishes it is not left waiting a day
+    with the banner still up. The same transition and the same transaction,
+    which writes only if the claim is still at risk. A record still missing is
+    the usual 400 and changes nothing: only the scheduler, on a run that
+    resolved the name, moves a grace period on.
+    """
+    from app import domain_reverification as reverify
+
+    _require_record(account_id, domain)
+    now = int(time.time())
+    ref = _domains_collection(db, account_id).document(domain)
+    updates, event = reverify.plan_transition(
+        {"status": "at_risk"}, reverify.PRESENT, now, reverify.grace_seconds()
+    )
+    try:
+        recovered = reverify._apply(db.transaction(), db, account_id, domain, "at_risk", updates)
+    except ValueError as exc:
+        if _is_exhausted_retries(exc):
+            raise _contended() from exc
+        raise
+    if recovered:
+        logger.audit(
+            {
+                "event": event,
+                "actor": identity,
+                "account_id": account_id,
+                "domain": domain,
+                "timestamp": now,
+            }
+        )
+    snap = ref.get()
+    if not snap.exists:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="domain has not been claimed"
+        )
+    return _domain_out(domain, snap.to_dict() or {}, account_id)
 
 
 @router.patch("/v1/accounts/{account_id}/domains/{domain}", status_code=status.HTTP_200_OK)
