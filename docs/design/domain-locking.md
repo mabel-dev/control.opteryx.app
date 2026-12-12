@@ -11,8 +11,9 @@ use — see DOM-7's "Done" note. **DOM-8 (auto-join) is pushed**; its proof of a
 address is `email_confirmed`, not the token (see DOM-8's "Done" note). **DOM-10
 (affected users) is pushed; DOM-11 (platform override) is deferred. DOM-12
 (admin UI) is built.** Not yet done in
-production: the backfill that carries M1 and M2, and the scheduler and config
-DOM-5's trigger needs (without them it is closed and nothing is re-checked).
+production: the backfill that carries M1 and M2 (no claim predates DOM-4, so
+there is nothing for it to carry). DOM-5's daily re-check is scheduled through
+xb500 - see DOM-5's "Done" note.
 DOM-9 onwards is not built and has not had a line-by-line review.**
 
 An organisation claims an email domain. Once the claim is verified, anyone
@@ -1382,11 +1383,19 @@ ticket can ship early and out of order.
 - **Three audit events, not four:** `domain.at_risk`, `domain.recovered`,
   `domain.enforcement_disabled` (§3.4 lists exactly those three for this). DNS
   failures and divergences are logged, not audited: they change nothing.
-- **Needs infrastructure before it does anything** (opteryx-infra): a service
-  account for the scheduler, a daily Cloud Scheduler job POSTing the trigger with
-  an OIDC token for that account and audience, and `DOMAIN_REVERIFY_CALLER_SUBS`
-  set to that account's numeric unique id. Until then the trigger refuses every
-  call and no claim is re-checked.
+- **Scheduled through xb500** (set up 2026-12-12). Cloud Scheduler job
+  `domain-reverification` (us-east1, `30 4 * * *` UTC) calls xb500's
+  `GET /housekeeping/reverify_domains`, which POSTs the trigger with a Google ID
+  token for `https://control.opteryx.app/v1/internal/domains/reverify`. A failed
+  run is a 500 and a catalog alert (`domain-reverification`).
+  `DOMAIN_REVERIFY_CALLER_SUBS` in the `config/mabeldev` document holds xb500's
+  account's unique id. **That account is the project's default compute account,
+  which ten other Cloud Run services share** - not the dedicated account this
+  note first asked for. Accepted because a stray call can do nothing a
+  scheduled one would not: claims are re-checked at most once per interval, and
+  a lock is only lifted after the record has been missing for the whole grace
+  period. The customer-SQL worker (`jobs`) runs as its own account, so it is
+  not among them. Giving xb500 an account of its own would narrow this.
 - **Re-verifying an `at_risk` claim by hand did not recover it** — the verify
   route returned early for any claim with `verified: true`. Fixed with DOM-12:
   see its "Done" note.
