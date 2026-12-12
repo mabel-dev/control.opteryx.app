@@ -30,6 +30,8 @@ from pydantic import BaseModel
 from app.auth.deps import extract_identity_and_scopes_from_claims
 from app.auth.deps import require_bearer_token
 from app.billing_accounts import MEMBERS_SUBCOLLECTION
+from app.routes.v1.domain_lock import require_assignment_allowed
+from app.routes.v1.domain_lock import token_email
 from app.billing_accounts import _account_ref
 from app.billing_accounts import _accounts_collection
 from app.billing_accounts import _member_ref
@@ -119,6 +121,21 @@ def create_account(
 
     account_doc = new_account_doc(name=body.name, tax_id=body.tax_id, address=body.address)
     account_ref = _accounts_collection(db).document()
+
+    # The domain lock (domain-locking.md §6.5), before anything is written: a
+    # user whose address is in a domain another account has verified does not
+    # get a fresh account of their own - the registration side door. The new
+    # account's id cannot hold any domain, so the check is "is this person
+    # locked anywhere". DOM-8 turns the refusal into a join where the claim
+    # has `auto_join` on; until then it is a 409.
+    require_assignment_allowed(
+        db,
+        identity=identity,
+        target_account_id=account_ref.id,
+        actor=identity,
+        extra_emails=token_email(claims),
+    )
+
     account_ref.set(account_doc)
 
     member_doc = new_genesis_member_doc(identity, account_doc["member_min_age_ms"])

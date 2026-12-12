@@ -4,11 +4,13 @@
 §13. DOM-1 and DOM-2 (test-only), DOM-3 (schema, policy route), DOM-4
 (registry, transactional verify), DOM-5 (re-verification), DOM-6 (the
 enforcement function, called from nowhere) and the DELETE-to-revoke change (§6.4)
-are built. None changes sign-up or
-membership behaviour — nothing enforces yet. Not yet done in
+are built and pushed; none changes sign-up or membership behaviour. **DOM-7 (the
+lock on) is pushed.** Production had no domain claims at all when it shipped, so
+it locked nobody on day one; the first verified claim is the lock's first real
+use — see DOM-7's "Done" note. Not yet done in
 production: the backfill that carries M1 and M2, and the scheduler and config
 DOM-5's trigger needs (without them it is closed and nothing is re-checked).
-DOM-7 onwards is not built and has not had a line-by-line review.**
+DOM-8 onwards is not built and has not had a line-by-line review.**
 
 An organisation claims an email domain. Once the claim is verified, anyone
 signing up with an address in that domain lands in that organisation's billing
@@ -1446,6 +1448,57 @@ this ticket's blast radius, and it is not visible from the repository. If it is
 zero, M4 is inert on day one and the first real exercise of the lock is a new
 claim. If it is not, each existing claim needs an owner who knows enforcement is
 about to start applying to it.
+
+**Done.** What was decided while building it:
+
+- **One route-side helper**, `app/routes/v1/domain_lock.py:require_assignment_allowed`,
+  so the call sites cannot drift on which emails count, what is audited and which
+  status a denial gets: the identity's recorded emails plus any the site knows
+  (the invite's typed address; the caller's token `email` unless
+  `email_verified` is false); `audit_assignment`; `CLAIM_UNAVAILABLE` → 504,
+  every other denial → 409 with `denial_body`. Invites and genesis use
+  third-person wording ("its administrators must invite this person").
+- **`create_account`** checks before either write, against the new account's
+  id — which holds nothing, so the question is "is this person locked anywhere".
+  `auto_join: true` is still a 409 until DOM-8.
+- **`invite_member`** checks before the membership-elsewhere 409s, passing the
+  existing row only when it is on this same account. No invite email is sent on a
+  refusal. **`accept_invite`** checks after the expiry check, before the race
+  guard, passing the pending row (so a DOM-10 `domain_exempt` on it is honoured).
+- **Genesis grantees are checked in `create_workspace`, not in
+  `create_genesis_policies`.** The latter's 409 already means "an earlier attempt
+  made these grants", which `create_workspace` reads as an idempotent retry — a
+  lock refusal raised there would be mistaken for success. Checking first also
+  means nothing is written that needs rolling back. A grantee who is already an
+  *active* member of the billing account is not asked (not a new assignment); a
+  pending invitee is; the wildcard is not. A test pins that genesis is reachable
+  only through `create_workspace`.
+- **§11.8's invariant** lives in `tests/test_domain_lock_call_sites.py`, not
+  `test_authorization_invariants.py`: an AST scan of `app/routes` for every
+  function that builds a person's member doc, flips a row to `active`, or calls
+  the genesis bootstrap, asserting the set is exactly the four call sites and
+  each calls the lock. A fifth writer fails it.
+- **Service-account creation** is asserted unaffected.
+
+**Blast radius beyond the claims — check before deploying.** The lock fails
+closed on a person with *no recorded email*: they could not create an account,
+accept an invite, or be a genesis grantee outside their own account. Three
+existing tests failed for exactly this reason. Whether any real person has no
+`clients/{id}/identities` email is not visible from here.
+`scripts/domain_lock_preflight.py` (read-only, `clients` database) reports it,
+along with the enforcing claims, any not yet in the registry (exits 1: run M2
+first), pending invites whose accept will now fail, and active members whose
+domain is locked to another account (unaffected by M4, but DOM-10's population).
+
+**Production, 2026-12-12, before pushing:** the M1/M2 backfill dry run found no
+domain claims, so there was nothing to apply; the preflight reported 0 enforcing
+claims, 0 unregistered, 0 pending invites that would fail, and 0 of the 2 people
+holding a membership without an email. The first run counted 115 "people" with
+no email — every document in `clients` — but they were 106 reserved-name
+placeholders (only `status`) and 17 machine or OAuth clients. The script now counts
+only identities holding a person's member row. An end-to-end check (verify a
+throwaway domain from one account, invite an address on it from another, expect
+409) has not been done.
 
 **DOM-8 — Auto-join.** `POST /v1/domains/self-join`,
 `new_domain_join_member_doc`, default-workspace grants, `idp_bound` propagation,

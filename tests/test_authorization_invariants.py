@@ -225,6 +225,8 @@ def test_a_free_account_with_no_payment_method_is_not_restricted(db, as_claims):
 def test_creating_an_account_requires_no_payment_details(db, as_claims):
     """A new account is free/unpaid by construction; nothing about card
     details is consulted on the create path."""
+    # Every person has a recorded address; the domain lock refuses one without (DOM-7).
+    db.seed("clients/brand-new-person/identities/google", {"email": "new@example.org"})
     as_claims(sub="brand-new-person")
 
     resp = client.post("/v1/accounts", json={"name": "Acme"})

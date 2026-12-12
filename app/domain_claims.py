@@ -498,6 +498,7 @@ def check_identity_assignment(
 # What the caller sees, and what the audit stream records
 # ===========================================================================
 
+# Worded for the person themselves (sign-up, accepting an invite) ...
 _DENIAL_MESSAGES = {
     DomainDenialReason.DOMAIN_LOCKED: (
         "Accounts for {domain} are managed by your organisation. "
@@ -514,20 +515,40 @@ _DENIAL_MESSAGES = {
     DomainDenialReason.CLAIM_UNAVAILABLE: "Please try again in a moment.",
 }
 
+# ... and for an administrator adding somebody else (§6.2's invite, a genesis
+# grant). Still names the domain and never the organisation holding it.
+_DENIAL_MESSAGES_OTHER = {
+    DomainDenialReason.DOMAIN_LOCKED: (
+        "Accounts for {domain} are managed by another organisation; "
+        "its administrators must invite this person."
+    ),
+    DomainDenialReason.CONFLICTING_CLAIMS: (
+        "This person's email addresses belong to more than one organisation's "
+        "managed domains. Contact support."
+    ),
+    DomainDenialReason.EMAIL_UNUSABLE: (
+        "We could not read a usable email address for this person, so we "
+        "cannot tell whether an organisation manages it."
+    ),
+    DomainDenialReason.CLAIM_UNAVAILABLE: "Please try again in a moment.",
+}
 
-def denial_body(decision: AssignmentDecision) -> dict:
+
+def denial_body(decision: AssignmentDecision, *, about_someone_else: bool = False) -> dict:
     """The error body a call site returns for a denial (§6.5).
 
     Names the domain, never the account holding it. `contact` is the claim's
     `contact_hint` - an address the holder chose to publish - and is omitted
-    when unset.
+    when unset. `about_someone_else` picks the wording for a caller acting on
+    another identity rather than themselves.
     """
     if decision.allowed:
         raise ValueError("an allowed decision has no denial body")
     domain = decision.detail.get("domain", "your domain")
+    messages = _DENIAL_MESSAGES_OTHER if about_someone_else else _DENIAL_MESSAGES
     body = {
         "error": decision.reason,
-        "message": _DENIAL_MESSAGES[decision.reason].format(domain=domain),
+        "message": messages[decision.reason].format(domain=domain),
     }
     contact = (decision.claim or {}).get("contact_hint")
     if decision.reason == DomainDenialReason.DOMAIN_LOCKED and contact:

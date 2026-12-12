@@ -28,6 +28,8 @@ from fastapi import HTTPException
 from fastapi import status
 from pydantic import BaseModel
 
+from app.routes.v1.domain_lock import require_assignment_allowed
+from app.routes.v1.domain_lock import token_email
 from app.auth.deps import extract_identity_and_scopes_from_claims
 from app.auth.deps import require_bearer_token
 from app.billing_accounts import DEFAULT_MEMBER_MIN_AGE_MS
@@ -199,6 +201,22 @@ def invite_member(
     _require_billing_admin(db, account_id, caller_identity)
 
     existing = find_existing_membership(db, invitee)
+
+    # The domain lock (domain-locking.md §6.2), ahead of the membership-
+    # elsewhere 409s: it applies to an address with no membership at all,
+    # which is exactly the case `find_existing_membership` returns None for.
+    # The invite's address counts alongside every address the invitee has
+    # already signed in with.
+    require_assignment_allowed(
+        db,
+        identity=invitee,
+        target_account_id=account_id,
+        actor=caller_identity,
+        extra_emails=[invitee_email],
+        existing_member=existing if existing and existing.get("_account_id") == account_id else None,
+        about_someone_else=True,
+    )
+
     if existing:
         if existing.get("_account_id") != account_id:
             raise HTTPException(
@@ -309,6 +327,18 @@ def accept_invite(
     now_ms = int(time.time() * 1000)
     if now_ms > (member.get("invite_expires_at") or 0):
         raise HTTPException(status_code=status.HTTP_410_GONE, detail="invitation has expired")
+
+    # The domain lock again (§6.2): up to 7 days separate invite and accept,
+    # and a claim can be verified inside them - the same reasoning as the race
+    # guard below.
+    require_assignment_allowed(
+        db,
+        identity=identity,
+        target_account_id=account_id,
+        actor=identity,
+        extra_emails=token_email(claims),
+        existing_member=member,
+    )
 
     # Race guard per api-v2.md: "accept fails (409) if they somehow
     # acquired [a membership elsewhere] between invite and accept."

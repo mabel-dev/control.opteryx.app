@@ -61,6 +61,8 @@ def as_identity():
 
 
 def test_create_account_caller_becomes_active_billing_admin(db, as_identity):
+    # Every person has a recorded address; the domain lock refuses one without (DOM-7).
+    db.seed("clients/alice/identities/google", {"email": "alice@example.org"})
     as_identity("alice")
 
     resp = client.post("/v1/accounts", json={"name": "Acme Corp"})

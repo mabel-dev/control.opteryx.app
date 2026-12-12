@@ -54,11 +54,13 @@ from app.billing_accounts import member_is_person
 from app.core import _get_firestore_client
 from opteryx_shared_services.config import get_config
 from opteryx_shared_services.logging import get_logger
+from app.models.policy import WILDCARD_PRINCIPAL
 from app.models.policy import GenesisGrant
 from app.models.policy import GenesisGrantRequest
 from app.models.policy import workspace_policy_pattern
 from app.routes.v1.access import _check_workspace_access
 from app.routes.v1.access import create_genesis_policies
+from app.routes.v1.domain_lock import require_assignment_allowed
 from app.workspaces import BILLING_ACCOUNT_PROPERTY
 from app.workspaces import CATALOG_RESERVED_MARKER
 from app.workspaces import DELETION_PROTECTION_PROPERTY
@@ -269,6 +271,31 @@ def _bootstrap_genesis_policies(
     )
 
 
+def _require_grantees_unlocked(
+    accounts_db, billing_account: str, members: List[WorkspaceMemberGrant], actor: str
+) -> None:
+    """Refuse genesis grants to an identity locked to another organisation.
+
+    A grantee who is already an active member of `billing_account` is not a
+    new assignment - they are in this organisation, and whatever let them in
+    was checked (or grandfathered) then - so only outsiders are asked. The
+    wildcard names nobody in particular and is not asked either.
+    """
+    for grant in members:
+        if grant.identity == WILDCARD_PRINCIPAL:
+            continue
+        member = _member_ref(accounts_db, billing_account, grant.identity).get()
+        if member.exists and (member.to_dict() or {}).get("status") == "active":
+            continue
+        require_assignment_allowed(
+            accounts_db,
+            identity=grant.identity,
+            target_account_id=billing_account,
+            actor=actor,
+            about_someone_else=True,
+        )
+
+
 # --------------------------------------------------------------------------
 # BILL-5: create + manage-listing
 # --------------------------------------------------------------------------
@@ -445,6 +472,14 @@ def create_workspace(
     held_claim = props_before is not None and (
         props_before.get(BILLING_ACCOUNT_PROPERTY) == body.billing_account
     )
+
+    # The domain lock on the genesis grantees (domain-locking.md §1.1(e), §6.5),
+    # before any write. Here and not inside `create_genesis_policies`: that
+    # function's 409 already means "an earlier attempt made these grants",
+    # which the genesis call below reads as an idempotent retry - a lock
+    # refusal raised there would be mistaken for success. And here nothing has
+    # been written yet, so a refusal leaves nothing to roll back.
+    _require_grantees_unlocked(accounts_db, body.billing_account, body.members, identity)
 
     # ----- Write 1 of 3: the catalog namespace, and the claim on the name ----
     # Nothing else has been written yet, so every failure here leaves the name

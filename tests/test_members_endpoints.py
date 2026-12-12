@@ -307,6 +307,8 @@ def test_accept_requires_matching_identity(db, as_identity):
 def test_accept_stamps_age_gate_fields_from_current_account_config(db, as_identity):
     _seed_account(db, member_min_age_ms=12345)
     _seed_member(db, "acct1", "invitee", role="member", status_="pending")
+    # Every person has a recorded address; the domain lock refuses one without (DOM-7).
+    db.seed("clients/invitee/identities/google", {"email": "invitee@example.org"})
     as_identity("invitee")
 
     r = client.post("/v1/accounts/acct1/members/invitee/accept", headers={"Authorization": "Bearer t"})
