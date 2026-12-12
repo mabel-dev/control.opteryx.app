@@ -251,20 +251,36 @@ def _commit_verification(transaction, db, account_id: str, domain: str, updates:
     return {"claim": {**data, **updates}, "written": True}
 
 
+# What `_commit_release` did, which decides the response and the audit event.
+RELEASE_DELETED = "deleted"  # a claim that never enforced, gone
+RELEASE_REVOKED = "revoked"  # an enforcing claim, kept as history
+RELEASE_ALREADY_REVOKED = "already_revoked"  # nothing to change
+
+
 @firestore.transactional
-def _commit_release(transaction, db, account_id: str, domain: str) -> bool:
-    """Delete the claim and, if this account holds it, the registry document -
-    as one. False if there was neither to delete.
+def _commit_release(
+    transaction, db, account_id: str, domain: str, actor: str, now: int
+) -> Optional[str]:
+    """Release `domain` from this account, as one: one of the RELEASE_*
+    outcomes, or None if there was nothing to release.
 
-    Without the registry delete a released domain would stay locked to an
+    - A claim that **enforces** (`verified`, `at_risk`) is **revoked**, not
+      deleted (§6.4): `status: "revoked"`, `verified: False` for the legacy
+      query, `revoked_at`/`revoked_by` stamped. Once a domain has locked people
+      out, who held it and until when is history worth keeping.
+    - A claim that never enforced (`pending`) is **deleted**: there is nothing
+      to remember, and nothing should linger in the list.
+    - A claim **already revoked** is left as it is. Releasing twice must not
+      erase the record the first release kept.
+
+    In every case the registry document goes too, if - and only if - it names
+    this account. Without that a released domain would stay locked to an
     account that no longer claims it, with nothing anyone could do through the
-    API. The ownership check matters just as much the other way: releasing a
-    merely *pending* claim must never free another account's verified domain.
-
-    A registry document of this account's with no claim behind it (only
-    reachable through inconsistent data - the backfill reports it as
-    ORPHANED) is released too, for the same reason §8.3 took the blocklist off
-    this path: otherwise it is a lock with no way out through the API.
+    API; the other way round, releasing a merely *pending* claim must never
+    free another account's verified domain. A registry document of this
+    account's with no claim behind it (inconsistent data - the backfill
+    reports it as ORPHANED) is released too, for the same reason §8.3 took the
+    blocklist off this path: otherwise it is a lock with no way out.
     """
     registry_ref = _registry_ref(db, domain)
     claim_ref = _domains_collection(db, account_id).document(domain)
@@ -272,12 +288,24 @@ def _commit_release(transaction, db, account_id: str, domain: str) -> bool:
     held = registry_ref.get(transaction=transaction)
     ours = held.exists and (held.to_dict() or {}).get("account_id") == account_id
     if not claim.exists and not ours:
-        return False
+        return None
+
+    outcome = RELEASE_DELETED
     if claim.exists:
-        transaction.delete(claim_ref)
+        current = claim_status(claim.to_dict() or {})
+        if current in ENFORCING_STATUSES:
+            transaction.update(
+                claim_ref,
+                {"status": "revoked", "verified": False, "revoked_at": now, "revoked_by": actor},
+            )
+            outcome = RELEASE_REVOKED
+        elif current == "revoked":
+            outcome = RELEASE_ALREADY_REVOKED
+        else:
+            transaction.delete(claim_ref)
     if ours:
         transaction.delete(registry_ref)
-    return True
+    return outcome
 
 
 def _contended() -> HTTPException:
@@ -717,11 +745,21 @@ def release_domain(
     domain: str,
     claims: Dict[str, Any] = Depends(require_bearer_token),
 ) -> dict:
-    """Release a claimed domain.
+    """Release a claimed domain: revoke it if it was enforcing, delete it if not.
 
     Note this can widen who may sign up - a domain that was routing new
     `@customer.com` users into this account stops doing so - which is why it
-    is billing_admin-only and audited.
+    is billing_admin-only and audited. No membership changes (§6.4): everyone
+    already in the account stays exactly where they are.
+
+    A verified or at-risk claim is kept with `status: "revoked"` and audited as
+    `domain.revoked`; a pending claim is deleted and audited as
+    `domain.released`. Releasing an already-revoked claim changes nothing and
+    audits nothing. The domain is free for any account to claim and verify,
+    this one included - verify works directly on a revoked claim.
+
+    The response keeps `released: true` in every case, for any deployed UI
+    that reads it (§10), and says in `revoked` whether the claim was kept.
 
     The path is parsed but NOT checked against the public-provider blocklist:
     a domain added to the list after it was claimed must still be releasable
@@ -733,24 +771,26 @@ def release_domain(
     _get_account_or_404(db, account_id)
     _require_billing_admin(db, account_id, identity)
 
+    now = int(time.time())
     try:
-        released = _commit_release(db.transaction(), db, account_id, domain)
+        outcome = _commit_release(db.transaction(), db, account_id, domain, identity, now)
     except ValueError as exc:
         if _is_exhausted_retries(exc):
             raise _contended() from exc
         raise
-    if not released:
+    if outcome is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="domain not found")
-    logger.audit(
-        {
-            "event": "domain.released",
-            "actor": identity,
-            "account_id": account_id,
-            "domain": domain,
-            "timestamp": int(time.time()),
-        }
-    )
-    return {"domain": domain, "released": True}
+    if outcome != RELEASE_ALREADY_REVOKED:
+        logger.audit(
+            {
+                "event": "domain.revoked" if outcome == RELEASE_REVOKED else "domain.released",
+                "actor": identity,
+                "account_id": account_id,
+                "domain": domain,
+                "timestamp": now,
+            }
+        )
+    return {"domain": domain, "released": True, "revoked": outcome != RELEASE_DELETED}
 
 
 def _find_verified_holder(db, domain: str) -> Optional[str]:

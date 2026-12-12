@@ -605,7 +605,8 @@ def test_an_unreadable_holder_lookup_refuses_rather_than_allows(
 # ---------------------------------------------------------------------------
 
 
-def test_release_removes_the_claim(db, as_caller):
+def test_releasing_a_pending_claim_deletes_it(db, as_caller):
+    """It never enforced anything, so there is no history worth keeping (§6.4)."""
     _seed_account(db)
     _seed_member(db, "acct1", "alice")
     _seed_claim(db, "acct1", "customer.com")
@@ -613,7 +614,7 @@ def test_release_removes_the_claim(db, as_caller):
 
     r = client.delete("/v1/accounts/acct1/domains/customer.com")
     assert r.status_code == 200
-    assert r.json() == {"domain": "customer.com", "released": True}
+    assert r.json() == {"domain": "customer.com", "released": True, "revoked": False}
     assert _stored_claim(db, "acct1", "customer.com") is None
 
 
@@ -693,7 +694,7 @@ def test_a_domain_added_to_the_blocklist_after_it_was_claimed_can_still_be_relea
     as_caller("alice")
 
     assert client.delete("/v1/accounts/acct1/domains/customer.com").status_code == 200
-    assert _stored_claim(db, "acct1", "customer.com") is None
+    assert _stored_claim(db, "acct1", "customer.com")["status"] == "revoked"
 
 
 # ---------------------------------------------------------------------------
@@ -714,7 +715,7 @@ def test_claim_verify_and_release_each_audit_once(db, as_caller, dns, audit_even
     assert [e["event"] for e in audit_events] == [
         "domain.claimed",
         "domain.verified",
-        "domain.released",
+        "domain.revoked",
     ]
     for event in audit_events:
         assert event["actor"] == "alice"
@@ -1569,3 +1570,170 @@ def test_a_stale_read_still_cannot_overwrite_another_holder(db, as_caller, dns):
     assert r.status_code == 409
     assert db._store[REGISTRY]["account_id"] == "acct2"
     assert _stored_claim(db, "acct1", "customer.com")["status"] == "pending"
+
+
+# ---------------------------------------------------------------------------
+# Revoke (§6.4, §10): DELETE keeps a claim that enforced
+# ---------------------------------------------------------------------------
+
+REVOKE_AT = 1_800_000_000
+
+
+@pytest.fixture
+def frozen(monkeypatch):
+    monkeypatch.setattr(domains_routes.time, "time", lambda: REVOKE_AT)
+
+
+def _held(db, status_="verified", account="acct1", **extra):
+    """acct1 (alice) holding customer.com in `status_`, registered."""
+    _seed_account(db, account)
+    _seed_member(db, account, "alice")
+    db.seed(
+        f"billing_accounts/{account}/domains/customer.com",
+        {
+            "domain": "customer.com",
+            "status": status_,
+            "verified": status_ in ("verified", "at_risk"),
+            "verified_at": 1_700_000_000,
+            "claimed_at": 1_699_000_000,
+            "claimed_by": "someone",
+            **domain_claims.claim_defaults(),
+            **extra,
+        },
+    )
+    db.seed(REGISTRY, {"account_id": account, "domain": "customer.com", "verified_at": 1})
+
+
+@pytest.mark.parametrize("status_", ["verified", "at_risk"])
+def test_releasing_an_enforcing_claim_revokes_it_and_keeps_the_document(
+    db, as_caller, frozen, audit_events, status_
+):
+    _held(
+        db, status_, auto_join=True, at_risk_since=REVOKE_AT - 5 if status_ == "at_risk" else None
+    )
+    as_caller("alice")
+
+    r = client.delete("/v1/accounts/acct1/domains/customer.com")
+    assert r.status_code == 200
+    assert r.json() == {"domain": "customer.com", "released": True, "revoked": True}
+
+    claim = _stored_claim(db, "acct1", "customer.com")
+    assert claim["status"] == "revoked"
+    # The legacy collection-group query still reads the boolean.
+    assert claim["verified"] is False
+    assert claim["revoked_at"] == REVOKE_AT
+    assert claim["revoked_by"] == "alice"
+    # History, not a reset: when it was verified and how it was configured stay.
+    assert claim["verified_at"] == 1_700_000_000
+    assert claim["auto_join"] is True
+    assert REGISTRY not in db._store
+    assert [e["event"] for e in audit_events] == ["domain.revoked"]
+    assert audit_events[0]["actor"] == "alice"
+    assert audit_events[0]["timestamp"] == REVOKE_AT
+
+
+def test_a_revoked_claim_shows_as_revoked(db, as_caller):
+    _held(db)
+    as_caller("alice")
+    client.delete("/v1/accounts/acct1/domains/customer.com")
+
+    [claim] = client.get("/v1/accounts/acct1/domains").json()["domains"]
+    assert claim["status"] == "revoked"
+    assert claim["verified"] is False
+
+
+def test_releasing_a_revoked_claim_again_changes_and_audits_nothing(db, as_caller, audit_events):
+    """A second DELETE must not erase the record the first one kept."""
+    _held(db)
+    as_caller("alice")
+    client.delete("/v1/accounts/acct1/domains/customer.com")
+    kept = dict(_stored_claim(db, "acct1", "customer.com"))
+    audit_events.clear()
+
+    r = client.delete("/v1/accounts/acct1/domains/customer.com")
+    assert r.status_code == 200
+    assert r.json() == {"domain": "customer.com", "released": True, "revoked": True}
+    assert _stored_claim(db, "acct1", "customer.com") == kept
+    assert audit_events == []
+
+
+def test_a_revoked_claim_with_our_registry_entry_left_behind_is_cleared(db, as_caller):
+    """Divergent data: revoked, yet still registered to us. A lock with no
+    claim enforcing it, so release takes it out - without touching the claim."""
+    _held(db, "revoked", revoked_at=1, revoked_by="someone")
+    as_caller("alice")
+
+    assert client.delete("/v1/accounts/acct1/domains/customer.com").status_code == 200
+    assert REGISTRY not in db._store
+    assert _stored_claim(db, "acct1", "customer.com")["revoked_by"] == "someone"
+
+
+def test_revoking_never_frees_another_accounts_registry_entry(db, as_caller):
+    """acct1's claim says verified, but the registry names acct2 - divergent.
+    Revoking acct1's claim must leave acct2's lock alone."""
+    _held(db)
+    db.seed(REGISTRY, {"account_id": "acct2", "domain": "customer.com", "verified_at": 1})
+    as_caller("alice")
+
+    assert client.delete("/v1/accounts/acct1/domains/customer.com").status_code == 200
+    assert _stored_claim(db, "acct1", "customer.com")["status"] == "revoked"
+    assert db._store[REGISTRY]["account_id"] == "acct2"
+
+
+def test_a_revoked_domain_is_free_for_another_account(db, as_caller, dns):
+    _two_claimants(db)
+    dns.records = [_token("acct1", "customer.com"), _token("acct2", "customer.com")]
+    assert _verify_as(as_caller, "alice", "acct1").status_code == 200
+    assert client.delete("/v1/accounts/acct1/domains/customer.com").json()["revoked"] is True
+
+    assert _verify_as(as_caller, "bob", "acct2").status_code == 200
+    assert db._store[REGISTRY]["account_id"] == "acct2"
+    # And the old holder cannot now take it back.
+    assert _verify_as(as_caller, "alice", "acct1").status_code == 409
+
+
+def test_the_same_account_can_verify_a_revoked_claim_again(db, as_caller, dns):
+    """§6.4: claimable again, including by the same account. Verify works on the
+    revoked document directly and clears the revocation."""
+    _held(db)
+    dns.records = [_token("acct1", "customer.com")]
+    as_caller("alice")
+    client.delete("/v1/accounts/acct1/domains/customer.com")
+
+    r = client.post("/v1/accounts/acct1/domains/customer.com/verify")
+    assert r.status_code == 200
+    claim = _stored_claim(db, "acct1", "customer.com")
+    assert claim["status"] == "verified"
+    assert claim["verified"] is True
+    assert claim["revoked_at"] is None and claim["revoked_by"] is None
+    assert db._store[REGISTRY]["account_id"] == "acct1"
+
+
+def test_a_claim_revoked_concurrently_is_left_revoked(db, as_caller, audit_events):
+    """The re-verification job revokes the claim between our read and commit.
+    The retry sees `revoked` and leaves the job's record - and its actor -
+    alone."""
+    _held(db, "at_risk")
+
+    def _job_revokes():
+        path = "billing_accounts/acct1/domains/customer.com"
+        db._store[path] = {
+            **db._store[path],
+            "status": "revoked",
+            "verified": False,
+            "revoked_at": 5,
+            "revoked_by": "system:domain-reverification",
+        }
+        db._store.pop(REGISTRY)
+
+    db.interleave(_job_revokes)
+    as_caller("alice")
+
+    r = client.delete("/v1/accounts/acct1/domains/customer.com")
+    assert r.status_code == 200
+    assert r.json()["revoked"] is True
+    assert db.transaction_attempts == 2  # the first commit lost, the retry re-read
+    assert (
+        _stored_claim(db, "acct1", "customer.com")["revoked_by"] == "system:domain-reverification"
+    )
+    assert audit_events == []

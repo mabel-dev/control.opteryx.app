@@ -2,8 +2,9 @@
 
 **Status: the six open questions were reviewed and decided on 2026-12-10 — see
 §13. DOM-1 and DOM-2 (test-only), DOM-3 (schema, policy route), DOM-4
-(registry, transactional verify), DOM-5 (re-verification) and DOM-6 (the
-enforcement function, called from nowhere) are built. None changes sign-up or
+(registry, transactional verify), DOM-5 (re-verification), DOM-6 (the
+enforcement function, called from nowhere) and the DELETE-to-revoke change (§6.4)
+are built. None changes sign-up or
 membership behaviour — nothing enforces yet. Not yet done in
 production: the backfill that carries M1 and M2, and the scheduler and config
 DOM-5's trigger needs (without them it is closed and nothing is re-checked).
@@ -283,7 +284,8 @@ interface, not log decoration).
 |---|---|---|
 | `domain.claimed` | claim created | yes |
 | `domain.verified` | verification succeeds | yes |
-| `domain.released` | claim released | yes → becomes `domain.revoked` |
+| `domain.released` | pending claim deleted | yes — now only for claims that never enforced |
+| `domain.revoked` | enforcing claim released by an admin (§6.4) | new (built) |
 | `domain.policy_changed` | any policy field changed (with before/after) | new |
 | `domain.at_risk` | TXT record missing on re-check | new |
 | `domain.recovered` | record reappears before the grace period ends | new |
@@ -627,6 +629,23 @@ status changed) and stays a delete for a `pending` one — an unverified claim n
 enforced anything, so there is no history worth keeping and no reason to leave
 clutter blocking a re-claim.
 
+**As built.** `_commit_release` decides in one transaction:
+
+| Claim is | DELETE does | Audit | Response |
+|---|---|---|---|
+| `verified` or `at_risk` | `status: "revoked"`, `verified: False`, `revoked_at`/`revoked_by` (the caller) stamped; every other field kept | `domain.revoked` | `{"released": true, "revoked": true}` |
+| `pending` | document deleted | `domain.released` | `{"released": true, "revoked": false}` |
+| already `revoked` | nothing — a second DELETE must not erase what the first kept | none | `{"released": true, "revoked": true}` |
+| missing | 404, unless the registry names this account (orphan), which is cleared | `domain.released` | as pending |
+
+In every row the registry document is deleted if, and only if, it names this
+account. A revoked claim stays in `GET …/domains` with `status: "revoked"`; there
+is deliberately no way to delete it through the API. Re-claiming it with `POST`
+returns the revoked document unchanged (claim is idempotent), and `verify` works on
+it directly — DOM-5's verify already clears `revoked_at`/`revoked_by`. A revoke that
+races the re-verification job's own expiry finds `revoked` on retry and leaves the
+job's record, and its actor, alone.
+
 ### 6.5 `check_assignment` — the single enforcement point
 
 One function, in a new module `app/domain_claims.py` (alongside
@@ -965,7 +984,7 @@ POST   /v1/accounts/{account_id}/domains/{domain}/verify
 DELETE /v1/accounts/{account_id}/domains/{domain}
 ```
 Revoke (document kept, `status: "revoked"`, registry entry deleted) for a verified
-claim; hard delete for a pending one. Response gains `"revoked": true` alongside
+claim; hard delete for a pending one (built — §6.4). Response gains `"revoked"` alongside
 the existing `"released": true`, which is kept for one release so any deployed UI
 does not break.
 
@@ -1336,11 +1355,8 @@ pre-existing duplicate). Migrations M2–M3. Needs DOM-2 to be testable.
   account (REGISTRY DISAGREES) or backed by no enforcing claim (REGISTRY
   ORPHANED). Any of those exits 1.
 
-**Not assigned to any ticket:** §6.4 and §10's change of `DELETE` from a hard
-delete to a *revoke* for verified claims (document kept, `status: "revoked"`,
-`revoked_at`/`revoked_by`, `domain.revoked`). DOM-4's release still hard-deletes,
-now with the registry document. It needs an owner before DOM-7, because once
-enforcement is on, the audit trail of who held a domain is worth keeping.
+**Done after DOM-6, unticketed:** §6.4 and §10's change of `DELETE` from a hard
+delete to a *revoke* for enforcing claims. See §6.4's "As built" table.
 
 **DOM-5 — Re-verification.** The scheduled check, `at_risk`/grace/disable
 transitions, the lock-keeps/auto-join-suspends split (§5), admin notifications via
