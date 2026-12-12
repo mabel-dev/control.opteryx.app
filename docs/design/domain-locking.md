@@ -7,8 +7,9 @@ enforcement function, called from nowhere) and the DELETE-to-revoke change (§6.
 are built and pushed; none changes sign-up or membership behaviour. **DOM-7 (the
 lock on) is pushed.** Production had no domain claims at all when it shipped, so
 it locked nobody on day one; the first verified claim is the lock's first real
-use — see DOM-7's "Done" note. **DOM-8 (auto-join) is built**; its proof of an
-address is `email_confirmed`, not the token (see DOM-8's "Done" note). Not yet done in
+use — see DOM-7's "Done" note. **DOM-8 (auto-join) is pushed**; its proof of an
+address is `email_confirmed`, not the token (see DOM-8's "Done" note). **DOM-10
+(affected users) is built.** Not yet done in
 production: the backfill that carries M1 and M2, and the scheduler and config
 DOM-5's trigger needs (without them it is closed and nothing is re-checked).
 DOM-9 onwards is not built and has not had a line-by-line review.**
@@ -1576,6 +1577,44 @@ the question is not lost; **not a prerequisite for anything above.**
 operationally the most delicate ticket here — it moves people between accounts —
 which is why it is last among the user-visible ones and strictly after the lock
 itself works.
+
+**Done.** In `app/routes/v1/domain_affected.py`, with
+`tests/test_domain_affected.py`. What was decided where §6.3 was silent:
+
+- **Who is affected:** a person (never a service account) with an active or
+  pending membership of another account and a recorded address the claim covers
+  (its domain, or a subdomain under `allow_subdomains`) that is not on the guest
+  list. Every recorded address counts, as for the lock. Only for an enforcing
+  claim; otherwise 409 `claim_not_verified`.
+- **Migrating needs a confirmed address in the domain** — the proof auto-join
+  needs (DOM-8). Otherwise an admin could pull a stranger into their account on
+  an address the stranger never proved. A third blocker beside §6.3's two:
+  `email_not_confirmed`, `sole_billing_admin` (a pending admin does not count as
+  another), `service_account_contact`. Grandfathering needs none of them.
+- **Grandfather** writes `domain_exempt` (with `_by`, `_at`, `_domain`) on the
+  existing row. It only changes an outcome for a *pending* invite — the lock
+  never re-checks an active row — so on an active row it records the decision.
+- **Migrate** deletes the old row and creates the new one in one transaction,
+  which re-reads the old row and writes nothing if it changed. The new row is
+  `new_domain_join_member_doc` plus `migrated_from`: role `member` whatever they
+  were (a body `role` of anything else is 400), age gate stamped. `idp_bound`
+  follows them: set for the new account if it has a policy, cleared if not. The
+  claim's default workspaces are granted `reader`, as for a join. It calls the
+  lock, so conflicting claims refuse it; §11.8's invariant counts it.
+- **Nothing else moves.** The old account, its workspaces and **any grants the
+  person holds in those workspaces** stay as they are — as `remove_member` leaves
+  them. A person who is the last one in their account is reported with
+  `leaves_account_empty` and that account's workspaces, so the admin sees what
+  they would orphan.
+- **Disclosure:** the listing gives the claiming account's admins the other
+  account's id and name for each person — as §10 specifies. It is the one place
+  this design shows one organisation another's identity, justified by the domain
+  being proven theirs; worth knowing before DOM-12 puts it on a screen.
+- **`verify`** now returns `affected_users: {count, sample}` (identity and email
+  of up to five), or `null` if it could not be read; it never fails a
+  verification.
+- The listing scans every member row. Fine at today's size; the first thing to
+  index if it is not.
 
 **DOM-11 — Platform override.** `POST /v1/admin/domains/{domain}/override`,
 `domain_overrides/{id}` with a TTL, required reason, a platform-admin gate (not `require_notification_token`),

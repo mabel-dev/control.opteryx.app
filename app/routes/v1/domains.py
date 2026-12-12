@@ -662,7 +662,15 @@ def verify_domain(
                 "timestamp": int(time.time()),
             }
         )
-    return _domain_out(domain, result["claim"], account_id)
+    out = _domain_out(domain, result["claim"], account_id)
+    # §6.3: verification never moves anyone; it reports who is already in
+    # another account, and the admin decides via `.../affected`. Imported here:
+    # that module imports this one. None if it could not be read - a report
+    # never fails a verification that has already happened.
+    from app.routes.v1.domain_affected import affected_summary
+
+    out["affected_users"] = affected_summary(db, account_id, domain, result["claim"])
+    return out
 
 
 @router.patch("/v1/accounts/{account_id}/domains/{domain}", status_code=status.HTTP_200_OK)

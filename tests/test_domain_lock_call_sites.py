@@ -493,6 +493,7 @@ ENFORCES = {"require_assignment_allowed", "_require_grantees_unlocked"}
 EXPECTED_WRITERS = {
     "accounts.py:create_account",
     "domain_join.py:try_domain_join",
+    "domain_affected.py:act_on_affected",
     "members.py:invite_member",
     "members.py:accept_invite",
     "workspaces.py:create_workspace",
