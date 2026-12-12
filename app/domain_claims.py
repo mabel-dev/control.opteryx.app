@@ -237,32 +237,54 @@ MAX_ADDRESS_LENGTH = 254
 # ===========================================================================
 
 
+def _identity_records(db, identity: str) -> list[dict]:
+    return [
+        snap.to_dict() or {}
+        for snap in db.collection("clients").document(identity).collection("identities").stream()
+    ]
+
+
 def identity_emails(db, identity: str) -> list[str]:
     """Every email recorded for `identity`, de-duplicated, in stored order.
 
     All of them - not the first, as `billing_accounts.identity_email` returns:
     for a lock decision, the first of several is a coin toss (§8.5).
 
-    `clients/{identity}/identities` is authenticate.opteryx's and
-    register.opteryx's document, read here and never written. It records no
-    `email_verified` today: every address in it came from an OAuth provider at
-    registration. So every one counts, which errs toward the lock applying. An
-    entry explicitly marked `email_verified: false` is skipped, so the §8.5 rule
-    "unverified emails are ignored" starts working the day register.opteryx
-    records the flag.
+    `clients/{identity}/identities` is register.opteryx's document, read here
+    and never written. Confirmed or not, every address counts **for the lock**:
+    register.opteryx writes `email_confirmed: false` on every new identity and
+    only its confirm-email link flips it, and in production no identity had
+    been confirmed when DOM-8 was built. Skipping unconfirmed addresses would
+    switch the lock off for everyone. Counting them errs toward the lock
+    applying, which only ever refuses more, never admits more. The join is the
+    opposite case and asks `confirmed_identity_emails` instead.
 
     Returned as stored, not normalised: `check_assignment` normalises, and
     refuses an identity with an address it cannot parse rather than dropping it.
-    Raises on a read failure; callers must treat that as a denial
-    (`check_identity_assignment` does).
+    Raises on a read failure; callers must treat that as a denial.
     """
     emails: list[str] = []
-    for snap in db.collection("clients").document(identity).collection("identities").stream():
-        data = snap.to_dict() or {}
-        if data.get("email_verified") is False:
-            continue
+    for data in _identity_records(db, identity):
         email = data.get("email")
         if email and email not in emails:
+            emails.append(email)
+    return emails
+
+
+def confirmed_identity_emails(db, identity: str) -> list[str]:
+    """The addresses `identity` has PROVEN it controls: `email_confirmed: true`.
+
+    What auto-join (DOM-8) requires before placing anyone in an organisation's
+    account because of their address (§6.1). The access token carries no email
+    and no `email_verified`, and authenticate.opteryx does not record the
+    provider's own verified flag, so register.opteryx's confirm-email link is
+    the only proof there is. `is True`, not truthiness: a missing flag is not a
+    confirmation. Raises on a read failure.
+    """
+    emails: list[str] = []
+    for data in _identity_records(db, identity):
+        email = data.get("email")
+        if email and data.get("email_confirmed") is True and email not in emails:
             emails.append(email)
     return emails
 

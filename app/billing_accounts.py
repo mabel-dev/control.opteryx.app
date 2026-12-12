@@ -304,6 +304,33 @@ def new_genesis_member_doc(identity: str, min_age_ms: int) -> dict[str, Any]:
     }
 
 
+def new_domain_join_member_doc(identity: str, domain: str, min_age_ms: int) -> dict[str, Any]:
+    """Shape for a member row written by domain auto-join (DOM-8).
+
+    domain-locking.md §6.1. **Active**, like `new_genesis_member_doc`: nobody
+    invited them, so there is nothing to accept. `invited_by` is
+    `domain:{domain}` so the row itself says how they got there, and there is
+    no invite to expire. The role is always `member` - never the claim's say-so
+    alone (§3.1): auto-join granting billing_admin would be privilege
+    escalation by sign-up.
+
+    The age gate applies exactly as it does to an accepted invite: `min_age_ms`
+    is the account's `member_min_age_ms` now, passed in by the caller.
+    """
+    now_ms = int(time.time() * 1000)
+    return {
+        "identity": identity,
+        "role": "member",
+        "status": "active",
+        "invited_by": f"domain:{domain}",
+        "invited_at": now_ms,
+        "invite_expires_at": None,
+        "min_age_ms": min_age_ms,
+        "added_at": now_ms,
+        "eligible_at": now_ms + min_age_ms,
+    }
+
+
 def new_service_account_member_doc(identity: str, created_by: str) -> dict[str, Any]:
     """Shape for a service account's `members/{identity}` document.
 

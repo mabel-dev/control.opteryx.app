@@ -7,10 +7,11 @@ enforcement function, called from nowhere) and the DELETE-to-revoke change (§6.
 are built and pushed; none changes sign-up or membership behaviour. **DOM-7 (the
 lock on) is pushed.** Production had no domain claims at all when it shipped, so
 it locked nobody on day one; the first verified claim is the lock's first real
-use — see DOM-7's "Done" note. Not yet done in
+use — see DOM-7's "Done" note. **DOM-8 (auto-join) is built**; its proof of an
+address is `email_confirmed`, not the token (see DOM-8's "Done" note). Not yet done in
 production: the backfill that carries M1 and M2, and the scheduler and config
 DOM-5's trigger needs (without them it is closed and nothing is re-checked).
-DOM-8 onwards is not built and has not had a line-by-line review.**
+DOM-9 onwards is not built and has not had a line-by-line review.**
 
 An organisation claims an email domain. Once the claim is verified, anyone
 signing up with an address in that domain lands in that organisation's billing
@@ -193,7 +194,7 @@ Existing fields (unchanged): `domain`, `claimed_at`, `claimed_by`,
   "auto_join": False,              # default off, see §2
   "default_role": "member",        # "member" ONLY; see below
   "allow_subdomains": False,
-  "default_workspaces": ["customer-analytics"],   # workspace names, not ids
+  "default_workspaces": ["customer_analytics"],   # workspace names, not ids
   "guest_allowlist": ["contractor@customer.com"], # exact addresses, §8.4
   "contact_hint": None,            # optional support address, §6.5
 
@@ -899,6 +900,10 @@ For the self-join path (§6.1) only the token's own verified email is used — t
 the address the user demonstrably controls right now, and it is the one that
 determines which account they land in.
 
+**Superseded by DOM-8 — see below.** The note that follows was written for DOM-6
+and its field name is wrong: register.opteryx's flag is `email_confirmed`, not
+`email_verified`.
+
 **Gap found building DOM-6: nothing records whether an email is verified.**
 `clients/{identity}/identities/*`, written by register.opteryx, holds `email`,
 `provider`, `account_id` and `created_at` — no `email_verified`. Every address
@@ -1200,7 +1205,9 @@ double-click, and the contention errors.
 - Record absent → at-risk, admins notified, **the lock still applies** (asserted
   via `check_assignment` after the check runs — the behavioural assertion, not
   the field) **and auto-join is suspended** (asserted via `/self-join`
-  returning 409). Both halves of §5's split, asserted through behaviour on
+  returning 409). **Done in DOM-8:**
+  `test_an_at_risk_claim_suspends_auto_join_but_keeps_the_lock` in
+  `tests/test_domain_join.py` asserts both halves through behaviour. Both halves of §5's split, asserted through behaviour on
   either side rather than by reading `status`.
 - Notifications fire at detection, halfway through the grace period, and at
   expiry — three sends, not one, and not three for the same stage on repeated
@@ -1506,6 +1513,54 @@ age-gate stamping, `GET /v1/domains/lookup`, `domain.auto_joined`, and the
 conversion of DOM-7's `create_account` refusal into a join where `auto_join` is on
 (§6.1's second trigger). §11.5's tests. The second behaviour-changing deploy, and
 the one that makes the feature's headline behaviour real.
+
+**Done.** In `app/routes/v1/domain_join.py`, with `tests/test_domain_join.py`.
+What changed from the design, and what was decided:
+
+- **The token carries no email.** authenticate.opteryx's `create_access_token`
+  mints `sub`, scopes, billing fields and policies — no `email`, no
+  `email_verified` — so §6.1 step (a) as written would refuse everyone. **The
+  proof of an address is register.opteryx's `email_confirmed: true`** on the
+  identity record, set only by its confirm-email link
+  (`domain_claims.confirmed_identity_emails`; a missing flag is not a
+  confirmation). The confirmed address must be one the deciding lock covers — its
+  domain, or a subdomain under `allow_subdomains`; confirming a different domain,
+  even one the same account holds, proves nothing. Unconfirmed → **403
+  `email_not_confirmed`**, audited as `domain.assignment_blocked`. In production
+  on 2026-12-12 **no identity had been confirmed**, so nobody auto-joins until the
+  web UI prompts for the confirm-email link. Recording the provider's own
+  verified flag at sign-in (authenticate.opteryx) would be a second source of
+  proof; not done.
+- **The lock and the join read different things, deliberately.** The lock counts
+  every recorded address, confirmed or not (counting more only ever refuses
+  more); the join needs a confirmed one. DOM-6's skip of `email_verified: false`
+  is gone — that field never existed. §8.5's "unverified emails are ignored in
+  both directions" therefore holds for the join only.
+- **One join, two triggers.** `try_domain_join` is called by
+  `POST /v1/domains/self-join` (200 / 204 / 403 / 409) and by `create_account`,
+  which returns **200 with the holding account** instead of creating one.
+  Not joinable — `at_risk`, `auto_join` off, a `default_role` other than
+  `member`, or the holding account gone — is the lock's 409 `domain_locked`. A
+  guest-listed person is not auto-joined (204). Already a member anywhere → 409;
+  the member row is written with `create`, so a racing write is never
+  overwritten.
+- **The row:** `new_domain_join_member_doc` — active, `role: member` always,
+  `invited_by: "domain:{domain}"`, no invite expiry, age gate stamped from the
+  account's `member_min_age_ms`. `idp_bound` stamped if the account has an IdP
+  policy, as `accept_invite` does.
+- **Default workspaces are granted `reader`** over the whole workspace — the
+  design named no role, and the least one is the one `default_role: member`'s
+  argument (§3.1) points to. Only a workspace whose namespace is billed to the
+  holding account, not reserved and not soft-deleted; anything else is skipped
+  and audited as `domain.workspace_skipped` with a reason, and the join stands.
+  Grants are written after the member row and are best-effort.
+- **`GET /v1/domains/lookup?email=`** returns `{locked, auto_join, same_account}`,
+  booleans only; `auto_join` is false while at risk; a guest is not locked;
+  rate-limited per identity in-process (30/min, like the connection-test cap).
+- **Audit:** `domain.auto_joined` (with the workspaces granted),
+  `domain.workspace_skipped`, and `policy.created` for each grant.
+- §11.8's structural invariant now expects `domain_join.py:try_domain_join` as a
+  fifth person-membership writer, and it calls the lock.
 
 **DOM-9 — Should cross-organisation workspace grants be permitted at all?**
 (opteryx_access, separate repo.) Reframed from "block foreign GRANT of a

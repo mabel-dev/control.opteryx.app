@@ -391,16 +391,29 @@ def test_identity_emails_returns_every_address_not_the_first(db):
     assert dc.identity_emails(db, "ginny") == ["ginny@gmail.com", "ginny@customer.com"]
 
 
-def test_identity_emails_skips_an_address_marked_unverified(db):
-    """No such flag is written today; when one is, an unverified address is
-    ignored in both directions (§8.5)."""
+def test_the_lock_counts_unconfirmed_addresses(db):
+    """Every production identity is `email_confirmed: false` - skipping those
+    would switch the lock off for everyone. Counting them only ever refuses
+    more."""
     _identity(
         db,
         "ginny",
-        {"email": "ginny@customer.com", "email_verified": False},
+        {"email": "ginny@customer.com", "email_confirmed": False},
         {"email": "ginny@gmail.com"},
     )
-    assert dc.identity_emails(db, "ginny") == ["ginny@gmail.com"]
+    assert dc.identity_emails(db, "ginny") == ["ginny@customer.com", "ginny@gmail.com"]
+
+
+def test_confirmed_identity_emails_needs_the_flag_true_not_merely_present(db):
+    _identity(
+        db,
+        "ginny",
+        {"email": "ginny@customer.com", "email_confirmed": True},
+        {"email": "ginny@partner.org", "email_confirmed": False},
+        {"email": "ginny@gmail.com"},
+        {"email": "ginny@other.org", "email_confirmed": "yes"},
+    )
+    assert dc.confirmed_identity_emails(db, "ginny") == ["ginny@customer.com"]
 
 
 def test_check_identity_assignment_reads_every_address(db):

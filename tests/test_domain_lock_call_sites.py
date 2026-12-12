@@ -181,18 +181,6 @@ def test_the_refusal_has_no_contact_key_when_the_holder_set_none(db, caller):
     assert "holder" not in repr(detail)
 
 
-def test_create_account_is_refused_even_with_auto_join_on_until_dom_8(db, caller):
-    """DOM-7 refuses; it does not join (§12). DOM-8 turns this into a join."""
-    _account(db, "holder", "boss")
-    _lock(db, auto_join=True)
-    _person(db, "ginny", "ginny@customer.com")
-    before = _accounts_in(db)
-    caller("ginny")
-
-    assert client.post("/v1/accounts", json={"name": "x"}).status_code == 409
-    assert _accounts_in(db) == before
-
-
 def test_create_account_counts_the_tokens_email(db, caller):
     _account(db, "holder", "boss")
     _lock(db)
@@ -504,6 +492,7 @@ ENFORCES = {"require_assignment_allowed", "_require_grantees_unlocked"}
 
 EXPECTED_WRITERS = {
     "accounts.py:create_account",
+    "domain_join.py:try_domain_join",
     "members.py:invite_member",
     "members.py:accept_invite",
     "workspaces.py:create_workspace",

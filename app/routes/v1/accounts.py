@@ -24,12 +24,14 @@ from typing import Optional
 from fastapi import APIRouter
 from fastapi import Depends
 from fastapi import HTTPException
+from fastapi import Response
 from fastapi import status
 from pydantic import BaseModel
 
 from app.auth.deps import extract_identity_and_scopes_from_claims
 from app.auth.deps import require_bearer_token
 from app.billing_accounts import MEMBERS_SUBCOLLECTION
+from app.routes.v1.domain_join import try_domain_join
 from app.routes.v1.domain_lock import require_assignment_allowed
 from app.routes.v1.domain_lock import token_email
 from app.billing_accounts import _account_ref
@@ -100,7 +102,9 @@ def _require_active_member(db, account_id: str, identity: str) -> None:
 
 @router.post("/v1/accounts", status_code=status.HTTP_201_CREATED)
 def create_account(
-    body: AccountCreateRequest, claims: Dict[str, Any] = Depends(require_bearer_token)
+    body: AccountCreateRequest,
+    response: Response,
+    claims: Dict[str, Any] = Depends(require_bearer_token),
 ) -> dict:
     """Create a billing account. The caller becomes its first `billing_admin`
     immediately as an active member (not a pending invite) - see
@@ -124,10 +128,19 @@ def create_account(
 
     # The domain lock (domain-locking.md §6.5), before anything is written: a
     # user whose address is in a domain another account has verified does not
-    # get a fresh account of their own - the registration side door. The new
-    # account's id cannot hold any domain, so the check is "is this person
-    # locked anywhere". DOM-8 turns the refusal into a join where the claim
-    # has `auto_join` on; until then it is a 409.
+    # get a fresh account of their own - the registration side door. Where the
+    # claim auto-joins they are placed in THAT account instead (§6.1's second
+    # trigger): they asked for a billing account and get the right one, with a
+    # 200 naming it rather than a 201 for one created. Otherwise
+    # `try_domain_join` refuses (409 domain_locked, 403 email_not_confirmed).
+    joined = try_domain_join(db, identity, actor=identity, target_account_id=account_ref.id)
+    if joined is not None:
+        response.status_code = status.HTTP_200_OK
+        holder = _account_ref(db, joined["account_id"]).get()
+        return _account_out(joined["account_id"], holder.to_dict() or {})
+
+    # No lock applies. Asked again through the one helper every membership
+    # write calls, so this site cannot drift from the others.
     require_assignment_allowed(
         db,
         identity=identity,
