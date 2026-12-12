@@ -33,7 +33,12 @@ async def lifespan(app: FastAPI):
     yield
 
 
-service = FastAPI(title="Opteryx Control Service", default_response_class=JSONResponse, lifespan=lifespan)
+service = FastAPI(
+    title="Opteryx Control Service",
+    default_response_class=JSONResponse,
+    lifespan=lifespan,
+    servers=[{"url": "https://control.opteryx.app"}],
+)
 
 # The platform maintenance switch. Added BEFORE CORS so CORSMiddleware wraps it
 # (the last-added middleware runs outermost) and a 503 still carries the CORS

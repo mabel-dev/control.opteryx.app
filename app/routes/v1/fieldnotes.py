@@ -438,7 +438,7 @@ def _listing(workspace: str, claims: Optional[Dict[str, Any]]) -> Dict[str, Any]
     }
 
 
-@router.get(FIELDNOTES_PATH)
+@router.get(FIELDNOTES_PATH, openapi_extra={"x-auth-optional": True})
 def list_fieldnotes(
     workspace: str,
     claims: Optional[Dict[str, Any]] = Depends(optional_bearer_token),
@@ -451,6 +451,7 @@ def list_fieldnotes(
     DEPRECATED_PATH,
     summary="List Fieldnotes (old /notebooks path)",
     deprecated=True,
+    openapi_extra={"x-auth-optional": True},
     dependencies=[Depends(_mark_deprecated)],
 )
 def list_notebooks(
@@ -469,9 +470,10 @@ def list_notebooks(
     DEPRECATED_PATH + "/{name}",
     summary="Get Fieldnote (old /notebooks path)",
     deprecated=True,
+    openapi_extra={"x-auth-optional": True},
     dependencies=[Depends(_mark_deprecated)],
 )
-@router.get(FIELDNOTES_PATH + "/{name}")
+@router.get(FIELDNOTES_PATH + "/{name}", openapi_extra={"x-auth-optional": True})
 def get_fieldnote(
     workspace: str,
     name: str,

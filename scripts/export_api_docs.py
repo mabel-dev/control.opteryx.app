@@ -89,6 +89,10 @@ def _build_openapi(app, audience: str) -> dict:
         servers=getattr(app, "servers", None),
     )
 
+    from app.docs import add_security
+
+    add_security(schema)
+
     paths = schema.get("paths", {})
     for path in list(paths):
         path_item = paths[path]
