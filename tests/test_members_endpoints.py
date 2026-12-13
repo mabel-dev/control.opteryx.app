@@ -47,6 +47,33 @@ def db(monkeypatch):
     return fake
 
 
+class _Bells:
+    """`notifications.create` / `dismiss`, recorded. `fail` makes create raise."""
+
+    def __init__(self):
+        self.created = {}  # (identity, id) -> fields
+        self.dismissed = []
+        self.fail = False
+
+    def create(self, identity, notification_id=None, **fields):
+        if self.fail:
+            raise RuntimeError("firestore unavailable")
+        self.created.setdefault((identity, notification_id), fields)
+        return {"id": notification_id}
+
+    def dismiss(self, identity, notification_id):
+        self.dismissed.append((identity, notification_id))
+        return True
+
+
+@pytest.fixture(autouse=True)
+def bells(monkeypatch):
+    fake = _Bells()
+    monkeypatch.setattr("app.routes.v1.members.notifications.create", fake.create)
+    monkeypatch.setattr("app.routes.v1.members.notifications.dismiss", fake.dismiss)
+    return fake
+
+
 @pytest.fixture
 def as_identity():
     def _set(identity):
@@ -140,6 +167,9 @@ def test_invite_success_calls_register_and_creates_pending_doc(db, as_identity):
     assert kwargs["json"]["invitee_email"] == "new@example.com"
     assert kwargs["json"]["account_id"] == "acct1"
     assert kwargs["json"]["account_name"] == "Acme Corp"
+    # The email's button: Billing, where the invite is shown with Accept and
+    # Decline. Unset, register derived a page that does not exist.
+    assert kwargs["json"]["accept_url"] == "https://opteryx.app/studio/billing.html"
 
     stored = db._store["billing_accounts/acct1/members/newuser"]
     assert stored["status"] == "pending"
@@ -554,3 +584,104 @@ def test_patch_role_by_billing_admin_succeeds(db, as_identity):
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+
+# ---------------------------------------------------------------------------
+# The invitee's bell
+# ---------------------------------------------------------------------------
+
+
+def _invite(identity="newuser", role="member"):
+    with patch("app.routes.v1.members.requests.post", return_value=_mock_register_response()):
+        return client.post(
+            "/v1/accounts/acct1/members",
+            json={"identity": identity, "email": "new@example.com", "role": role},
+            headers={"Authorization": "Bearer abc123"},
+        )
+
+
+def test_an_invite_notifies_the_invitee(db, as_identity, bells):
+    _seed_account(db)
+    _seed_member(db, "acct1", "alice")
+    as_identity("alice")
+
+    doc = _invite().json()
+    [(who, nid)] = bells.created
+    fields = bells.created[(who, nid)]
+    assert who == "newuser"
+    assert nid == f"invite-acct1-{doc['invited_at']}"
+    assert fields["kind"] == "billing.invited"
+    assert fields["title"] == "You've been invited to Acme Corp"
+    assert "alice invited you to join Acme Corp as a member" in fields["body"]
+    assert fields["target"] == {"url": "/studio/billing.html"}
+    assert fields["severity"] == "action"
+    assert fields["expires_at"] == doc["invite_expires_at"]
+
+
+def test_an_admin_invite_says_administrator(db, as_identity, bells):
+    _seed_account(db)
+    _seed_member(db, "acct1", "alice")
+    as_identity("alice")
+    _invite(role="billing_admin")
+    [fields] = bells.created.values()
+    assert "as an administrator" in fields["body"]
+
+
+def test_a_failed_notification_does_not_cost_the_invite(db, as_identity, bells):
+    _seed_account(db)
+    _seed_member(db, "acct1", "alice")
+    as_identity("alice")
+    bells.fail = True
+
+    assert _invite().status_code == 201
+    assert db._store["billing_accounts/acct1/members/newuser"]["status"] == "pending"
+
+
+def test_no_notification_when_the_email_fails(db, as_identity, bells):
+    """The invite is rolled back, so there is nothing to be told about."""
+    _seed_account(db)
+    _seed_member(db, "acct1", "alice")
+    as_identity("alice")
+    with patch(
+        "app.routes.v1.members.requests.post", return_value=_mock_register_response(status_code=500)
+    ):
+        r = client.post(
+            "/v1/accounts/acct1/members",
+            json={"identity": "newuser", "email": "new@example.com", "role": "member"},
+            headers={"Authorization": "Bearer abc123"},
+        )
+    assert r.status_code == 502
+    assert bells.created == {}
+
+
+def test_accepting_dismisses_the_bell(db, as_identity, bells):
+    _seed_account(db)
+    _seed_member(db, "acct1", "invitee", role="member", status_="pending", invited_at=42)
+    db.seed("clients/invitee/identities/google", {"email": "invitee@example.org"})
+    as_identity("invitee")
+
+    r = client.post("/v1/accounts/acct1/members/invitee/accept", headers={"Authorization": "Bearer t"})
+    assert r.status_code == 200
+    assert bells.dismissed == [("invitee", "invite-acct1-42")]
+
+
+@pytest.mark.parametrize("caller", ["invitee", "alice"])
+def test_declining_or_withdrawing_dismisses_the_bell(db, as_identity, bells, caller):
+    _seed_account(db)
+    _seed_member(db, "acct1", "alice")
+    _seed_member(db, "acct1", "invitee", role="member", status_="pending", invited_at=42)
+    as_identity(caller)
+
+    assert client.delete("/v1/accounts/acct1/members/invitee").status_code == 200
+    assert bells.dismissed == [("invitee", "invite-acct1-42")]
+
+
+def test_removing_an_active_member_touches_no_bell(db, as_identity, bells):
+    _seed_account(db)
+    _seed_member(db, "acct1", "alice")
+    _seed_member(db, "acct1", "bob", role="member")
+    as_identity("alice")
+
+    assert client.delete("/v1/accounts/acct1/members/bob").status_code == 200
+    assert bells.dismissed == []

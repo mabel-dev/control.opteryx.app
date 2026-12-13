@@ -150,7 +150,9 @@ In order:
    24 hours.
 4. Do they already belong to, or have a pending invite on, any billing
    account? Self-join never moves anyone; the holder's admins use **People
-   elsewhere › Move here**.
+   elsewhere › Move here**. A pending invite (even an expired one) shows on
+   their Billing page with Accept / Decline - `GET /v1/invitations/me` as
+   them returns it, with `blocked` if the lock would refuse the accept.
 5. Is their address on the guest list? Guests are never joined.
 
 `GET /v1/domains/me` as the person returns the same answer the web app shows.
@@ -189,6 +191,7 @@ Default workspaces that were not granted are audited as
 | `domain.verified` | admin | first verification |
 | `domain.policy_changed` | admin | policy edit, with `before` / `after` |
 | `domain.revoked` / `domain.released` | admin | removed (enforcing / pending) |
+| `domain.cleared` | admin | a Lapsed (revoked) claim removed from the list (`DELETE …?clear=true`) |
 | `domain.at_risk` | `system:domain-reverification` | record went missing |
 | `domain.recovered` | scheduler or admin | record back |
 | `domain.enforcement_disabled` | `system:domain-reverification` | grace period ran out |

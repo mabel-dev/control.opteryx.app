@@ -64,7 +64,7 @@ Claiming is idempotent: claiming a domain this account already holds returns the
 | --- | --- | --- |
 | 400 | `'<domain>' is not a valid domain name` | Not a domain. |
 | 400 | `<domain> is a public email provider and cannot be claimed by an account` | Gmail, Outlook, iCloud, Yahoo, Proton and similar. |
-| 409 | `this domain is already verified by another account` | Another billing account holds it. An unverified claim elsewhere does not block you. |
+| 409 | `domain_held_by_another_account` | Another billing account holds it. An unverified claim elsewhere does not block you. |
 | 504 | `dependent service unavailable: firestore` | Retry. |""",
 )
 
@@ -87,7 +87,7 @@ A lookup that failed and a record that is missing are different errors, on purpo
 | 400 | `dns_lookup_failed` | The lookup itself failed. If you have just published the record, DNS may not have propagated yet. |
 | 400 | `record_not_found` | The lookup worked, but no TXT record matched - including when there is no record at the name at all. `records_found` says how many TXT records were there. |
 | 404 | | `domain has not been claimed` |
-| 409 | | `this domain is already verified by another account` |
+| 409 | `domain_held_by_another_account` | Another account verified it first. |
 | 503 | `contended` | Another request was changing this domain at the same moment. Retry. |
 | 504 | | Retry. |""",
 )
@@ -123,9 +123,9 @@ RELEASE_DOMAIN = docs_metadata(
 
 {_ADMIN}
 
-No body. A verified or at-risk claim is kept as `status: "revoked"`, so its history stays readable; a pending claim is deleted. Removing a claim that is already revoked changes nothing.
+No body. A verified or at-risk claim is kept as `status: "revoked"` (shown as *Lapsed*), so its history stays readable; a pending claim is deleted. Removing a claim that is already revoked changes nothing - unless you pass **`?clear=true`**, which deletes it from the list.
 
-Returns **200** `{{"domain", "released": true, "revoked": <whether the claim was kept>}}`. To lock the domain again, verify it again - the DNS record is the same, and **the claim's previous policy (including `auto_join`) comes back with it**.
+Returns **200** `{{"domain", "released": true, "revoked": <whether the claim is still kept>}}`. To lock the domain again, verify it again - the DNS record is the same. A revoked claim verified again **brings its previous policy back (including `auto_join`)**; a cleared one starts fresh.
 
 | Status | `detail` |
 | --- | --- |
@@ -261,6 +261,8 @@ INVITE_MEMBER = docs_metadata(
 
 409 if they already belong to, or have a pending invite on, another billing account. Re-inviting someone still pending on this account restarts their 7-day window.
 
+The invitee is emailed, and notified in Studio (an `action` notification opening Billing, which expires with the invite and is dismissed when it is accepted, declined or withdrawn). They see it with `GET /v1/invitations/me`.
+
 **If the invitee's email domain is managed by another organisation**, they can only be added to that organisation's billing account, and the invite is refused with 409 `domain_locked` - no email is sent. Their organisation's administrators must invite them. The refusal never names that organisation. `GET /v1/domains/lookup` checks an address before inviting.""",
 )
 
@@ -268,4 +270,22 @@ ACCEPT_INVITE = docs_metadata(
     description="""Accept your pending invite to this billing account.
 
 **If your email domain is managed by a different organisation**, accepting is refused with 409 `domain_locked`: your addresses tie you to that organisation's billing account.""",
+)
+
+MY_INVITATION = docs_metadata(
+    summary="Your pending invite",
+    description="""Your pending invite to a billing account, if you have one. Always **200**.
+
+`{"invitation": null}` when there is none. Otherwise:
+
+| Field | |
+|---|---|
+| `identity` | You - the `{identity}` in the accept and decline paths. |
+| `account_id`, `account_name` | The billing account inviting you. |
+| `role` | `member` or `billing_admin`. |
+| `invited_by` | Who sent it. |
+| `expires_at`, `expired` | Invites last 7 days. An expired invite still counts as your membership until you decline it. |
+| `blocked` | `null`, or why accepting would be refused - `{"error": "domain_locked", "message", "contact"}` when your email domain is managed by a different organisation. Decline it instead. |
+
+Accept with `POST /v1/accounts/{account_id}/members/{your identity}/accept`; decline with `DELETE /v1/accounts/{account_id}/members/{your identity}`. While an invite is pending you can't create a billing account or join your organisation's.""",
 )

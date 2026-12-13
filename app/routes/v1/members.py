@@ -28,6 +28,8 @@ from fastapi import HTTPException
 from fastapi import status
 from pydantic import BaseModel
 
+from app import domain_claims
+from app import notifications
 from app.routes.v1 import domain_docs
 from app.routes.v1.domain_lock import require_assignment_allowed
 from app.routes.v1.domain_lock import token_email
@@ -59,6 +61,57 @@ VALID_ROLES = {"billing_admin", "member"}
 # "https://{service}.opteryx.app".
 _REGISTER_URL_ENV = "REGISTER_URL"
 _REGISTER_URL_DEFAULT = "https://register.opteryx.app"
+
+# Where the invite email's button goes: Billing, which shows a pending invite
+# with Accept / Decline (`GET /v1/invitations/me`). Without it register.opteryx
+# derived `{FRONTEND_URL}/accounts/{id}/accept-invite`, a page that never
+# existed - every invite email linked to a 404.
+_STUDIO_URL_ENV = "STUDIO_URL"
+_STUDIO_URL_DEFAULT = "https://opteryx.app"
+INVITE_ACCEPT_PATH = "/studio/billing.html"
+
+
+def _invite_notification_id(account_id: str, invited_at) -> str:
+    """One bell per invite: a re-invite (fresh `invited_at`) is a new one, a
+    retried request for the same invite is the same one."""
+    return f"invite-{account_id}-{invited_at}"
+
+
+def _notify_invitee(invitee: str, account_id: str, account_name: str, doc: dict) -> None:
+    """Tell the invitee in Studio as well as by email. The bell opens Billing,
+    where the invite is shown with Accept / Decline, and expires with it.
+
+    Best-effort: notifications live in another database, so this cannot share
+    the invite's write, and a bell that failed must not cost the invite - the
+    email is still sent and Billing still shows it.
+    """
+    as_ = "an administrator" if doc.get("role") == "billing_admin" else "a member"
+    try:
+        notifications.create(
+            invitee,
+            notification_id=_invite_notification_id(account_id, doc.get("invited_at")),
+            kind="billing.invited",
+            title=f"You've been invited to {account_name}",
+            body=(
+                f"{doc.get('invited_by')} invited you to join {account_name} as {as_}. "
+                "Accept or decline it on Billing."
+            ),
+            target={"url": INVITE_ACCEPT_PATH},
+            severity="action",
+            expires_at=doc.get("invite_expires_at"),
+        )
+    except Exception as exc:  # noqa: BLE001 - the invite stands without its bell
+        logger.error(f"invite_member: notification failed for {invitee}: {exc}")
+
+
+def _dismiss_invite_notification(invitee: str, account_id: str, member: dict) -> None:
+    """The invite was accepted, declined or withdrawn: its bell is done with."""
+    try:
+        notifications.dismiss(
+            invitee, _invite_notification_id(account_id, member.get("invited_at"))
+        )
+    except Exception as exc:  # noqa: BLE001 - a stale bell is harmless; it expires
+        logger.warning(f"invite notification not dismissed for {invitee}: {exc}")
 
 
 class InviteMemberRequest(BaseModel):
@@ -141,6 +194,8 @@ def _send_invite_email(*, invitee_email: str, account_id: str, account_name: str
                 "invitee_email": invitee_email,
                 "account_id": account_id,
                 "account_name": account_name,
+                "accept_url": get_config(_STUDIO_URL_ENV, _STUDIO_URL_DEFAULT).rstrip("/")
+                + INVITE_ACCEPT_PATH,
             },
             headers={"Authorization": authorization},
             timeout=5.0,
@@ -266,6 +321,7 @@ def invite_member(
         member_ref.delete()
         raise
 
+    _notify_invitee(invitee, account_id, account.get("name") or account_id, doc)
     return doc
 
 
@@ -371,6 +427,7 @@ def accept_invite(
         "eligible_at": eligible_at,
     }
     _member_ref(db, account_id, identity).update(updates)
+    _dismiss_invite_notification(identity, account_id, member)
     member.update(updates)
 
     # A member joining a policy-bound account has to pick up `idp_bound`, or
@@ -381,6 +438,59 @@ def accept_invite(
         set_idp_bound(db, identity, account_id=account_id, bound=True)
 
     return member
+
+
+@router.get("/v1/invitations/me", status_code=status.HTTP_200_OK, **domain_docs.MY_INVITATION)
+def my_invitation(claims: Dict[str, Any] = Depends(require_bearer_token)) -> dict:
+    """The caller's pending invite, if they have one, so Billing can offer it.
+
+    Nothing else shows it: `GET /v1/accounts` lists active memberships only,
+    so someone with a pending invite saw "no account" - and creating one, or
+    joining their organisation, was refused because of the invite they could
+    not see. Accepting is `POST .../members/{identity}/accept`; declining is
+    `DELETE .../members/{identity}` as themselves.
+
+    `blocked` is the domain lock's answer for accepting - the same check
+    `accept_invite` makes, read-only and unaudited - so the page can say
+    "decline it" rather than offer an Accept that can only fail. `expired`
+    invites are returned too: an expired row still occupies the caller's one
+    membership slot until it is declined.
+    """
+    identity, _ = extract_identity_and_scopes_from_claims(claims)
+    db = _get_firestore_client(database=get_config("CLIENTS_FIRESTORE_DATABASE", "(default)"))
+    member = find_existing_membership(db, identity)
+    if not member or member.get("status") != "pending":
+        return {"invitation": None}
+    account_id = member["_account_id"]
+    account_snap = _account_ref(db, account_id).get()
+    if not account_snap.exists:
+        return {"invitation": None}
+
+    blocked = None
+    try:
+        emails = domain_claims.identity_emails(db, identity)
+        for email in token_email(claims):
+            if email not in emails:
+                emails.append(email)
+        decision = domain_claims.check_assignment(db, emails, account_id, existing_member=member)
+        if not decision.allowed:
+            blocked = domain_claims.denial_body(decision)
+    except Exception as exc:  # noqa: BLE001 - unknown here; accept decides
+        logger.warning(f"my_invitation: lock check failed for {identity}: {exc}")
+
+    expires_at = member.get("invite_expires_at")
+    return {
+        "invitation": {
+            "identity": identity,
+            "account_id": account_id,
+            "account_name": (account_snap.to_dict() or {}).get("name") or account_id,
+            "role": member.get("role"),
+            "invited_by": member.get("invited_by"),
+            "expires_at": expires_at,
+            "expired": expires_at is not None and int(time.time() * 1000) > expires_at,
+            "blocked": blocked,
+        }
+    }
 
 
 def _service_accounts_contacted_by(db, account_id: str, identity: str) -> List[str]:
@@ -479,6 +589,8 @@ def remove_member(
         )
 
     _member_ref(db, account_id, identity).delete()
+    if target.get("status") == "pending":  # declined, or withdrawn by an admin
+        _dismiss_invite_notification(identity, account_id, target)
 
     # Clear the flag on the way out. Leaving it set on someone who is no
     # longer a member points them at a policy they are not subject to, and

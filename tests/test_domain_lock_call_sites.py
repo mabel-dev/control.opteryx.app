@@ -49,6 +49,13 @@ def db(monkeypatch):
     return fake
 
 
+@pytest.fixture(autouse=True)
+def no_bells(monkeypatch):
+    """Invites and accepts touch the notifications database; not under test here."""
+    monkeypatch.setattr(members.notifications, "create", lambda *a, **k: {})
+    monkeypatch.setattr(members.notifications, "dismiss", lambda *a, **k: True)
+
+
 @pytest.fixture
 def caller():
     def _set(identity, **claims):
@@ -568,3 +575,93 @@ def test_genesis_is_reached_only_through_create_workspace():
         "_bootstrap_genesis_policies->create_genesis_policies",
         "create_workspace->_bootstrap_genesis_policies",
     }
+
+
+# ---------------------------------------------------------------------------
+# GET /v1/invitations/me - the pending invite, and whether the lock allows it
+# ---------------------------------------------------------------------------
+
+
+def _my_invitation():
+    r = client.get("/v1/invitations/me", headers=AUTH)
+    assert r.status_code == 200
+    return r.json()["invitation"]
+
+
+def test_no_invite_is_null(db, caller):
+    _account(db, "acct1", "alice")
+    caller("ginny")
+    assert _my_invitation() is None
+
+
+def test_an_active_membership_is_not_an_invite(db, caller):
+    _account(db, "acct1", "alice")
+    caller("alice")
+    assert _my_invitation() is None
+
+
+def test_a_pending_invite_is_returned_unblocked(db, caller, audits):
+    _account(db, "acct1", "alice")
+    _member(db, "acct1", "ginny", status_="pending", invited_by="alice",
+            invite_expires_at=9_999_999_999_999)
+    _person(db, "ginny", "ginny@example.org")
+    caller("ginny")
+
+    invite = _my_invitation()
+    assert invite["account_id"] == "acct1"
+    assert invite["account_name"] == "acct1"
+    assert invite["role"] == "member"
+    assert invite["invited_by"] == "alice"
+    assert invite["expired"] is False
+    assert invite["blocked"] is None
+    assert audits == []  # a read: nothing audited
+
+
+def test_an_invite_the_lock_refuses_says_so_without_auditing(db, caller, audits):
+    """Invited elsewhere, but the domain is held: accept would be 409, so the
+    page offers Decline instead. Reading that is not an attempt - no audit."""
+    _account(db, "holder", "boss")
+    _account(db, "acct1", "alice")
+    _member(db, "acct1", "ginny", status_="pending", invite_expires_at=9_999_999_999_999)
+    _person(db, "ginny", "ginny@customer.com")
+    _lock(db)
+    caller("ginny")
+
+    invite = _my_invitation()
+    assert invite["blocked"]["error"] == "domain_locked"
+    assert "customer.com" in invite["blocked"]["message"]
+    assert "holder" not in str(invite["blocked"])  # never names the holder
+    assert _blocked(audits) == []
+
+
+def test_an_invite_from_the_holding_account_is_not_blocked(db, caller):
+    _account(db, "holder", "boss")
+    _member(db, "holder", "ginny", status_="pending", invite_expires_at=9_999_999_999_999)
+    _person(db, "ginny", "ginny@customer.com")
+    _lock(db)
+    caller("ginny")
+
+    assert _my_invitation()["blocked"] is None
+
+
+def test_an_expired_invite_is_still_returned(db, caller):
+    """It still occupies the one membership slot, so it has to be visible to
+    be declined."""
+    _account(db, "acct1", "alice")
+    _member(db, "acct1", "ginny", status_="pending", invite_expires_at=2)
+    _person(db, "ginny", "ginny@example.org")
+    caller("ginny")
+
+    assert _my_invitation()["expired"] is True
+
+
+def test_declining_your_own_invite_frees_the_slot(db, caller):
+    """Decline is DELETE as yourself - no admin needed - and afterwards there
+    is no invite."""
+    _account(db, "acct1", "alice")
+    _member(db, "acct1", "ginny", status_="pending", invite_expires_at=9_999_999_999_999)
+    _person(db, "ginny", "ginny@example.org")
+    caller("ginny")
+
+    assert client.delete("/v1/accounts/acct1/members/ginny", headers=AUTH).status_code == 200
+    assert _my_invitation() is None

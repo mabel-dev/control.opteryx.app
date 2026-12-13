@@ -41,6 +41,7 @@ from typing import Optional
 from fastapi import APIRouter
 from fastapi import Depends
 from fastapi import HTTPException
+from fastapi import Query
 from fastapi import status
 from google.api_core.exceptions import Aborted
 from google.api_core.exceptions import AlreadyExists
@@ -180,10 +181,21 @@ def _registry_ref(db, domain: str):
     return db.collection(VERIFIED_DOMAINS_COLLECTION).document(domain)
 
 
+HELD_BY_ANOTHER = "domain_held_by_another_account"
+
+
 def _held_by_another(domain: str) -> HTTPException:
+    """409 for a domain another billing account holds verified.
+
+    The `{error, message}` shape every other domain refusal uses: the Billing
+    page words this from the code, and `message` is there for everyone else.
+    """
     return HTTPException(
         status_code=status.HTTP_409_CONFLICT,
-        detail="this domain is already verified by another account",
+        detail={
+            "error": HELD_BY_ANOTHER,
+            "message": "Another billing account has already verified this domain.",
+        },
     )
 
 
@@ -260,11 +272,12 @@ def _commit_verification(transaction, db, account_id: str, domain: str, updates:
 RELEASE_DELETED = "deleted"  # a claim that never enforced, gone
 RELEASE_REVOKED = "revoked"  # an enforcing claim, kept as history
 RELEASE_ALREADY_REVOKED = "already_revoked"  # nothing to change
+RELEASE_CLEARED = "cleared"  # a revoked claim, cleared from the list on request
 
 
 @firestore.transactional
 def _commit_release(
-    transaction, db, account_id: str, domain: str, actor: str, now: int
+    transaction, db, account_id: str, domain: str, actor: str, now: int, clear: bool = False
 ) -> Optional[str]:
     """Release `domain` from this account, as one: one of the RELEASE_*
     outcomes, or None if there was nothing to release.
@@ -275,8 +288,13 @@ def _commit_release(
       out, who held it and until when is history worth keeping.
     - A claim that never enforced (`pending`) is **deleted**: there is nothing
       to remember, and nothing should linger in the list.
-    - A claim **already revoked** is left as it is. Releasing twice must not
-      erase the record the first release kept.
+    - A claim **already revoked** (lapsed, or removed before) is left as it
+      is - unless `clear`, when it is deleted so it leaves the list. Only an
+      explicit `clear` may: a plain release that finds the claim revoked has
+      raced the re-check (or another admin), and must not erase the record
+      the first revocation kept. Cleared, it locks nobody and the earlier
+      audit event is the lasting record; its policy goes too, so added again
+      the domain starts fresh.
 
     In every case the registry document goes too, if - and only if - it names
     this account. Without that a released domain would stay locked to an
@@ -305,7 +323,11 @@ def _commit_release(
             )
             outcome = RELEASE_REVOKED
         elif current == "revoked":
-            outcome = RELEASE_ALREADY_REVOKED
+            if clear:
+                transaction.delete(claim_ref)
+                outcome = RELEASE_CLEARED
+            else:
+                outcome = RELEASE_ALREADY_REVOKED
         else:
             transaction.delete(claim_ref)
     if ours:
@@ -844,6 +866,7 @@ def update_domain_policy(
 def release_domain(
     account_id: str,
     domain: str,
+    clear: bool = Query(False, description="Clear a lapsed (revoked) domain from the list."),
     claims: Dict[str, Any] = Depends(require_bearer_token),
 ) -> dict:
     """Release a claimed domain: revoke it if it was enforcing, delete it if not.
@@ -855,8 +878,9 @@ def release_domain(
 
     A verified or at-risk claim is kept with `status: "revoked"` and audited as
     `domain.revoked`; a pending claim is deleted and audited as
-    `domain.released`. Releasing an already-revoked claim changes nothing and
-    audits nothing. The domain is free for any account to claim and verify,
+    `domain.released`. Releasing an already-revoked (lapsed) claim changes
+    nothing and audits nothing - unless `clear=true`, which deletes it from
+    the list, audited as `domain.cleared`. The domain is free for any account to claim and verify,
     this one included - verify works directly on a revoked claim.
 
     The response keeps `released: true` in every case, for any deployed UI
@@ -874,7 +898,9 @@ def release_domain(
 
     now = int(time.time())
     try:
-        outcome = _commit_release(db.transaction(), db, account_id, domain, identity, now)
+        outcome = _commit_release(
+            db.transaction(), db, account_id, domain, identity, now, clear=clear
+        )
     except ValueError as exc:
         if _is_exhausted_retries(exc):
             raise _contended() from exc
@@ -882,16 +908,21 @@ def release_domain(
     if outcome is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="domain not found")
     if outcome != RELEASE_ALREADY_REVOKED:
+        event = {RELEASE_REVOKED: "domain.revoked", RELEASE_CLEARED: "domain.cleared"}
         logger.audit(
             {
-                "event": "domain.revoked" if outcome == RELEASE_REVOKED else "domain.released",
+                "event": event.get(outcome, "domain.released"),
                 "actor": identity,
                 "account_id": account_id,
                 "domain": domain,
                 "timestamp": now,
             }
         )
-    return {"domain": domain, "released": True, "revoked": outcome != RELEASE_DELETED}
+    return {
+        "domain": domain,
+        "released": True,
+        "revoked": outcome in (RELEASE_REVOKED, RELEASE_ALREADY_REVOKED),
+    }
 
 
 def _find_verified_holder(db, domain: str) -> Optional[str]:

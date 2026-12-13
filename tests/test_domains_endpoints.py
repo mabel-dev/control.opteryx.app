@@ -254,6 +254,12 @@ def test_cannot_claim_a_domain_verified_by_another_account(db, as_caller):
 
     r = client.post("/v1/accounts/acct2/domains", json={"domain": "customer.com"})
     assert r.status_code == 409
+    # The code the Billing page words this refusal from; and a message for
+    # everyone else.
+    assert r.json()["detail"] == {
+        "error": "domain_held_by_another_account",
+        "message": "Another billing account has already verified this domain.",
+    }
 
 
 def test_unverified_claim_elsewhere_is_not_an_obstacle(db, as_caller):
@@ -1642,19 +1648,49 @@ def test_a_revoked_claim_shows_as_revoked(db, as_caller):
     assert claim["verified"] is False
 
 
-def test_releasing_a_revoked_claim_again_changes_and_audits_nothing(db, as_caller, audit_events):
-    """A second DELETE must not erase the record the first one kept."""
+def test_removing_a_lapsed_claim_clears_it_from_the_list(db, as_caller, audit_events):
+    """A second DELETE - Remove on a Lapsed domain - takes it out of the list.
+    The `domain.revoked` event from the first is the lasting record."""
     _held(db)
     as_caller("alice")
     client.delete("/v1/accounts/acct1/domains/customer.com")
-    kept = dict(_stored_claim(db, "acct1", "customer.com"))
+    assert [e["event"] for e in audit_events] == ["domain.revoked"]
     audit_events.clear()
 
-    r = client.delete("/v1/accounts/acct1/domains/customer.com")
-    assert r.status_code == 200
-    assert r.json() == {"domain": "customer.com", "released": True, "revoked": True}
+    # A plain DELETE again is a no-op: it may have raced the re-check.
+    kept = dict(_stored_claim(db, "acct1", "customer.com"))
+    again = client.delete("/v1/accounts/acct1/domains/customer.com")
+    assert again.json() == {"domain": "customer.com", "released": True, "revoked": True}
     assert _stored_claim(db, "acct1", "customer.com") == kept
     assert audit_events == []
+
+    r = client.delete("/v1/accounts/acct1/domains/customer.com?clear=true")
+    assert r.status_code == 200
+    assert r.json() == {"domain": "customer.com", "released": True, "revoked": False}
+    assert client.get("/v1/accounts/acct1/domains").json()["domains"] == []
+    assert [e["event"] for e in audit_events] == ["domain.cleared"]
+    # Gone, so a third is a 404 like any domain the account never had.
+    assert client.delete("/v1/accounts/acct1/domains/customer.com").status_code == 404
+
+
+def test_clear_never_removes_a_claim_that_still_locks(db, as_caller):
+    """`clear` on a verified claim revokes it, as a plain DELETE does."""
+    _held(db)
+    as_caller("alice")
+    r = client.delete("/v1/accounts/acct1/domains/customer.com?clear=true")
+    assert r.json()["revoked"] is True
+    assert _stored_claim(db, "acct1", "customer.com")["status"] == "revoked"
+
+
+def test_a_cleared_domain_added_again_starts_with_a_fresh_policy(db, as_caller):
+    """Clearing forgets the old policy: auto-join must not come back on its own."""
+    _held(db, "revoked", revoked_at=1, revoked_by="someone", auto_join=True)
+    as_caller("alice")
+    client.delete("/v1/accounts/acct1/domains/customer.com?clear=true")
+
+    added = client.post("/v1/accounts/acct1/domains", json={"domain": "customer.com"}).json()
+    assert added["status"] == "pending"
+    assert added.get("auto_join") is not True
 
 
 def test_a_revoked_claim_with_our_registry_entry_left_behind_is_cleared(db, as_caller):

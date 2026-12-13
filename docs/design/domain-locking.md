@@ -1751,6 +1751,22 @@ more code.
   (`[]`, so ABSENT); only timeouts, SERVFAIL and the like still raise. The
   verify route now says `record_not_found` for them, which is what they are.
 ---
+- **Three more from the same check (2026-12-13):**
+  - *A pending invite left people stuck.* `GET /v1/accounts` lists active
+    rows only and the web app had no accept screen - the invite email linked
+    to `/accounts/{id}/accept-invite`, which never existed - yet the pending
+    row refused self-join and create-account. `GET /v1/invitations/me` now
+    returns it (with the lock's answer for accepting, read-only); Billing
+    shows Accept / Decline, and the email links to Billing. The invitee also
+    gets a Studio notification (`billing.invited`, expiring with the invite,
+    dismissed on accept, decline or withdrawal).
+  - *A Lapsed domain could not leave the list.* `DELETE …?clear=true` now
+    deletes a revoked claim (`domain.cleared`). A plain DELETE on a revoked
+    claim stays a no-op, so a removal that races the re-check never erases
+    the Lapsed record.
+  - *"Already verified by another account"* is now `{error:
+    domain_held_by_another_account, message}`, the code the Billing page
+    already worded.
 
 ## 13. Decisions
 
