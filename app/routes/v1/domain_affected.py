@@ -58,6 +58,7 @@ from opteryx_shared_services.logging import get_logger
 from pydantic import BaseModel
 from pydantic import ConfigDict
 
+from app.routes.v1 import domain_docs
 from app import domain_claims
 from app.auth.deps import extract_identity_and_scopes_from_claims
 from app.auth.deps import require_bearer_token
@@ -78,7 +79,7 @@ from app.routes.v1.members import _service_accounts_contacted_by
 from app.workspaces import workspaces_billed_to_account
 
 logger = get_logger()
-router = APIRouter()
+router = APIRouter(tags=["Domains"])
 
 MIGRATE_ROLE = "member"
 BLOCKER_UNCONFIRMED = "email_not_confirmed"
@@ -227,7 +228,11 @@ def _setup(account_id: str, domain: str, claims: dict):
     return identity, domain, db, _enforcing_claim(db, account_id, domain)
 
 
-@router.get("/v1/accounts/{account_id}/domains/{domain}/affected", status_code=status.HTTP_200_OK)
+@router.get(
+    "/v1/accounts/{account_id}/domains/{domain}/affected",
+    status_code=status.HTTP_200_OK,
+    **domain_docs.LIST_AFFECTED,
+)
 def list_affected(
     account_id: str, domain: str, claims: Dict[str, Any] = Depends(require_bearer_token)
 ) -> dict:
@@ -266,6 +271,7 @@ def _commit_migration(
 @router.post(
     "/v1/accounts/{account_id}/domains/{domain}/affected/{identity}",
     status_code=status.HTTP_200_OK,
+    **domain_docs.ACT_ON_AFFECTED,
 )
 def act_on_affected(
     account_id: str,

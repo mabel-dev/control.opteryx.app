@@ -14,9 +14,10 @@ Two halves:
   enforcement importing the routes. `domains.py` re-exports the old names.
 
 - **Enforcement** - `normalize_email`, `normalize_domain`, `identity_emails`
-  and `check_assignment`, which every membership write will call (DOM-7) and
-  which, until then, nothing calls at all. Shipped alone on purpose: a pure
-  decision with no call sites is reviewable on its merits and risk-free to land.
+  and `check_assignment`, which every membership write calls through
+  `app.domain_lock` (DOM-7), as do auto-join and migration. It was shipped
+  first with no call sites on purpose: a pure decision is reviewable on its
+  merits and risk-free to land.
 
 **The registry decides whether a domain is locked, and to whom; the claim
 supplies the policy.** `verified_domains/{domain}` exists exactly while some

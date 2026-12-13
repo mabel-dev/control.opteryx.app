@@ -430,3 +430,24 @@ with no `opteryx-core` code changes needed).
   CAT-4's workspace sweep on the same scheduling infrastructure already
   used for dataset expiration — no new cron/scheduling plumbing needed.
 - Depends on: CAT-3, CAT-4.
+
+---
+
+## Domain locking (`DOM-*`)
+
+Tracked in [domain-locking.md](domain-locking.md), whose §12 holds the
+tickets and their "Done" notes; summarised here so this list stays the index.
+
+| Ticket | What | State |
+| --- | --- | --- |
+| DOM-1 – DOM-2 | Tests for the existing routes; transactions in the test double | done |
+| DOM-3 – DOM-4 | Claim schema and policy; registry and transactional verify | done |
+| DOM-5 | Daily DNS re-check, at-risk grace, lapse | done; scheduled through xb500 (`domain-reverification`) |
+| DOM-6 – DOM-7 | The enforcement service; enforcement on at every membership write | done |
+| DOM-8 | Auto-join (self-join, and at account creation) | done; needs a confirmed address (register `POST /v1/confirm-email/me`) |
+| DOM-9 | Cross-organisation workspace grants | parked: a product question |
+| DOM-10 | Affected users: list, grandfather, migrate | done |
+| DOM-11 | Platform override for the lock | deferred |
+| DOM-12 | Admin UI (web.opteryx Billing › Domains) | done |
+| DOM-13 | Docs: user guides (docs.opteryx), API reference (`app/routes/v1/domain_docs.py`), [runbook](../runbooks/domain-locking.md) | done |
+

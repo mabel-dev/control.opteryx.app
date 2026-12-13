@@ -21,8 +21,12 @@ succeeds.
 Each claim also carries the policy docs/design/domain-locking.md §3.1
 describes - `status`, `auto_join`, `default_role`, `allow_subdomains`,
 `default_workspaces`, `guest_allowlist`, `contact_hint` - edited with
-`PATCH .../domains/{domain}`. Nothing reads that policy yet: it is stored and
-validated ahead of the enforcement that will (DOM-6 onwards).
+`PATCH .../domains/{domain}`. Enforcement reads it: the lock
+(`app.domain_lock`, at every membership write), auto-join
+(`app.routes.v1.domain_join`) and the daily re-check
+(`app.domain_reverification`).
+
+The public API reference for these routes is `app.routes.v1.domain_docs`.
 """
 
 import hashlib
@@ -47,6 +51,7 @@ from pydantic import ConfigDict
 from pydantic import StrictBool
 from pydantic import StrictStr
 
+from app.routes.v1 import domain_docs
 from app.auth.deps import extract_identity_and_scopes_from_claims
 from app.auth.deps import require_bearer_token
 from app.billing_accounts import _account_ref
@@ -476,10 +481,20 @@ def _lookup_txt_records(domain: str) -> list[str]:
     Isolated in its own function so tests can monkeypatch it - there is no
     useful way to assert on real DNS, and a test suite that depends on the
     resolver is a test suite that fails on a train.
+
+    An authoritative "no such name" (NXDOMAIN) or "no TXT records here"
+    (NoAnswer) is an ANSWER - the record is absent - and comes back as `[]`.
+    That is what deleting the record produces, so it has to read as absent:
+    raised, the re-check counted it as a failed lookup, and a deleted record
+    never put its claim at risk. Only a lookup that got no answer at all
+    (timeout, SERVFAIL, no nameservers) raises.
     """
     import dns.resolver  # imported lazily: only the verify path needs it
 
-    answers = dns.resolver.resolve(f"{TXT_RECORD_PREFIX}.{domain}", "TXT")
+    try:
+        answers = dns.resolver.resolve(f"{TXT_RECORD_PREFIX}.{domain}", "TXT")
+    except (dns.resolver.NXDOMAIN, dns.resolver.NoAnswer):
+        return []
     records: list[str] = []
     for answer in answers:
         # dnspython hands back the value quoted and possibly split into
@@ -537,7 +552,9 @@ def _require_record(account_id: str, domain: str) -> None:
         )
 
 
-@router.get("/v1/accounts/{account_id}/domains", status_code=status.HTTP_200_OK)
+@router.get(
+    "/v1/accounts/{account_id}/domains", status_code=status.HTTP_200_OK, **domain_docs.LIST_DOMAINS
+)
 def list_domains(
     account_id: str,
     claims: Dict[str, Any] = Depends(require_bearer_token),
@@ -554,7 +571,11 @@ def list_domains(
     return {"domains": domains, "count": len(domains)}
 
 
-@router.post("/v1/accounts/{account_id}/domains", status_code=status.HTTP_201_CREATED)
+@router.post(
+    "/v1/accounts/{account_id}/domains",
+    status_code=status.HTTP_201_CREATED,
+    **domain_docs.CLAIM_DOMAIN,
+)
 def claim_domain(
     account_id: str,
     body: DomainClaimRequest,
@@ -603,7 +624,11 @@ def claim_domain(
     return _domain_out(domain, doc, account_id)
 
 
-@router.post("/v1/accounts/{account_id}/domains/{domain}/verify", status_code=status.HTTP_200_OK)
+@router.post(
+    "/v1/accounts/{account_id}/domains/{domain}/verify",
+    status_code=status.HTTP_200_OK,
+    **domain_docs.VERIFY_DOMAIN,
+)
 def verify_domain(
     account_id: str,
     domain: str,
@@ -737,7 +762,11 @@ def _recover_at_risk(db, identity: str, account_id: str, domain: str) -> dict:
     return _domain_out(domain, snap.to_dict() or {}, account_id)
 
 
-@router.patch("/v1/accounts/{account_id}/domains/{domain}", status_code=status.HTTP_200_OK)
+@router.patch(
+    "/v1/accounts/{account_id}/domains/{domain}",
+    status_code=status.HTTP_200_OK,
+    **domain_docs.UPDATE_POLICY,
+)
 def update_domain_policy(
     account_id: str,
     domain: str,
@@ -755,10 +784,6 @@ def update_domain_policy(
     `domain.policy_changed` event carrying `before` and `after` for exactly
     those fields. A PATCH that changes nothing writes nothing and audits
     nothing.
-
-    Nothing reads this policy yet. It is stored and validated now so the
-    enforcement that reads it (DOM-6 onwards) lands against data that already
-    holds its invariants.
     """
     identity, _ = extract_identity_and_scopes_from_claims(claims)
     domain = _normalize_domain(domain)
@@ -811,7 +836,11 @@ def update_domain_policy(
     return _domain_out(domain, {**data, **changed}, account_id)
 
 
-@router.delete("/v1/accounts/{account_id}/domains/{domain}", status_code=status.HTTP_200_OK)
+@router.delete(
+    "/v1/accounts/{account_id}/domains/{domain}",
+    status_code=status.HTTP_200_OK,
+    **domain_docs.RELEASE_DOMAIN,
+)
 def release_domain(
     account_id: str,
     domain: str,

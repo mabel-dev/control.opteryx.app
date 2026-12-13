@@ -14,7 +14,7 @@ address is `email_confirmed`, not the token (see DOM-8's "Done" note). **DOM-10
 production: the backfill that carries M1 and M2 (no claim predates DOM-4, so
 there is nothing for it to carry). DOM-5's daily re-check is scheduled through
 xb500 - see DOM-5's "Done" note.
-DOM-9 onwards is not built and has not had a line-by-line review.**
+DOM-9 is parked, DOM-11 deferred; DOM-13 (docs) is done.**
 
 An organisation claims an email domain. Once the claim is verified, anyone
 signing up with an address in that domain lands in that organisation's billing
@@ -1724,6 +1724,32 @@ another organisation from granting a locked user access to one of its workspaces
 promise the implementation does not keep, and the fix is accurate words rather than
 more code.
 
+
+**Done** (2026-12-13).
+- **Customers** (docs.opteryx, *Accounts & Access*): *Managed email domains*
+  (the concept, and first, what it does not cover), *Managing your email
+  domain* (the admin guide, DNS providers included) and *Joining your
+  organisation* (what a person in the domain sees, message by message).
+- **API reference:** public descriptions for all ten domain routes, and for
+  create account / invite / accept where the lock changes their answers, in
+  `app/routes/v1/domain_docs.py`; `tests/test_domain_docs.py` ties their
+  limits, states and codes to the code. The routes' own docstrings stay
+  internal. The stale "nothing reads this policy yet" notes are corrected.
+- **Operators:** [../runbooks/domain-locking.md](../runbooks/domain-locking.md):
+  at risk, disputes (DNS decides; the support revocation if it can't wait),
+  conflicting claims, auto-join diagnosis, the scheduler, audit events.
+  Overrides are not covered: DOM-11 is deferred.
+- **api-v2.md** has the domain data model and endpoints;
+  **implementation-tickets.md** indexes the DOM tickets.
+- The at-risk notifications pointed at Settings, which has no Domains
+  section; they now open Billing.
+- **Found while fact-checking the docs: a deleted record never put a claim at
+  risk.** `_lookup_txt_records` let dnspython's NXDOMAIN / NoAnswer escape,
+  and the re-check counts any exception as a failed lookup, which by design
+  changes nothing. Deleting the record - the ordinary way to lose it, and the
+  dispute procedure - left the claim verified for ever. Both are now answers
+  (`[]`, so ABSENT); only timeouts, SERVFAIL and the like still raise. The
+  verify route now says `record_not_found` for them, which is what they are.
 ---
 
 ## 13. Decisions

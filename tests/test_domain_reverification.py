@@ -491,6 +491,8 @@ def test_detection_bells_every_active_billing_admin_and_nobody_else(db, dns, bel
     fields = next(iter(bells.written.values()))
     assert fields["severity"] == "action"
     assert fields["target"] == rv.DOMAINS_PAGE
+    # The Domains section lives on Billing; Settings has none.
+    assert fields["target"] == {"url": "/studio/billing.html"}
     assert "opteryx-domain-verification.customer.com" in fields["body"]
     assert _claim(db)["at_risk_notices"] == ["detected"]
 

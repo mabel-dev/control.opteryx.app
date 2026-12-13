@@ -20,9 +20,8 @@ run re-reads each enforcing claim's TXT record and moves the claim between
 |                          | disabled`)                                           |
 
 An `at_risk` claim keeps its lock and its registry document: only auto-join is
-suspended (§5 argues why the two switches part company here). Nothing reads
-that split until DOM-7 and DOM-8; until then this is a `status` machine with
-consequences still to come.
+suspended (§5 argues why the two switches part company here): the lock reads
+the registry, and auto-join requires `status == "verified"`.
 
 **Expiry needs evidence.** The grace period ends on a run that resolved the
 name and found the record still absent - never on elapsed time alone, and
@@ -83,7 +82,9 @@ NOTICE_EXPIRED = "expired"
 
 # Where a domain notice sends its reader. The domains page does not exist yet
 # (DOM-12); account settings is where it will live.
-DOMAINS_PAGE = {"url": "/studio/settings.html"}
+# Where an admin acts on the notice: the Domains section is on the Billing page.
+# No #fragment - the web app's bell appends its flags as a query string.
+DOMAINS_PAGE = {"url": "/studio/billing.html"}
 
 _DAY = 24 * 60 * 60
 _HOUR = 60 * 60

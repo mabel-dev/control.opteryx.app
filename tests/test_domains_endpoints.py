@@ -1847,3 +1847,51 @@ def test_only_an_at_risk_claim_has_a_grace_period(db, as_caller):
 
     [claim] = client.get("/v1/accounts/acct1/domains").json()["domains"]
     assert claim["grace_ends_at"] is None
+
+
+# ---------------------------------------------------------------------------
+# What the resolver's answers mean
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("answer", ["NXDOMAIN", "NoAnswer"])
+def test_no_such_record_is_an_empty_answer_not_a_failure(monkeypatch, answer):
+    """Deleting the record produces NXDOMAIN (or NoAnswer, if other records
+    remain at the name). That is DNS answering "absent" - the re-check must
+    see it as absent, or a deleted record never puts its claim at risk."""
+    import dns.resolver
+
+    def resolve(name, rdtype):
+        raise getattr(dns.resolver, answer)()
+
+    monkeypatch.setattr(dns.resolver, "resolve", resolve)
+    assert domains_routes._lookup_txt_records("customer.com") == []
+
+
+@pytest.mark.parametrize("failure", ["LifetimeTimeout", "NoNameservers"])
+def test_a_lookup_that_got_no_answer_still_raises(monkeypatch, failure):
+    """Our resolver or the customer's nameservers failing says nothing about
+    the record, and must never count against the claim."""
+    import dns.resolver
+    import dns.exception
+
+    error = getattr(dns.resolver, failure, None) or getattr(dns.exception, failure)
+
+    def resolve(name, rdtype):
+        raise error()
+
+    monkeypatch.setattr(dns.resolver, "resolve", resolve)
+    with pytest.raises(error):
+        domains_routes._lookup_txt_records("customer.com")
+
+
+def test_a_deleted_record_puts_the_claim_at_risk(monkeypatch):
+    """End to end through the re-check's observation: NXDOMAIN reads ABSENT."""
+    import dns.resolver
+    from app import domain_reverification as rv
+
+    def resolve(name, rdtype):
+        raise dns.resolver.NXDOMAIN()
+
+    monkeypatch.setattr(dns.resolver, "resolve", resolve)
+    assert rv.observe("acct1", "customer.com", domains_routes._lookup_txt_records) == rv.ABSENT

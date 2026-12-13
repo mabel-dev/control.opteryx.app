@@ -123,6 +123,37 @@ payment_method: {
 detaches the old Stripe payment method, then writes the new one. No separate
 "set default" endpoint needed.
 
+### `billing_accounts/{account_id}/domains/{domain}` and `verified_domains/{domain}`
+
+Managed email domains ([domain-locking.md](domain-locking.md)). A claim lives
+under the account; the registry document, keyed by domain, exists exactly
+while one account's claim enforces and names that account. The registry is
+what makes membership exclusive *by domain* as well as by identity: an address
+in a registered domain can only be added to the account it names.
+
+```
+{                                          # billing_accounts/{id}/domains/{domain}
+  status: "pending" | "verified" | "at_risk" | "revoked",
+  verified: bool,                          # legacy mirror of status
+  claimed_at, claimed_by, verified_at,
+  auto_join: bool,                         # default false
+  default_role: "member",                  # the only value allowed
+  allow_subdomains: bool,                  # default false
+  default_workspaces: [string],            # <= 20, granted reader on auto-join
+  guest_allowlist: [string],               # <= 500 normalised addresses, exempt
+  contact_hint: string | null,
+  last_checked_at, check_failures,         # daily DNS re-check
+  at_risk_since, at_risk_notices: [stage],
+  revoked_at, revoked_by,                  # "system:domain-reverification" if lapsed
+}
+{ account_id: string }                     # verified_domains/{domain}
+```
+
+A member row written by auto-join or migration carries `invited_by:
+"domain:<domain>"`; a migrated one also `migrated_from`. A person left in
+another account by the holder's admins has `domain_exempt: true` (with
+`domain_exempt_by` / `_at` / `_domain`) on that other row.
+
 ### `workspaces/{name}` (billing.opteryx's own record)
 
 Existing fields plus:
@@ -291,6 +322,31 @@ billing.opteryx's Firestore project/database.
 | POST | `/v1/accounts/{id}/members/{identity}/accept` | Invitee (authenticated as `{identity}`) flips `pending` → `active`, stamps `added_at`/`eligible_at`/`min_age_ms` at **acceptance** time — this is when the age-gate clock starts. 410 if `now > invite_expires_at`. |
 | DELETE | `/v1/accounts/{id}/members/{identity}` | Remove (also the path for withdrawing an unaccepted invite). |
 | PATCH | `/v1/accounts/{id}/members/{identity}` | `{role: "billing_admin"\|"member"}`. |
+
+### Domains — `/v1/accounts/{id}/domains`, `/v1/domains`
+
+The public reference (status codes, bodies, limits) is
+`app/routes/v1/domain_docs.py`, published as the Control API's Domains
+section; the operator runbook is [../runbooks/domain-locking.md](../runbooks/domain-locking.md).
+
+| Method | Path | Notes |
+|---|---|---|
+| GET | `/v1/accounts/{id}/domains` | List claims. `billing_admin`. |
+| POST | `/v1/accounts/{id}/domains` | Claim; returns the TXT record. Idempotent. 409 if another account has *verified* it. Public providers refused. |
+| POST | `/v1/accounts/{id}/domains/{domain}/verify` | DNS check. Verifies a pending or revoked claim (and writes the registry doc); recovers an `at_risk` one. |
+| PATCH | `/v1/accounts/{id}/domains/{domain}` | Policy. Only on `verified` / `at_risk`. |
+| DELETE | `/v1/accounts/{id}/domains/{domain}` | Release: enforcing → `revoked`, pending → deleted; registry doc removed if it names this account. Nobody moves. |
+| GET | `/v1/accounts/{id}/domains/{domain}/affected` | People in other accounts the claim covers, with `blockers`. |
+| POST | `/v1/accounts/{id}/domains/{domain}/affected/{identity}` | `grandfather` or `migrate` one of them. |
+| POST | `/v1/domains/self-join` | Caller joins the holder, if `auto_join`, verified, and an address is confirmed. |
+| GET | `/v1/domains/me` | Caller's state, for the account-less screen. Never names the holder. |
+| GET | `/v1/domains/lookup?email=` | Booleans only; rate-limited. |
+| POST | `/v1/internal/domains/reverify` | Daily re-check. Scheduler only (OIDC, `DOMAIN_REVERIFY_CALLER_SUBS`); not in the public reference. |
+
+The lock is also checked by `POST /v1/accounts` (which may *join* the caller to
+the holder instead, answering 200), invite, accept, and the genesis grantees of
+`PUT /v1/workspaces/{name}`: 409 `domain_locked` / `conflicting_claims` /
+`email_unusable`, 504 `claim_unavailable`.
 
 ### Service accounts — `/v1/accounts/{id}/service-accounts`
 

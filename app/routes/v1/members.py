@@ -28,6 +28,7 @@ from fastapi import HTTPException
 from fastapi import status
 from pydantic import BaseModel
 
+from app.routes.v1 import domain_docs
 from app.routes.v1.domain_lock import require_assignment_allowed
 from app.routes.v1.domain_lock import token_email
 from app.auth.deps import extract_identity_and_scopes_from_claims
@@ -166,7 +167,11 @@ def _send_invite_email(*, invitee_email: str, account_id: str, account_name: str
 # --------------------------------------------------------------------------
 
 
-@router.post("/v1/accounts/{account_id}/members", status_code=status.HTTP_201_CREATED)
+@router.post(
+    "/v1/accounts/{account_id}/members",
+    status_code=status.HTTP_201_CREATED,
+    **domain_docs.INVITE_MEMBER,
+)
 def invite_member(
     account_id: str,
     body: InviteMemberRequest,
@@ -299,7 +304,11 @@ def list_members(
     return members
 
 
-@router.post("/v1/accounts/{account_id}/members/{identity}/accept", status_code=status.HTTP_200_OK)
+@router.post(
+    "/v1/accounts/{account_id}/members/{identity}/accept",
+    status_code=status.HTTP_200_OK,
+    **domain_docs.ACCEPT_INVITE,
+)
 def accept_invite(
     account_id: str, identity: str, claims: Dict[str, Any] = Depends(require_bearer_token)
 ) -> dict:

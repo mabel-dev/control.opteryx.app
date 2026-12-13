@@ -28,6 +28,7 @@ from fastapi import Response
 from fastapi import status
 from pydantic import BaseModel
 
+from app.routes.v1 import domain_docs
 from app.auth.deps import extract_identity_and_scopes_from_claims
 from app.auth.deps import require_bearer_token
 from app.billing_accounts import MEMBERS_SUBCOLLECTION
@@ -100,7 +101,7 @@ def _require_active_member(db, account_id: str, identity: str) -> None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Account not found")
 
 
-@router.post("/v1/accounts", status_code=status.HTTP_201_CREATED)
+@router.post("/v1/accounts", status_code=status.HTTP_201_CREATED, **domain_docs.CREATE_ACCOUNT)
 def create_account(
     body: AccountCreateRequest,
     response: Response,

@@ -49,6 +49,7 @@ from google.api_core.exceptions import AlreadyExists
 from opteryx_shared_services.config import get_config
 from opteryx_shared_services.logging import get_logger
 
+from app.routes.v1 import domain_docs
 from app import domain_claims
 from app.auth.deps import extract_identity_and_scopes_from_claims
 from app.auth.deps import require_bearer_token
@@ -70,7 +71,7 @@ from app.workspaces import CATALOG_RESERVED_MARKER
 from app.workspaces import read_catalog_properties
 
 logger = get_logger()
-router = APIRouter()
+router = APIRouter(tags=["Domains"])
 
 JOIN_ROLE = "member"
 DEFAULT_WORKSPACE_ROLE = "reader"
@@ -328,7 +329,7 @@ def try_domain_join(
     }
 
 
-@router.post("/v1/domains/self-join", status_code=status.HTTP_200_OK)
+@router.post("/v1/domains/self-join", status_code=status.HTTP_200_OK, **domain_docs.SELF_JOIN)
 def self_join(response: Response, claims: Dict[str, Any] = Depends(require_bearer_token)):
     """Join the account that has verified your email's domain, if it auto-joins.
 
@@ -381,7 +382,7 @@ def _address_to_confirm(db, identity: str, holder: str, lock_domain: str) -> Opt
     return None
 
 
-@router.get("/v1/domains/me", status_code=status.HTTP_200_OK)
+@router.get("/v1/domains/me", status_code=status.HTTP_200_OK, **domain_docs.MY_DOMAIN)
 def my_domain(claims: Dict[str, Any] = Depends(require_bearer_token)) -> dict:
     """What domain locking means for the caller, so the web app can say it.
 
@@ -484,7 +485,7 @@ def _check_lookup_rate(identity: str) -> None:
                 _lookup_calls.pop(key, None)
 
 
-@router.get("/v1/domains/lookup", status_code=status.HTTP_200_OK)
+@router.get("/v1/domains/lookup", status_code=status.HTTP_200_OK, **domain_docs.LOOKUP_DOMAIN)
 def lookup_domain(
     email: str = Query(..., max_length=254),
     claims: Dict[str, Any] = Depends(require_bearer_token),
