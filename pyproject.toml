@@ -12,15 +12,15 @@ dependencies = [
     "brotli-asgi==1.7.0",
     "cryptography==51.0.1",
     "dnspython==2.9.2",
-    "fastapi==0.165.2",
-    "google-cloud-firestore==2.34.2",
-    "google-cloud-secret-manager==2.33.0",
+    "fastapi==0.168.0",
+    "google-cloud-firestore==2.34.3",
+    "google-cloud-secret-manager==2.34.0",
     # IDNA2008 for domain-claim normalisation (app/domain_claims.py). Already
     # here through requests; pinned because the lock imports it directly, and
     # the stdlib's `encodings.idna` is IDNA2003.
-    "idna==3.21",
+    "idna==3.22",
     "opteryx-shared-services[web,storage,secrets]==0.3.5",
-    "opteryx-core==0.10.3",
+    "opteryx-core==0.10.15",
     "opteryx-catalog[kms]==0.4.197",
     "opteryx-access==0.2.25",
     "opteryx-iceberg==0.2.3",
