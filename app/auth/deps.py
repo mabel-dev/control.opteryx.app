@@ -9,16 +9,22 @@ import requests
 from fastapi import Header
 from fastapi import HTTPException
 from fastapi import status
-from jose import jwt as jose_jwt
+import jwt
 
-# `JOSEError`, not `JWTError`. python-jose's hierarchy is flat: `JWTError`,
-# `JWKError` and `JWSError` are all siblings under `JOSEError`, so catching
-# only `JWTError` let a malformed *key or signature* escape as an unhandled
-# exception -- a 500 on an authenticated route, reachable by any anonymous
-# caller with a crafted `alg` header (`alg: none`, or `HS256` against the RSA
-# public key). The token was still refused either way; the bug was the status
-# code and the unauthenticated error surface, not a bypass.
-from jose.exceptions import JOSEError
+# PyJWT, not python-jose: python-jose let a caller who picked `alg: HS256`
+# sign with our *public* key as the HMAC secret whenever that key was DER
+# (GHSA-3qf3-8w2g-rqmx), and has no fixed release. authenticate.opteryx moved
+# to PyJWT for the same reason.
+#
+# Every refusal - bad signature, wrong algorithm, malformed key or token -
+# must be a 401, never an unhandled 500 reachable by anonymous callers.
+# `PyJWTError` is the base of all of PyJWT's; `ValueError` covers a key the
+# crypto backend itself cannot parse.
+TOKEN_ERRORS = (jwt.PyJWTError, ValueError)
+
+# The only algorithm authenticate.opteryx signs with (app/core.py there).
+# Never the token's own `alg` header: that is how the caller chooses HS256.
+ALLOWED_ALGORITHMS = ["RS256"]
 
 from opteryx_shared_services.config import get_config
 from opteryx_shared_services.logging import get_logger
@@ -71,18 +77,17 @@ async def require_bearer_token(authorization: Optional[str] = Header(None)) -> D
     audience = get_config("DATA_AUDIENCE", "opteryx")
 
     try:
-        headers = jose_jwt.get_unverified_header(token)
-    except JOSEError as exc:
+        headers = jwt.get_unverified_header(token)
+    except TOKEN_ERRORS as exc:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token header"
         ) from exc
-    alg = headers.get("alg")
     kid = headers.get("kid")
 
     # Check issuer/audience in the token claims (unverified) first
     try:
-        claims_unverified = jose_jwt.get_unverified_claims(token)
-    except JOSEError as exc:
+        claims_unverified = jwt.decode(token, options={"verify_signature": False})
+    except TOKEN_ERRORS as exc:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token claims"
         ) from exc
@@ -103,15 +108,16 @@ async def require_bearer_token(authorization: Optional[str] = Header(None)) -> D
         logger.debug(f"load_public_key raised: {exc}")
         pub_key = None
 
-    options = {"require_exp": True, "require_iss": True, "verify_nbf": True, "verify_iat": True}
+    # exp, nbf, iat, iss and aud are all verified by default; these must be present.
+    options = {"require": ["exp", "iss"]}
 
     # If we got a public key from the secret store, use it directly
     if pub_key:
         try:
-            claims = jose_jwt.decode(
+            claims = jwt.decode(
                 token,
                 pub_key,
-                algorithms=[alg] if alg else None,
+                algorithms=ALLOWED_ALGORITHMS,
                 options=options,
                 issuer=issuer,
                 audience=audience,
@@ -119,7 +125,7 @@ async def require_bearer_token(authorization: Optional[str] = Header(None)) -> D
             # Add token_type to indicate this is a user token
             claims["token_type"] = "user"
             return claims
-        except JOSEError as exc:
+        except TOKEN_ERRORS as exc:
             logger.info(f"Token verification failed with secret store key: {exc}")
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token"

@@ -32,7 +32,7 @@ import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi import HTTPException
-from jose import jwt as jose_jwt
+import jwt
 
 from app.auth import deps
 
@@ -98,7 +98,7 @@ def signing(keypair, monkeypatch):
         # An override of None means "drop this claim entirely", which is how the
         # missing-exp case is expressed without a second minter.
         claims = {k: v for k, v in claims.items() if v is not None}
-        return jose_jwt.encode(
+        return jwt.encode(
             claims, key or private_pem, algorithm=algorithm, headers={"kid": kid}
         )
 
@@ -207,9 +207,8 @@ def test_a_token_with_a_tampered_payload_is_401(signing):
 
 
 def test_an_unsigned_token_is_401(signing):
-    """`alg: none` -- the classic JWT downgrade. python-jose refuses to *encode*
-    one, so the token is assembled by hand, which is what an attacker would do
-    anyway."""
+    """`alg: none` -- the classic JWT downgrade, assembled by hand, which is
+    what an attacker would do anyway."""
     import base64
     import json
 
@@ -230,13 +229,10 @@ def test_an_rsa_public_key_is_never_accepted_as_an_hmac_secret(signing):
     """`alg: HS256` against an RSA verification key -- the other half of the
     algorithm-confusion family.
 
-    Both this and `alg: none` used to escape as `JWKError`, which is a SIBLING
-    of `JWTError` under `JOSEError` in python-jose, not a subclass -- so the
-    `except JWTError` around the decode did not catch it and any anonymous
-    caller could turn a crafted `alg` header into a 500 on any authenticated
-    route. The token was refused either way, so this was never a bypass, but a
-    401 and a 500 are not interchangeable: one is a boundary result, the other
-    is an unauthenticated error surface.
+    Both this and `alg: none` once escaped python-jose's `except JWTError` as
+    a 500 on any authenticated route. A 401 and a 500 are not
+    interchangeable: one is a boundary result, the other is an
+    unauthenticated error surface.
     """
     import base64
     import json
@@ -252,6 +248,45 @@ def test_an_rsa_public_key_is_never_accepted_as_an_hmac_secret(signing):
         + ".c2lnbmF0dXJl"
     )
     _expect_401(token)
+
+
+@pytest.mark.parametrize("encoding", ["PEM", "DER"])
+def test_a_token_hmac_signed_with_our_public_key_is_401(signing, keypair, monkeypatch, encoding):
+    """GHSA-3qf3-8w2g-rqmx, the real attack rather than a junk signature: the
+    public key is public, so sign `alg: HS256` with it as the HMAC secret.
+    python-jose 3.5.0 accepted that whenever the key was DER and the verifier
+    took `alg` from the token. Control pins RS256, so the token's `alg` never
+    picks the algorithm - whatever form the key is stored in."""
+    import base64
+    import hashlib
+    import hmac
+    import json
+
+    from cryptography.hazmat.primitives.serialization import load_pem_public_key
+
+    _, public_pem = keypair
+    key = public_pem.encode()
+    if encoding == "DER":
+        key = load_pem_public_key(key).public_bytes(
+            serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo
+        )
+    monkeypatch.setattr(deps, "load_public_key", lambda kid: key)
+
+    def _b64(raw):
+        return base64.urlsafe_b64encode(raw).rstrip(b"=")
+
+    now = int(time.time())
+    signing_input = (
+        _b64(json.dumps({"alg": "HS256", "typ": "JWT", "kid": KID}).encode())
+        + b"."
+        + _b64(json.dumps({"sub": "bastian", "iss": ISSUER, "aud": AUDIENCE, "exp": now + 3600}).encode())
+    )
+    signature = _b64(hmac.new(key, signing_input, hashlib.sha256).digest())
+    _expect_401((signing_input + b"." + signature).decode())
+
+
+def test_only_rs256_is_accepted():
+    assert deps.ALLOWED_ALGORITHMS == ["RS256"]
 
 
 # --------------------------------------------------------------------------
