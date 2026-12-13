@@ -18,7 +18,7 @@ install:
 	fi; \
 	"$(PIP)" -m pip install --upgrade pip setuptools wheel uv; \
 	# Install runtime deps directly into the venv so dev run works reliably
-	"$(PIP)" -m pip install fastapi uvicorn[standard] python-jose[cryptography] cryptography requests python-multipart; \
+	"$(PIP)" -m pip install fastapi uvicorn[standard] "pyjwt[crypto]" cryptography requests python-multipart; \
 	if [ -f worker/requirements.txt ]; then \
 		"$(PIP)" -m pip install -r worker/requirements.txt; \
 	fi
