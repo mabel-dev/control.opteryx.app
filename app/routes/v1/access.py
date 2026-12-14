@@ -371,6 +371,7 @@ def create_genesis_policies(
     workspace: str,
     request: GenesisGrantRequest,
     claims: dict,
+    age_gate_exempt: bool = False,
 ) -> GenesisGrantResponse:
     """Bootstrap a brand-new workspace with an explicit set of owner/role grants.
 
@@ -391,7 +392,14 @@ def create_genesis_policies(
     # creation is itself a mutation gated by billing-account membership, so a
     # caller who hasn't cleared the age gate must not be able to bootstrap a
     # workspace's initial owner grants either.
-    _check_age_gate(claims)
+    #
+    # `age_gate_exempt` is the one exception, and only `create_workspace` sets
+    # it: a template create (Optyk's sign-up) that met every condition in
+    # `_age_gate_exemption`. That route checked those conditions against the
+    # same claims before writing anything; skipping here is its decision, not
+    # this function's.
+    if not age_gate_exempt:
+        _check_age_gate(claims)
 
     db = _get_firestore_client(database=get_config("FIRESTORE_DATABASE", "catalogs"))
     if db is None:
