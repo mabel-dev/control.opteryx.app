@@ -185,6 +185,17 @@ def catalog_registry(monkeypatch):
     monkeypatch.setattr(
         "app.routes.v1.workspaces.release_catalog_namespace", _release_catalog_namespace
     )
+
+    def _stamp_template_properties(name, template, version, grants_held_until_ms):
+        props = registry.setdefault(name, _blank_props())
+        props["template"] = template
+        props["template-version"] = version
+        if grants_held_until_ms is not None:
+            props["grants-held-until-ms"] = grants_held_until_ms
+
+    monkeypatch.setattr(
+        "app.routes.v1.workspaces.stamp_template_properties", _stamp_template_properties
+    )
     return registry
 
 
@@ -1330,3 +1341,222 @@ def test_list_reports_the_dataset_list_age_for_a_bound_workspace(
     body = r.json()[0]["catalog"]
     assert body["listing_synced_at_ms"] == 1_700_000_000_000
     assert body["listing_count"] == 24
+
+
+# ---------------------------------------------------------------------------
+# Templates and the billing-account age gate (`billing_eligible_at`)
+# ---------------------------------------------------------------------------
+#
+# A brand-new billing admin may create ONE workspace from a listed template
+# (Optyk's sign-up) inside the 24-hour gate: sole owner, no external catalog,
+# no other workspace on the account. Everything else inside the gate is refused
+# up front, before any write. The exempted workspace carries a grant hold until
+# the creator's own `eligible_at`.
+
+import time as _time
+
+
+@pytest.fixture
+def as_gated():
+    """The caller is a billing admin still inside the age gate."""
+    eligible_at = int(_time.time() * 1000) + 24 * 3600 * 1000
+
+    def _set(identity):
+        app.dependency_overrides[require_bearer_token] = lambda: {
+            "sub": identity,
+            "billing_eligible_at": eligible_at,
+        }
+        return eligible_at
+
+    yield _set
+    app.dependency_overrides.pop(require_bearer_token, None)
+
+
+def _template_body(**overrides):
+    body = {
+        "billing_account": "acct1",
+        "members": [{"identity": "admin1", "role": "owner"}],
+        "template": "optyk",
+        "template_version": 1,
+    }
+    body.update(overrides)
+    return body
+
+
+def _put(name, body):
+    return client.put(f"/v1/workspaces/{name}", json=body, headers={"Authorization": "Bearer t"})
+
+
+def test_gated_template_create_is_let_through_and_holds_grants(db, as_gated, catalog_registry):
+    _seed_account(db)
+    _seed_member(db, "acct1", "admin1")
+    eligible_at = as_gated("admin1")
+
+    with patch(GENESIS) as mock_genesis:
+        r = _put("optyk_acme", _template_body())
+
+    assert r.status_code == 201, r.text
+    assert mock_genesis.call_args.kwargs["age_gate_exempt"] is True
+    props = catalog_registry["optyk_acme"]
+    assert props["template"] == "optyk"
+    assert props["template-version"] == 1
+    assert props["grants-held-until-ms"] == eligible_at
+
+
+def test_the_grant_hold_is_on_the_workspace_before_genesis(db, as_gated, catalog_registry):
+    _seed_account(db)
+    _seed_member(db, "acct1", "admin1")
+    eligible_at = as_gated("admin1")
+    observed = {}
+
+    def _genesis(*args, **kwargs):
+        observed.update(catalog_registry["optyk_acme"])
+
+    with patch(GENESIS, side_effect=_genesis):
+        r = _put("optyk_acme", _template_body())
+
+    assert r.status_code == 201
+    assert observed["grants-held-until-ms"] == eligible_at
+
+
+def _assert_refused_with_nothing_written(r, db, catalog_registry, name, mock_genesis):
+    assert r.status_code == 400, r.text
+    assert "minimum age" in r.json()["detail"]
+    assert name not in catalog_registry
+    assert f"workspaces/{name}" not in db._store
+    mock_genesis.assert_not_called()
+
+
+def test_gated_create_without_a_template_is_refused_before_any_write(db, as_gated, catalog_registry):
+    _seed_account(db)
+    _seed_member(db, "acct1", "admin1")
+    as_gated("admin1")
+
+    with patch(GENESIS) as mock_genesis:
+        r = _put("ws1", {"billing_account": "acct1", "members": [{"identity": "admin1", "role": "owner"}]})
+
+    _assert_refused_with_nothing_written(r, db, catalog_registry, "ws1", mock_genesis)
+
+
+def test_gated_template_create_is_refused_when_the_account_has_another_workspace(
+    db, as_gated, catalog_registry
+):
+    _seed_account(db)
+    _seed_member(db, "acct1", "admin1")
+    as_gated("admin1")
+    catalog_registry["optyk_first"] = {**_blank_props(), "billing-account-id": "acct1"}
+
+    with patch(GENESIS) as mock_genesis:
+        r = _put("optyk_second", _template_body())
+
+    _assert_refused_with_nothing_written(r, db, catalog_registry, "optyk_second", mock_genesis)
+
+
+def test_gated_template_retry_of_its_own_half_finished_create_is_allowed(
+    db, as_gated, catalog_registry
+):
+    """A first attempt that stamped the namespace and then failed must not
+    count as "another workspace" against its own retry."""
+    _seed_account(db)
+    _seed_member(db, "acct1", "admin1")
+    as_gated("admin1")
+    catalog_registry["optyk_acme"] = {**_blank_props(), "billing-account-id": "acct1"}
+
+    with patch(GENESIS):
+        r = _put("optyk_acme", _template_body())
+
+    assert r.status_code == 201, r.text
+
+
+@pytest.mark.parametrize(
+    "members",
+    [
+        [{"identity": "admin1", "role": "owner"}, {"identity": "friend", "role": "reader"}],
+        [{"identity": "someone-else", "role": "owner"}],
+        [{"identity": "admin1", "role": "writer"}],
+    ],
+    ids=["extra-member", "not-the-caller", "not-owner"],
+)
+def test_gated_template_create_must_have_the_caller_as_sole_owner(
+    db, as_gated, catalog_registry, members
+):
+    _seed_account(db)
+    _seed_member(db, "acct1", "admin1")
+    as_gated("admin1")
+
+    with patch(GENESIS) as mock_genesis:
+        r = _put("optyk_acme", _template_body(members=members))
+
+    _assert_refused_with_nothing_written(r, db, catalog_registry, "optyk_acme", mock_genesis)
+
+
+def test_gated_template_create_may_not_bind_an_external_catalog(db, as_gated, catalog_registry):
+    _seed_account(db)
+    _seed_member(db, "acct1", "admin1")
+    as_gated("admin1")
+
+    with patch(GENESIS) as mock_genesis:
+        r = _put("optyk_acme", _template_body(catalog={"kind": "iceberg", "config": {}}))
+
+    _assert_refused_with_nothing_written(r, db, catalog_registry, "optyk_acme", mock_genesis)
+
+
+@pytest.mark.parametrize(
+    "name,overrides,detail",
+    [
+        ("optyk_acme", {"template_version": 2}, "unknown workspace template"),
+        ("optyk_acme", {"template": "nope"}, "unknown workspace template"),
+        ("optyk_acme", {"template_version": None}, "must be given together"),
+        ("acme", {}, "must be named optyk_"),
+        ("optyk", {}, "must be named optyk_"),
+        ("optykacme", {}, "must be named optyk_"),
+        ("optyk_", {}, "must be named optyk_"),
+    ],
+)
+def test_template_requests_are_validated(db, as_identity, catalog_registry, name, overrides, detail):
+    _seed_account(db)
+    _seed_member(db, "acct1", "admin1")
+    as_identity("admin1")
+
+    with patch(GENESIS) as mock_genesis:
+        r = _put(name, _template_body(**overrides))
+
+    assert r.status_code == 400, r.text
+    assert detail in r.json()["detail"]
+    mock_genesis.assert_not_called()
+    assert name not in catalog_registry
+
+
+def test_template_create_past_the_gate_records_the_template_and_holds_nothing(
+    db, as_identity, catalog_registry
+):
+    _seed_account(db)
+    _seed_member(db, "acct1", "admin1")
+    as_identity("admin1")
+    catalog_registry["other"] = {**_blank_props(), "billing-account-id": "acct1"}
+
+    with patch(GENESIS) as mock_genesis:
+        r = _put("optyk_acme", _template_body())
+
+    assert r.status_code == 201, r.text
+    assert mock_genesis.call_args.kwargs["age_gate_exempt"] is False
+    props = catalog_registry["optyk_acme"]
+    assert props["template"] == "optyk"
+    assert "grants-held-until-ms" not in props
+
+
+def test_a_passed_gate_is_not_a_gate(db, catalog_registry):
+    _seed_account(db)
+    _seed_member(db, "acct1", "admin1")
+    app.dependency_overrides[require_bearer_token] = lambda: {
+        "sub": "admin1",
+        "billing_eligible_at": int(_time.time() * 1000) - 1,
+    }
+    try:
+        with patch(GENESIS) as mock_genesis:
+            r = _put("ws1", {"billing_account": "acct1", "members": [{"identity": "admin1", "role": "owner"}]})
+    finally:
+        app.dependency_overrides.pop(require_bearer_token, None)
+
+    assert r.status_code == 201, r.text
+    assert mock_genesis.call_args.kwargs["age_gate_exempt"] is False

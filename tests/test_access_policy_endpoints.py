@@ -341,3 +341,16 @@ def test_genesis_allows_null_billing_eligible_at(firestores):
         billing_eligible_at=None,
     )
     assert len(resp.policies) == 1
+
+
+def test_genesis_skips_the_age_gate_only_when_the_create_route_exempted_it(firestores):
+    """`age_gate_exempt` is `create_workspace`'s decision (a first template
+    workspace, see `_age_gate_exemption`); genesis honours it and nothing else."""
+    firestores["(default)"].seed("auth_clients/alice", {"status": "active"})
+    resp = create_genesis_policies(
+        workspace="optyk_acme",
+        request=GenesisGrantRequest(grants=[GenesisGrant(identity="alice", role="owner")]),
+        claims={"sub": "alice", "billing_eligible_at": _FUTURE_ELIGIBLE_AT},
+        age_gate_exempt=True,
+    )
+    assert len(resp.policies) == 1

@@ -33,6 +33,7 @@ models only for request bodies, `_get_firestore_client()` called directly
 inside handlers so tests can monkeypatch it.
 """
 
+import time
 from typing import Any
 from typing import Dict
 from typing import List
@@ -80,12 +81,30 @@ from app.workspaces import new_workspace_doc
 from app.workspaces import provision_catalog_namespace
 from app.workspaces import read_catalog_properties
 from app.workspaces import release_catalog_namespace
+from app.workspaces import stamp_template_properties
+from opteryx_access.patterns import normalize
 
 logger = get_logger()
 
 router = APIRouter(tags=["Workspaces"])
 
 VALID_WORKSPACE_ROLES = {"owner", "writer", "reader"}
+
+# Workspace templates, by id, with the versions this service accepts and the
+# prefix every workspace made from one must carry. A template is a shape a
+# product deploys (Optyk's `assets`/`moves`/`findings` graph): this service
+# does not create the tables, the product does, as the user, once the
+# workspace exists. What the entry buys is `_age_gate_exemption`: a brand-new
+# billing admin may create ONE workspace from a listed template inside the
+# `billing_eligible_at` window. A new version is added here (and an old one
+# dropped) as a deploy, so a version nobody has reviewed cannot be claimed.
+WORKSPACE_TEMPLATES: Dict[str, Dict[str, Any]] = {
+    "optyk": {"versions": frozenset({1}), "name_prefix": "optyk_"},
+}
+
+AGE_GATE_DETAIL = (
+    "billing account membership has not yet reached the minimum age required for this action"
+)
 
 
 # Marker field on a `workspaces/{name}` document that holds the name without
@@ -123,6 +142,11 @@ class WorkspaceCreateRequest(BaseModel):
     # unknown field: the workspace was created, nothing errored, and it was
     # Opteryx storage.
     catalog: Optional[CatalogBindingRequest] = None
+    # A listed template (`WORKSPACE_TEMPLATES`) and its version. Both or
+    # neither. Recorded on the workspace; inside the age gate it is also what
+    # can let the create through (see `_age_gate_exemption`).
+    template: Optional[str] = None
+    template_version: Optional[int] = None
 
 
 # --------------------------------------------------------------------------
@@ -240,8 +264,103 @@ def _rollback_partial_create(
             )
 
 
+def _validate_template(name: str, body: "WorkspaceCreateRequest") -> None:
+    """400 unless `template`/`template_version` are both absent, or name a listed
+    template version and `name` carries that template's prefix."""
+    if body.template is None and body.template_version is None:
+        return
+    if body.template is None or body.template_version is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="template and template_version must be given together",
+        )
+    entry = WORKSPACE_TEMPLATES.get(body.template)
+    if entry is None or body.template_version not in entry["versions"]:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"unknown workspace template {body.template!r} version {body.template_version!r}",
+        )
+    prefix = entry["name_prefix"]
+    if not name.startswith(prefix) or len(name) == len(prefix):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"a workspace made from template {body.template!r} must be named {prefix}<something>",
+        )
+
+
+def _age_gate_exemption(
+    name: str, body: "WorkspaceCreateRequest", identity: str, claims: Dict[str, Any]
+) -> Optional[int]:
+    """Decide the billing-account age gate up front, before anything is written.
+
+    Returns None when the caller is not inside the gate (no membership, or
+    `billing_eligible_at` has passed): the create goes ahead as it always has.
+
+    Inside the gate, the create is refused with the gate's own 400 UNLESS it is
+    the narrow case Optyk's sign-up needs, a first workspace from a listed
+    template, which must meet every one of:
+
+      1. `template`/`template_version` name a listed version and the name has
+         its prefix (`_validate_template`, already run by the caller);
+      2. the billing account bills no other workspace (this same name, from an
+         earlier half-finished attempt, does not count) - one per account, not
+         one per call;
+      3. the caller is the only member, as `owner` - nobody else is let in at
+         creation;
+      4. no external catalog binding - Opteryx storage only.
+
+    Exempted, it returns the caller's `billing_eligible_at`: the route stamps it
+    as the workspace's grant hold, so nobody else can be GRANTed in either until
+    the gate would have opened. The rest of the gate's protection is unchanged:
+    every other workspace this account tries to create in the window is still
+    refused, and the allowance (5 GB/day, blocked without a card) is the same.
+
+    The gate is checked here rather than only in genesis so a refusal writes
+    nothing. Genesis still checks it too, for any caller but this route.
+    """
+    eligible_at = claims.get("billing_eligible_at")
+    if eligible_at is None or int(time.time() * 1000) >= eligible_at:
+        return None
+
+    refused = HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=AGE_GATE_DETAIL)
+    if body.template is None:
+        raise refused
+    if body.catalog is not None:
+        raise refused
+    if len(body.members) != 1 or body.members[0].role != "owner" or normalize(
+        body.members[0].identity
+    ) != normalize(identity):
+        raise refused
+    try:
+        billed = workspaces_billed_to_account(body.billing_account, limit=2)
+    except BillingIndexUnavailable as exc:
+        logger.error(f"create_workspace: age-gate exemption check could not read the billing index: {exc}")
+        raise HTTPException(
+            status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+            detail="dependent service unavailable: billing index",
+        ) from exc
+    if any(other != name for other in billed):
+        raise refused
+
+    logger.audit(
+        {
+            "event": "age_gate_exempted",
+            "workspace": name,
+            "billing_account": body.billing_account,
+            "identity": identity,
+            "template": body.template,
+            "template_version": body.template_version,
+            "grants_held_until_ms": eligible_at,
+        }
+    )
+    return eligible_at
+
+
 def _bootstrap_genesis_policies(
-    workspace: str, members: List[WorkspaceMemberGrant], claims: Dict[str, Any]
+    workspace: str,
+    members: List[WorkspaceMemberGrant],
+    claims: Dict[str, Any],
+    age_gate_exempt: bool = False,
 ) -> None:
     """Create the workspace's initial access policies.
 
@@ -268,6 +387,7 @@ def _bootstrap_genesis_policies(
             grants=[GenesisGrant(identity=m.identity, role=m.role) for m in members]
         ),
         claims=claims,
+        age_gate_exempt=age_gate_exempt,
     )
 
 
@@ -398,6 +518,11 @@ def create_workspace(
         )
     _require_billing_admin(accounts_db, body.billing_account, identity)
 
+    # Template, then the age gate, both before any read of the name or any
+    # write: a caller told "not yet" is left with nothing to roll back.
+    _validate_template(name, body)
+    grants_held_until_ms = _age_gate_exemption(name, body, identity, claims)
+
     # `workspaces/{name}` is this service's own record (see the docstring
     # above) and lives in the platform database, not the clients one that
     # holds billing_accounts - the rollback helper below only ever touches
@@ -499,6 +624,23 @@ def create_workspace(
             detail="dependent service unavailable: catalog store",
         ) from exc
 
+    # ----- Write 1b: the template, and the grant hold -----------------------
+    # Inside the compensatable window (rollback deletes `$properties` whole),
+    # and before genesis: the hold must be on the workspace before its owner
+    # holds the grants that would let them GRANT anyone else in.
+    if body.template is not None:
+        try:
+            stamp_template_properties(
+                name, body.template, body.template_version, grants_held_until_ms
+            )
+        except Exception as exc:
+            logger.exception(f"create_workspace: could not stamp template on {name!r}")
+            _rollback_partial_create(db, name, False, props_before is None)
+            raise HTTPException(
+                status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+                detail="dependent service unavailable: catalog store",
+            ) from exc
+
     # ----- Write 2 of 3: this service's own record --------------------------
     # DUAL-WRITE, scheduled for deletion. Nothing in this service reads this
     # document any more - who pays lives on the namespace, written by write 1
@@ -561,7 +703,9 @@ def create_workspace(
 
     # ----- Write 3 of 3: the grants (irreversible) --------------------------
     try:
-        _bootstrap_genesis_policies(name, body.members, claims)
+        _bootstrap_genesis_policies(
+            name, body.members, claims, age_gate_exempt=grants_held_until_ms is not None
+        )
     except HTTPException as exc:
         if exc.status_code == status.HTTP_409_CONFLICT:
             if existing is None and not held_claim:
