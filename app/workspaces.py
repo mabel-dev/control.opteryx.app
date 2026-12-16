@@ -89,13 +89,10 @@ CATALOG_RESERVED_MARKER = "reserved"
 TEMPLATE_PROPERTY = "template"
 TEMPLATE_VERSION_PROPERTY = "template-version"
 
-# Epoch ms before which nobody may be GRANTed access to this workspace. Written
-# only when a template create was let through the billing-account age gate
-# (`billing_eligible_at`); the value is the creator's own `eligible_at`, so the
-# hold ends exactly when their gate would have. opteryx-access's
-# `PermissionsCapability.apply_grant` reads it and refuses GRANT until then.
-# The name is opteryx-access's `GRANT_HOLD_PROPERTY`; the two must agree.
-GRANTS_HELD_UNTIL_PROPERTY = "grants-held-until-ms"
+# No grant hold is stamped on a template workspace: one made inside the
+# billing-account age gate is the caller signing up for another service, and
+# the gate's holds don't apply to it (opteryx-access still honours
+# `grants-held-until-ms` if one is present; this service no longer writes it).
 
 # The Firestore database `opteryx_catalog`/`policy.opteryx` already share for
 # namespace-level metadata - see policy.opteryx's app/routes/v1/access.py,
@@ -256,23 +253,12 @@ def provision_catalog_namespace(name: str, billing_account: str, author: str) ->
     return props
 
 
-def stamp_template_properties(
-    name: str, template: str, version: int, grants_held_until_ms: Optional[int]
-) -> None:
+def stamp_template_properties(name: str, template: str, version: int) -> None:
     """Record on `catalogs/{name}/$properties` the template a workspace was made from.
 
-    `grants_held_until_ms` is set only when the create was exempted from the
-    age gate (see `GRANTS_HELD_UNTIL_PROPERTY`). Merged, so it adds to what
-    provisioning wrote and never replaces it; and it raises rather than
-    swallows, because a hold that silently failed to land would leave an
-    exempted workspace shareable from minute 0.
-
-    Called after provisioning and before genesis: the hold has to exist before
-    the owner holds the grants that would let them GRANT.
+    Merged, so it adds to what provisioning wrote and never replaces it.
     """
     fields: Dict[str, Any] = {TEMPLATE_PROPERTY: template, TEMPLATE_VERSION_PROPERTY: version}
-    if grants_held_until_ms is not None:
-        fields[GRANTS_HELD_UNTIL_PROPERTY] = grants_held_until_ms
     db = _get_firestore_client(_catalog_database())
     db.collection(name).document(PROPERTIES_DOC).set(fields, merge=True)
 

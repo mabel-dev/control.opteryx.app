@@ -186,12 +186,10 @@ def catalog_registry(monkeypatch):
         "app.routes.v1.workspaces.release_catalog_namespace", _release_catalog_namespace
     )
 
-    def _stamp_template_properties(name, template, version, grants_held_until_ms):
+    def _stamp_template_properties(name, template, version):
         props = registry.setdefault(name, _blank_props())
         props["template"] = template
         props["template-version"] = version
-        if grants_held_until_ms is not None:
-            props["grants-held-until-ms"] = grants_held_until_ms
 
     monkeypatch.setattr(
         "app.routes.v1.workspaces.stamp_template_properties", _stamp_template_properties
@@ -1350,8 +1348,9 @@ def test_list_reports_the_dataset_list_age_for_a_bound_workspace(
 # A brand-new billing admin may create ONE workspace from a listed template
 # (Optyk's sign-up) inside the 24-hour gate: sole owner, no external catalog,
 # no other workspace on the account. Everything else inside the gate is refused
-# up front, before any write. The exempted workspace carries a grant hold until
-# the creator's own `eligible_at`.
+# up front, before any write. The exempted workspace carries no grant hold: it
+# is the caller signing up for another service, and the gate's holds don't
+# apply to it.
 
 import time as _time
 
@@ -1387,10 +1386,10 @@ def _put(name, body):
     return client.put(f"/v1/workspaces/{name}", json=body, headers={"Authorization": "Bearer t"})
 
 
-def test_gated_template_create_is_let_through_and_holds_grants(db, as_gated, catalog_registry):
+def test_gated_template_create_is_let_through_without_a_grant_hold(db, as_gated, catalog_registry):
     _seed_account(db)
     _seed_member(db, "acct1", "admin1")
-    eligible_at = as_gated("admin1")
+    as_gated("admin1")
 
     with patch(GENESIS) as mock_genesis:
         r = _put("optyk_acme", _template_body())
@@ -1400,23 +1399,7 @@ def test_gated_template_create_is_let_through_and_holds_grants(db, as_gated, cat
     props = catalog_registry["optyk_acme"]
     assert props["template"] == "optyk"
     assert props["template-version"] == 1
-    assert props["grants-held-until-ms"] == eligible_at
-
-
-def test_the_grant_hold_is_on_the_workspace_before_genesis(db, as_gated, catalog_registry):
-    _seed_account(db)
-    _seed_member(db, "acct1", "admin1")
-    eligible_at = as_gated("admin1")
-    observed = {}
-
-    def _genesis(*args, **kwargs):
-        observed.update(catalog_registry["optyk_acme"])
-
-    with patch(GENESIS, side_effect=_genesis):
-        r = _put("optyk_acme", _template_body())
-
-    assert r.status_code == 201
-    assert observed["grants-held-until-ms"] == eligible_at
+    assert "grants-held-until-ms" not in props
 
 
 def _assert_refused_with_nothing_written(r, db, catalog_registry, name, mock_genesis):

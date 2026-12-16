@@ -290,10 +290,10 @@ def _validate_template(name: str, body: "WorkspaceCreateRequest") -> None:
 
 def _age_gate_exemption(
     name: str, body: "WorkspaceCreateRequest", identity: str, claims: Dict[str, Any]
-) -> Optional[int]:
+) -> bool:
     """Decide the billing-account age gate up front, before anything is written.
 
-    Returns None when the caller is not inside the gate (no membership, or
+    Returns False when the caller is not inside the gate (no membership, or
     `billing_eligible_at` has passed): the create goes ahead as it always has.
 
     Inside the gate, the create is refused with the gate's own 400 UNLESS it is
@@ -309,10 +309,11 @@ def _age_gate_exemption(
          creation;
       4. no external catalog binding - Opteryx storage only.
 
-    Exempted, it returns the caller's `billing_eligible_at`: the route stamps it
-    as the workspace's grant hold, so nobody else can be GRANTed in either until
-    the gate would have opened. The rest of the gate's protection is unchanged:
-    every other workspace this account tries to create in the window is still
+    Exempted, it returns True. A template workspace is the caller signing up
+    for another service (Optyk), so the gate's holds don't apply to it: no grant
+    hold is stamped, and its owner may GRANT (to its automation service account,
+    say) from minute 0. The rest of the gate's protection is unchanged: every
+    other workspace this account tries to create in the window is still
     refused, and the allowance (5 GB/day, blocked without a card) is the same.
 
     The gate is checked here rather than only in genesis so a refusal writes
@@ -320,7 +321,7 @@ def _age_gate_exemption(
     """
     eligible_at = claims.get("billing_eligible_at")
     if eligible_at is None or int(time.time() * 1000) >= eligible_at:
-        return None
+        return False
 
     refused = HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=AGE_GATE_DETAIL)
     if body.template is None:
@@ -350,10 +351,10 @@ def _age_gate_exemption(
             "identity": identity,
             "template": body.template,
             "template_version": body.template_version,
-            "grants_held_until_ms": eligible_at,
+            "billing_eligible_at": eligible_at,
         }
     )
-    return eligible_at
+    return True
 
 
 def _bootstrap_genesis_policies(
@@ -521,7 +522,7 @@ def create_workspace(
     # Template, then the age gate, both before any read of the name or any
     # write: a caller told "not yet" is left with nothing to roll back.
     _validate_template(name, body)
-    grants_held_until_ms = _age_gate_exemption(name, body, identity, claims)
+    age_gate_exempt = _age_gate_exemption(name, body, identity, claims)
 
     # `workspaces/{name}` is this service's own record (see the docstring
     # above) and lives in the platform database, not the clients one that
@@ -624,15 +625,11 @@ def create_workspace(
             detail="dependent service unavailable: catalog store",
         ) from exc
 
-    # ----- Write 1b: the template, and the grant hold -----------------------
-    # Inside the compensatable window (rollback deletes `$properties` whole),
-    # and before genesis: the hold must be on the workspace before its owner
-    # holds the grants that would let them GRANT anyone else in.
+    # ----- Write 1b: the template -------------------------------------------
+    # Inside the compensatable window (rollback deletes `$properties` whole).
     if body.template is not None:
         try:
-            stamp_template_properties(
-                name, body.template, body.template_version, grants_held_until_ms
-            )
+            stamp_template_properties(name, body.template, body.template_version)
         except Exception as exc:
             logger.exception(f"create_workspace: could not stamp template on {name!r}")
             _rollback_partial_create(db, name, False, props_before is None)
@@ -704,7 +701,7 @@ def create_workspace(
     # ----- Write 3 of 3: the grants (irreversible) --------------------------
     try:
         _bootstrap_genesis_policies(
-            name, body.members, claims, age_gate_exempt=grants_held_until_ms is not None
+            name, body.members, claims, age_gate_exempt=age_gate_exempt
         )
     except HTTPException as exc:
         if exc.status_code == status.HTTP_409_CONFLICT:
