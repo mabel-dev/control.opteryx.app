@@ -28,6 +28,9 @@ DEFAULT_CORS_ORIGINS = [
     # browser (`/v1/workspaces/{workspace}/fieldnotes`). notebooks.opteryx.app
     # only redirects there now, so it needs no CORS entry.
     "https://fieldnotes.opteryx.app",
+    # Optyk (optyk.uk), a security product on Opteryx, creates its users'
+    # workspace and sets up billing from the browser.
+    "https://optyk.uk",
 ]
 
 # Every method the merged surface actually serves. This must include PATCH:
