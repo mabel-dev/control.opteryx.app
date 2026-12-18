@@ -10,6 +10,8 @@ One middleware rather than a dependency on each router, so a route added later
 is gated without anyone remembering to opt it in. The exemptions are an explicit
 allow-list of exact paths:
 
+- `/` - the landing page. Static, reads nothing, and is the one page a person
+  who opens the bare URL during maintenance should still see.
 - `/health`, `/health/live` - a probe must still be able to tell a healthy
   instance in maintenance from a broken one, or the platform restarts every
   instance the moment the switch is thrown.
@@ -45,6 +47,7 @@ from starlette.types import Send
 # Exact paths, never prefixes: `/health` must not exempt `/healthcheck-anything`.
 EXEMPT_PATHS = frozenset(
     {
+        "/",
         "/health",
         "/health/live",
         "/docs",

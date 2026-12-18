@@ -145,6 +145,7 @@ def test_every_method_is_gated(platform):
 def test_exemption_list_is_exactly_this():
     # A change to the list should be a deliberate edit to this test too.
     assert EXEMPT_PATHS == {
+        "/",
         "/health",
         "/health/live",
         "/docs",

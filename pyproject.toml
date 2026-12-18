@@ -59,6 +59,10 @@ dev = [
 # pick up sibling top-level directories.
 include = ["app*"]
 
+[tool.setuptools.package-data]
+# The landing page served at `/` (app/routes/root.py).
+app = ["static/*.html"]
+
 [tool.isort]
 profile = "black"
 extend_skip_glob = ["tests/**"]
