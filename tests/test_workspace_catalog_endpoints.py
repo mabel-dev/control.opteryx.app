@@ -2471,7 +2471,9 @@ def test_a_column_with_no_bounds_still_holds_its_position():
         {"b": CS(null_frac=0.0, n_distinct=2.0, avg_width=8, low="5", high="7")},
     )
     read = _read_back(manifest, relation)
-    assert read.extremes(0) == (None, None)  # 'a' had no statistics
+    # 'a' had no statistics: UNKNOWN (None), not "holds no value" ((None, None)),
+    # which since opteryx-core 0.10.15 would claim all ten rows are null
+    assert read.extremes(0) is None
     assert read.extremes(1) == (5, 7)  # and 'b' kept its own position
 
 
