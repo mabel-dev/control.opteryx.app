@@ -20,7 +20,7 @@ The properties here are the ones billing-test-suite's rows 0a-0c probe live
 the signature -- a bug that passes every claim-shaped test ever written.
 
 Hermetic by construction: an RSA keypair is generated in-process, and the two
-boundaries `require_bearer_token` reaches for -- `load_public_key` (Secret
+boundaries `require_bearer_token` reaches for -- `load_public_keys` (Secret
 Manager) and `get_config` (platform config) -- are patched at the `app.auth.deps`
 namespace. Nothing here touches GCP, authenticate.opteryx, or the network.
 """
@@ -76,14 +76,14 @@ def other_keypair():
 def signing(keypair, monkeypatch):
     """Patch the two boundaries and hand back a token minter.
 
-    `load_public_key` is patched rather than `get_secret_backend` so the test
+    `load_public_keys` is patched rather than `get_secret_backend` so the test
     never constructs a Secret Manager client at all.
     """
     private_pem, public_pem = keypair
 
     config = {"AUTH_URL": ISSUER, "JWT_ISSUER": ISSUER, "DATA_AUDIENCE": AUDIENCE}
     monkeypatch.setattr(deps, "get_config", lambda key, default=None: config.get(key, default))
-    monkeypatch.setattr(deps, "load_public_key", lambda kid: public_pem)
+    monkeypatch.setattr(deps, "load_public_keys", lambda kid: [public_pem])
 
     def mint(*, key=None, kid=KID, algorithm="RS256", **overrides):
         now = int(time.time())
@@ -270,7 +270,7 @@ def test_a_token_hmac_signed_with_our_public_key_is_401(signing, keypair, monkey
         key = load_pem_public_key(key).public_bytes(
             serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo
         )
-    monkeypatch.setattr(deps, "load_public_key", lambda kid: key)
+    monkeypatch.setattr(deps, "load_public_keys", lambda kid: [key])
 
     def _b64(raw):
         return base64.urlsafe_b64encode(raw).rstrip(b"=")
@@ -334,7 +334,7 @@ def test_no_public_key_available_is_401_not_a_bypass(signing, monkeypatch):
     because it is reached by a *valid* token and is the branch a caching or
     key-rotation change is most likely to disturb.
     """
-    monkeypatch.setattr(deps, "load_public_key", lambda kid: None)
+    monkeypatch.setattr(deps, "load_public_keys", lambda kid: [])
     exc = _expect_401(signing())
     assert exc.detail == "Token verification failed: no public key"
 
@@ -343,7 +343,7 @@ def test_a_raising_secret_store_is_401_not_a_bypass(signing, monkeypatch):
     def _boom(kid):
         raise RuntimeError("secret manager unavailable")
 
-    monkeypatch.setattr(deps, "load_public_key", _boom)
+    monkeypatch.setattr(deps, "load_public_keys", _boom)
     _expect_401(signing())
 
 
@@ -354,7 +354,7 @@ def test_the_kid_from_the_token_header_is_what_is_looked_up(signing, monkeypatch
     retired or compromised key keep verifying tokens -- is a visible change.
     """
     asked = []
-    monkeypatch.setattr(deps, "load_public_key", lambda kid: asked.append(kid) or None)
+    monkeypatch.setattr(deps, "load_public_keys", lambda kid: asked.append(kid) or [])
 
     _expect_401(signing(kid="rotated-key-7"))
 

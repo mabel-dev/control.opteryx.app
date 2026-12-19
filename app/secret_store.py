@@ -16,6 +16,7 @@ authentication, permissions, secret naming and versions more robustly.
 import datetime
 import json
 import os
+import time
 from functools import lru_cache
 from typing import Optional
 from typing import Tuple
@@ -269,37 +270,90 @@ def load_key(kid: str) -> Optional[Tuple[str, str]]:
         return None
 
 
-_PUBLIC_KEYS: "dict[str, str]" = {}  # kid -> PEM, found keys only, newest last
+# kid -> every enabled public key (PEM) for that kid, oldest first. Only a
+# non-empty answer is cached, never a miss. It was (lru_cache), and on
+# 2026-12-16 one miss for the day's new kid, a lookup that ran before its
+# secret was readable or hit a transient Secret Manager error, made every
+# instance that saw it reject every token signed that day until it restarted.
+_PUBLIC_KEYS: "dict[str, tuple]" = {}
 _PUBLIC_KEYS_MAX = 8
+# kid -> time.monotonic() of the last re-read forced by a signature mismatch.
+_PUBLIC_KEYS_REFRESHED: "dict[str, float]" = {}
+_PUBLIC_KEYS_REFRESH_SECONDS = 30.0
 
 
-def load_public_key(kid: str) -> Optional[str]:
-    """The public key (PEM) for `kid`, caching only a key that was found.
+def load_public_keys(kid: str, *, refresh: bool = False) -> list:
+    """Every enabled, unexpired public key (PEM) for `kid`, oldest first.
 
-    A miss is never cached. It was (lru_cache), and on 2026-12-16 one miss for
-    the day's new kid, a lookup that ran before its secret was readable or hit
-    a transient Secret Manager error, made every instance that saw it reject
-    every token signed that day until it restarted.
+    A kid can hold more than one version: on 2026-12-16 and 2026-12-19 racing
+    authenticate instances each wrote one. Only one of them signs, and a
+    verifier that kept a single version per kid (the newest, as this did)
+    rejected every token that day. So the verifier keeps them all and tries
+    each (`decode_with_public_keys`). `refresh=True` re-reads Secret Manager
+    instead of answering from the cache.
     """
-    if kid in _PUBLIC_KEYS:
-        return _PUBLIC_KEYS[kid]
-    pem = _load_public_key_uncached(kid)
-    if pem:
-        _PUBLIC_KEYS[kid] = pem
+    if not refresh and kid in _PUBLIC_KEYS:
+        return list(_PUBLIC_KEYS[kid])
+    pems = _load_public_keys_uncached(kid)
+    if pems:
+        _PUBLIC_KEYS.pop(kid, None)
+        _PUBLIC_KEYS[kid] = tuple(pems)
         while len(_PUBLIC_KEYS) > _PUBLIC_KEYS_MAX:
             _PUBLIC_KEYS.pop(next(iter(_PUBLIC_KEYS)))
-    return pem
+    return list(pems)
 
 
-load_public_key.cache_clear = _PUBLIC_KEYS.clear  # type: ignore[attr-defined]
+def _clear_public_keys() -> None:
+    _PUBLIC_KEYS.clear()
+    _PUBLIC_KEYS_REFRESHED.clear()
 
 
-def _load_public_key_uncached(kid: str) -> Optional[str]:
-    """Load only the public key (PEM) for `kid`.
+load_public_keys.cache_clear = _clear_public_keys  # type: ignore[attr-defined]
 
-    This is similar to :func:`load_key`, but it never attempts to create
-    secrets if they're missing and only returns the public PEM string or
-    None when not found.
+
+def decode_with_public_keys(kid: str, keys: list, decode, signature_errors: tuple):
+    """`decode(pem)` with the first of `kid`'s public keys whose signature matches.
+
+    `keys` is what `load_public_keys(kid)` returned. A `signature_errors`
+    failure means "not this key", so the next one is tried; any other error
+    (expired, wrong audience...) means the signature matched and is raised as
+    it is. When no cached key matches, Secret Manager is re-read once (at most
+    every `_PUBLIC_KEYS_REFRESH_SECONDS` per kid) in case a version appeared
+    after the cache was filled, so the cache can never pin the wrong key.
+    Raises the last signature error when nothing matches.
+    """
+    tried: set = set()
+    last: Optional[BaseException] = None
+    for pem in keys:
+        tried.add(pem)
+        try:
+            return decode(pem)
+        except signature_errors as exc:
+            last = exc
+    now = time.monotonic()
+    if now - _PUBLIC_KEYS_REFRESHED.get(kid, float("-inf")) >= _PUBLIC_KEYS_REFRESH_SECONDS:
+        _PUBLIC_KEYS_REFRESHED[kid] = now
+        try:
+            fresh = load_public_keys(kid, refresh=True)
+        except Exception:  # Secret Manager unreachable: keep the verdict we have
+            fresh = []
+        for pem in fresh:
+            if pem in tried:
+                continue
+            tried.add(pem)
+            try:
+                return decode(pem)
+            except signature_errors as exc:
+                last = exc
+    if last is None:
+        raise LookupError(f"no public key for kid {kid!r}")
+    raise last
+
+
+def _load_public_keys_uncached(kid: str) -> list:
+    """Every enabled, unexpired public key (PEM) for `kid`, oldest first.
+
+    Never creates secrets; returns [] when there is none.
     """
     _, client, project = get_secret_backend()
 
@@ -309,13 +363,14 @@ def _load_public_key_uncached(kid: str) -> Optional[str]:
     try:
         versions = client.list_secret_versions(request={"parent": parent})
     except gcp_exceptions.NotFound:
-        return None
+        return []
     except gcp_exceptions.GoogleAPICallError:
-        return None
+        return []
 
     vers = [v for v in versions]
+    pems: list = []
     try:
-        vers.sort(key=lambda v: v.create_time, reverse=True)
+        vers.sort(key=lambda v: v.create_time)
     except Exception:
         pass
     for v in vers:
@@ -344,8 +399,10 @@ def _load_public_key_uncached(kid: str) -> Optional[str]:
                 exp_dt = None
             if exp_dt and exp_dt < datetime.datetime.utcnow():
                 continue
-        return data.get("pem")
-    return None
+        pem = data.get("pem")
+        if pem and pem not in pems:
+            pems.append(pem)
+    return pems
 
 
 @lru_cache(maxsize=8)

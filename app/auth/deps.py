@@ -29,7 +29,8 @@ ALLOWED_ALGORITHMS = ["RS256"]
 from opteryx_shared_services.config import get_config
 from opteryx_shared_services.logging import get_logger
 from app.secret_store import get_secret_value
-from app.secret_store import load_public_key
+from app.secret_store import decode_with_public_keys
+from app.secret_store import load_public_keys
 
 logger = get_logger()
 
@@ -103,24 +104,29 @@ async def require_bearer_token(authorization: Optional[str] = Header(None)) -> D
 
     # fetching the public key via the secret store
     try:
-        pub_key = load_public_key(kid)
+        pub_keys = load_public_keys(kid)
     except RuntimeError as exc:
-        logger.debug(f"load_public_key raised: {exc}")
-        pub_key = None
+        logger.debug(f"load_public_keys raised: {exc}")
+        pub_keys = []
 
     # exp, nbf, iat, iss and aud are all verified by default; these must be present.
     options = {"require": ["exp", "iss"]}
 
     # If we got a public key from the secret store, use it directly
-    if pub_key:
+    if pub_keys:
         try:
-            claims = jwt.decode(
-                token,
-                pub_key,
-                algorithms=ALLOWED_ALGORITHMS,
-                options=options,
-                issuer=issuer,
-                audience=audience,
+            claims = decode_with_public_keys(
+                kid,
+                pub_keys,
+                lambda key: jwt.decode(
+                    token,
+                    key,
+                    algorithms=ALLOWED_ALGORITHMS,
+                    options=options,
+                    issuer=issuer,
+                    audience=audience,
+                ),
+                (jwt.InvalidSignatureError,),
             )
             # Add token_type to indicate this is a user token
             claims["token_type"] = "user"
