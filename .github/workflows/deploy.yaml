@@ -65,7 +65,7 @@ jobs:
       - name: CVE gate
         # Before the push: an image carrying a blocked CVE never reaches the registry.
         # kev-remote: a CISA KEV CVE reachable over the network with no user interaction.
-        uses: mabel-dev/firebreak@11205d17595e57a4e5a7dc9504ae43b0948d85b6 # v1.2.0
+        uses: mabel-dev/optyk-cve-gate@11205d17595e57a4e5a7dc9504ae43b0948d85b6 # v1.2.0
         with:
           target: docker:${{ env.IMAGE }}:${{ github.sha }}
           rules: kev-remote
