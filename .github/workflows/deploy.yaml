@@ -65,10 +65,14 @@ jobs:
       - name: CVE gate
         # Before the push: an image carrying a blocked CVE never reaches the registry.
         # kev-remote: a CISA KEV CVE reachable over the network with no user interaction.
-        uses: mabel-dev/optyk-cve-gate@11205d17595e57a4e5a7dc9504ae43b0948d85b6 # v1.2.0
+        uses: mabel-dev/optyk-cve-gate@da4ef738f0457942818037c97d3c77702b02a818 # v1.3.1
         with:
           target: docker:${{ env.IMAGE }}:${{ github.sha }}
           rules: kev-remote
+          # Each scan, and the branch's settings, to Optyk (findings.vulnerability_detections
+          # and findings.github_configuration), as the workspace's CI account.
+          save-to: optyk_opteryx.findings.vulnerability_detections
+          save-as: optyk_opteryx_ci
 
       - name: Push
         run: docker push "$IMAGE:${GITHUB_SHA}"
