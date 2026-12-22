@@ -63,7 +63,7 @@ def db(monkeypatch):
 @pytest.fixture
 def as_identity():
     def _set(identity):
-        app.dependency_overrides[require_bearer_token] = lambda: {"sub": identity}
+        app.dependency_overrides[require_bearer_token] = lambda: {"sub": identity, "sudo_until": 9999999999}
 
     yield _set
     app.dependency_overrides.pop(require_bearer_token, None)
@@ -1534,6 +1534,7 @@ def test_a_passed_gate_is_not_a_gate(db, catalog_registry):
     app.dependency_overrides[require_bearer_token] = lambda: {
         "sub": "admin1",
         "billing_eligible_at": int(_time.time() * 1000) - 1,
+        "sudo_until": 9999999999,
     }
     try:
         with patch(GENESIS) as mock_genesis:
@@ -1543,3 +1544,33 @@ def test_a_passed_gate_is_not_a_gate(db, catalog_registry):
 
     assert r.status_code == 201, r.text
     assert mock_genesis.call_args.kwargs["age_gate_exempt"] is False
+
+
+# ---------------------------------------------------------------------------
+# Sudo mode
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("template", [False, True])
+def test_only_a_create_without_a_template_needs_sudo_mode(db, catalog_registry, template):
+    _seed_account(db)
+    _seed_member(db, "acct1", "admin1")
+    app.dependency_overrides[require_bearer_token] = lambda: {"sub": "admin1"}
+    body = _template_body()
+    if not template:
+        del body["template"], body["template_version"]
+    try:
+        with patch(GENESIS) as mock_genesis:
+            r = _put("optyk_acme", body)
+    finally:
+        app.dependency_overrides.pop(require_bearer_token, None)
+
+    if template:
+        assert r.status_code == 201, r.text
+        return
+    assert r.status_code == 403
+    assert r.json()["detail"]["error"] == "sudo_required"
+    assert r.json()["detail"]["action"] == "CREATE_WORKSPACE"
+    assert "optyk_acme" not in catalog_registry
+    assert "workspaces/optyk_acme" not in db._store
+    mock_genesis.assert_not_called()

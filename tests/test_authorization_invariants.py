@@ -196,7 +196,7 @@ def test_a_deactivated_account_reads_as_404_to_its_former_members(db, as_claims)
     unreadable even to the admin who deleted it -- a tombstone, not a
     resource."""
     account_id = seed_account(db, owner="ginny")
-    as_claims(sub="ginny")
+    as_claims(sub="ginny", sudo_until=9999999999)
 
     assert client.delete(f"/v1/accounts/{account_id}").status_code == 200
     assert client.get(f"/v1/accounts/{account_id}").status_code == 404
@@ -227,7 +227,7 @@ def test_creating_an_account_requires_no_payment_details(db, as_claims):
     details is consulted on the create path."""
     # Every person has a recorded address; the domain lock refuses one without (DOM-7).
     db.seed("clients/brand-new-person/identities/google", {"email": "new@example.org"})
-    as_claims(sub="brand-new-person")
+    as_claims(sub="brand-new-person", sudo_until=9999999999)
 
     resp = client.post("/v1/accounts", json={"name": "Acme"})
     assert resp.status_code == 201

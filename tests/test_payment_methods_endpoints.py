@@ -42,7 +42,7 @@ def db(monkeypatch):
 @pytest.fixture
 def as_identity():
     def _set(identity):
-        app.dependency_overrides[require_bearer_token] = lambda: {"sub": identity}
+        app.dependency_overrides[require_bearer_token] = lambda: {"sub": identity, "sudo_until": 9999999999}
 
     yield _set
     app.dependency_overrides.pop(require_bearer_token, None)
@@ -345,3 +345,38 @@ def test_ad_hoc_payments_route_is_gone(db, as_identity):
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+# --- sudo mode -------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "method, path, body",
+    [
+        ("POST", "setup-intents", None),
+        ("POST", "payment-methods", {"stripe_payment_method_id": "pm_new"}),
+        ("DELETE", "payment-methods", None),
+    ],
+)
+def test_changing_the_card_needs_sudo_mode(db, mock_stripe, method, path, body):
+    card = {"stripe_payment_method_id": "pm_old"}
+    _account(db, stripe_customer_id=CUSTOMER_ID, payment_method=card)
+    _member(db, "alice")
+    _member(db, "bob", role="member")
+    caller = {"sub": "alice"}
+    app.dependency_overrides[require_bearer_token] = lambda: caller
+    try:
+        resp = client.request(method, f"/v1/accounts/{ACCOUNT_ID}/{path}", json=body)
+        caller["sub"] = "bob"
+        not_admin = client.request(method, f"/v1/accounts/{ACCOUNT_ID}/{path}", json=body)
+    finally:
+        app.dependency_overrides.pop(require_bearer_token, None)
+
+    assert resp.status_code == 403
+    assert resp.json()["detail"]["error"] == "sudo_required"
+    assert resp.json()["detail"]["action"] == "CHANGE_CARD"
+    # Someone who may not do it is told so, not asked for a code.
+    assert "billing admin" in not_admin.json()["detail"]
+    assert _stored(db)["payment_method"] == card
+    mock_stripe.PaymentMethod.detach.assert_not_called()
+    mock_stripe.SetupIntent.create.assert_not_called()

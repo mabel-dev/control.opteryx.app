@@ -59,7 +59,7 @@ def no_bells(monkeypatch):
 @pytest.fixture
 def caller():
     def _set(identity, **claims):
-        app.dependency_overrides[require_bearer_token] = lambda: {"sub": identity, **claims}
+        app.dependency_overrides[require_bearer_token] = lambda: {"sub": identity, "sudo_until": 9999999999, **claims}
 
     yield _set
     app.dependency_overrides.pop(require_bearer_token, None)

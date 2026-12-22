@@ -51,7 +51,7 @@ def _bill_workspace_to(db, workspace, account_id):
 @pytest.fixture
 def as_identity():
     def _set(identity):
-        app.dependency_overrides[require_bearer_token] = lambda: {"sub": identity}
+        app.dependency_overrides[require_bearer_token] = lambda: {"sub": identity, "sudo_until": 9999999999}
 
     yield _set
     app.dependency_overrides.pop(require_bearer_token, None)
@@ -306,3 +306,42 @@ def test_delete_404_when_account_missing(db, as_identity):
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+# --- sudo mode ---------------------------------------------------------------
+
+
+@pytest.fixture
+def without_sudo():
+    app.dependency_overrides[require_bearer_token] = lambda: {"sub": "alice"}
+    yield
+    app.dependency_overrides.pop(require_bearer_token, None)
+
+
+def _assert_sudo_required(resp, action):
+    assert resp.status_code == 403
+    detail = resp.json()["detail"]
+    assert (detail["error"], detail["action"]) == ("sudo_required", action)
+
+
+def test_creating_an_account_needs_sudo_mode(db, without_sudo):
+    db.seed("clients/alice/identities/google", {"email": "alice@example.org"})
+    _assert_sudo_required(
+        client.post("/v1/accounts", json={"name": "Acme"}), "CREATE_BILLING_ACCOUNT"
+    )
+    assert not [path for path in db._store if path.startswith("billing_accounts/")]
+
+
+def test_deleting_an_account_needs_sudo_mode(db, without_sudo):
+    db.seed("billing_accounts/a1", {"name": "Acme", "status": "active"})
+    db.seed(
+        "billing_accounts/a1/members/alice",
+        {"identity": "alice", "role": "billing_admin", "status": "active"},
+    )
+    _assert_sudo_required(client.delete("/v1/accounts/a1"), "DELETE_BILLING_ACCOUNT")
+    assert db._store["billing_accounts/a1"]["status"] == "active"
+    assert "billing_accounts/a1/members/alice" in db._store
+
+    # A delete that could not go ahead says why, rather than asking for a code.
+    _bill_workspace_to(db, "ws1", "a1")
+    assert client.delete("/v1/accounts/a1").status_code == 409

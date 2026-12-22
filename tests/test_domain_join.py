@@ -48,7 +48,7 @@ def props(monkeypatch):
 @pytest.fixture
 def caller():
     def _set(identity):
-        app.dependency_overrides[require_bearer_token] = lambda: {"sub": identity}
+        app.dependency_overrides[require_bearer_token] = lambda: {"sub": identity, "sudo_until": 9999999999}
 
     yield _set
     app.dependency_overrides.pop(require_bearer_token, None)

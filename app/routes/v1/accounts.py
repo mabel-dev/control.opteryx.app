@@ -31,6 +31,7 @@ from pydantic import BaseModel
 from app.routes.v1 import domain_docs
 from app.auth.deps import extract_identity_and_scopes_from_claims
 from app.auth.deps import require_bearer_token
+from app.auth.deps import require_sudo_mode
 from app.billing_accounts import MEMBERS_SUBCOLLECTION
 from app.routes.v1.domain_join import try_domain_join
 from app.routes.v1.domain_lock import require_assignment_allowed
@@ -123,6 +124,8 @@ def create_account(
             status_code=status.HTTP_409_CONFLICT,
             detail="Caller already belongs to a billing account",
         )
+
+    require_sudo_mode(claims, "CREATE_BILLING_ACCOUNT")
 
     account_doc = new_account_doc(name=body.name, tax_id=body.tax_id, address=body.address)
     account_ref = _accounts_collection(db).document()
@@ -275,6 +278,8 @@ def delete_account(account_id: str, claims: Dict[str, Any] = Depends(require_bea
             status_code=status.HTTP_409_CONFLICT,
             detail="Account still has workspaces attached",
         )
+
+    require_sudo_mode(claims, "DELETE_BILLING_ACCOUNT")
 
     now_ms = int(time.time() * 1000)
     account_ref.update({"status": "deactivated", "deactivated_at": now_ms})

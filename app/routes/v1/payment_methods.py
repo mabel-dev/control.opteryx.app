@@ -19,6 +19,9 @@ to be billed. Removing it does not move the plan back - `effective_plan` already
 treats a card-less account as free - so re-adding a card resumes billing without
 a second decision. Both are billing_admin-only, because both commit the account
 to being charged or stop it being chargeable.
+
+All three writes need sudo mode. The setup intent does too, so that the code is
+asked for before the customer goes through 3-D Secure, not after.
 """
 
 import os
@@ -35,6 +38,7 @@ from pydantic import BaseModel
 
 from app.auth.deps import extract_identity_and_scopes_from_claims
 from app.auth.deps import require_bearer_token
+from app.auth.deps import require_sudo_mode
 from app.billing_accounts import INVOICE_PAID
 from app.billing_accounts import INVOICE_PAST_DUE
 from app.billing_accounts import INVOICE_UNCOLLECTIBLE
@@ -161,6 +165,7 @@ def create_setup_intent(
     db = _db()
     account = _get_account_or_404(db, account_id)
     _require_billing_admin(db, account_id, identity)
+    require_sudo_mode(claims, "CHANGE_CARD")
 
     sdk = _configure_stripe()
     try:
@@ -232,6 +237,7 @@ def attach_payment_method(
     db = _db()
     account = _get_account_or_404(db, account_id)
     _require_billing_admin(db, account_id, identity)
+    require_sudo_mode(claims, "CHANGE_CARD")
 
     customer_id = account.get("stripe_customer_id")
     if not customer_id:
@@ -318,6 +324,7 @@ def detach_payment_method(
     db = _db()
     account = _get_account_or_404(db, account_id)
     _require_billing_admin(db, account_id, identity)
+    require_sudo_mode(claims, "CHANGE_CARD")
 
     existing_id = (account.get("payment_method") or {}).get("stripe_payment_method_id")
     if existing_id:

@@ -26,6 +26,8 @@ TOKEN_ERRORS = (jwt.PyJWTError, ValueError)
 # Never the token's own `alg` header: that is how the caller chooses HS256.
 ALLOWED_ALGORITHMS = ["RS256"]
 
+from opteryx_access import SudoRequiredError
+from opteryx_access import require_sudo
 from opteryx_shared_services.config import get_config
 from opteryx_shared_services.logging import get_logger
 from app.secret_store import get_secret_value
@@ -187,6 +189,26 @@ def extract_identity_and_scopes_from_claims(claims: Dict[str, Any]) -> tuple[str
 # worker runs customer SQL), so what they hold must be worth no more than a
 # bell.
 NOTIFICATIONS_TOKEN_SECRET = "notifications-producer-token"
+
+
+def require_sudo_mode(claims: Dict[str, Any], action: str) -> None:
+    """403 `sudo_required` unless the caller's token is in sudo mode.
+
+    Call it once everything else has been checked and before anything is written,
+    so nobody is asked for an emailed code they could not use. Studio's prompt
+    opens on this body and then sends the request again.
+    """
+    try:
+        require_sudo(action, claims.get("sudo_until"))
+    except SudoRequiredError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "error": "sudo_required",
+                "action": action,
+                "message": "This needs sudo mode. Enter it in Opteryx Studio and try again.",
+            },
+        ) from exc
 
 
 def _read_secret(secret_name: str) -> Optional[str]:

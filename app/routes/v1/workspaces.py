@@ -48,6 +48,7 @@ from pydantic import BaseModel
 
 from app.auth.deps import extract_identity_and_scopes_from_claims
 from app.auth.deps import require_bearer_token
+from app.auth.deps import require_sudo_mode
 from app.postgres_flavour import label_for as server_label_for
 from app.billing_accounts import _account_ref
 from app.billing_accounts import _member_ref
@@ -606,6 +607,11 @@ def create_workspace(
     # refusal raised there would be mistaken for success. And here nothing has
     # been written yet, so a refusal leaves nothing to roll back.
     _require_grantees_unlocked(accounts_db, body.billing_account, body.members, identity)
+
+    # A template workspace is the caller signing up for another service, which has
+    # no sudo prompt of its own.
+    if body.template is None:
+        require_sudo_mode(claims, "CREATE_WORKSPACE")
 
     # ----- Write 1 of 3: the catalog namespace, and the claim on the name ----
     # Nothing else has been written yet, so every failure here leaves the name
