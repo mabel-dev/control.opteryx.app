@@ -1,0 +1,26 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "control",
+      "runtimeExecutable": ".venv/bin/uvicorn",
+      "runtimeArgs": [
+        "app.main:service",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "8889"
+      ],
+      "port": 8889
+    },
+    {
+      "name": "web",
+      "runtimeExecutable": "bash",
+      "runtimeArgs": [
+        "-c",
+        "cd ../web.opteryx && exec python3 scripts/run_local.py --host 127.0.0.1 --port 8000 --no-open"
+      ],
+      "port": 8000
+    }
+  ]
+}
