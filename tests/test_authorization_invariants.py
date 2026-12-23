@@ -5,20 +5,20 @@ NOT exist -- which is the only way a "must never happen" property can be
 defended, because nothing else in the suite would notice if one quietly
 appeared.
 
-Three of them come straight from billing-test-plan's open questions:
+Three of them are easy to break by accident:
 
-  OQ-1  a JWT entitlement must confer no billing privilege. Authorization is
-        membership-row-based, full stop. The plan: "If it is not denied, there
-        is an unlogged privilege path and that is a significant finding."
-  §3    a non-member's READS return 404 (no existence disclosure) while their
-        WRITES return 403. This asymmetry was itself resolved as an information
-        leak once, so it is worth pinning in both directions.
-  §6    there is no billing-plan gate and no payment-method gate on anything.
-        Asserted as a negative so that adding one is a deliberate, visible
-        change rather than a surprise to whatever depended on its absence.
+  - A JWT entitlement must confer no billing privilege. Authorization is
+    membership-row-based, full stop; anything else is an unlogged privilege
+    path.
+  - A non-member's READS return 404 (no existence disclosure) while their
+    WRITES return 403. This asymmetry was itself resolved as an information
+    leak once, so it is worth pinning in both directions.
+  - There is no billing-plan gate and no payment-method gate on anything.
+    Asserted as a negative so that adding one is a deliberate, visible
+    change rather than a surprise to whatever depended on its absence.
 
-Plus the status-code taxonomy both live suites insist on: 401, 403 and 501 mean
-three different things and must never collapse into each other.
+Plus the status-code taxonomy: 401, 403 and 501 mean three different things
+and must never collapse into each other.
 
 Hermetic: `FakeFirestore`, the auth dependency overridden, no live anything.
 """
@@ -78,7 +78,7 @@ def seed_account(db, account_id="acct1", owner="ginny", **account_fields):
 
 
 # --------------------------------------------------------------------------
-# OQ-1 -- JWT entitlements confer nothing
+# JWT entitlements confer nothing
 # --------------------------------------------------------------------------
 
 # The most privileged claim set in the fleet, as carried by `bastian`.
@@ -144,15 +144,14 @@ def test_a_member_row_is_what_grants_access_not_any_claim(db, as_claims):
 
 
 # --------------------------------------------------------------------------
-# §3 -- reads hide existence (404), writes report denial (403)
+# Reads hide existence (404), writes report denial (403)
 # --------------------------------------------------------------------------
 
 
 def test_a_non_member_read_is_404_and_not_403(db, as_claims):
-    """A 403 here would disclose that the account exists -- which is exactly
-    the information leak billing-test-suite found and the service was changed
-    to close. The distinguishing test is that a real account and an invented
-    one must be indistinguishable to a non-member."""
+    """A 403 here would disclose that the account exists -- an information
+    leak the service was changed to close. The distinguishing test is that a
+    real account and an invented one must be indistinguishable to a non-member."""
     seed_account(db, "acct1", owner="ginny")
     as_claims(sub="mallory")
 
@@ -191,7 +190,7 @@ def test_a_write_to_a_genuinely_missing_account_is_still_404(db, as_claims):
 
 
 def test_a_deactivated_account_reads_as_404_to_its_former_members(db, as_claims):
-    """billing-test-plan row 47. Deletion cascades the member rows away, so
+    """Deletion cascades the member rows away, so
     `_require_active_member` can no longer find one and the account becomes
     unreadable even to the admin who deleted it -- a tombstone, not a
     resource."""
@@ -203,7 +202,7 @@ def test_a_deactivated_account_reads_as_404_to_its_former_members(db, as_claims)
 
 
 # --------------------------------------------------------------------------
-# §6 -- no plan gate, no payment-method gate
+# No plan gate, no payment-method gate
 # --------------------------------------------------------------------------
 
 
@@ -255,9 +254,9 @@ def test_a_pending_invite_consumes_the_exclusive_membership_slot(db, as_claims):
 
 
 def test_a_pending_invite_is_invisible_in_the_account_listing(db, as_claims):
-    """The trap recorded in billing-test-suite's FINDINGS §7: the same row that
-    consumes the slot does not appear in `GET /v1/accounts`, so an identity can
-    be blocked from creating an account with nothing in the API to show why.
+    """A trap: the same row that consumes the slot does not appear in
+    `GET /v1/accounts`, so an identity can be blocked from creating an account
+    with nothing in the API to show why.
 
     Asserted together with the test above, because the two behaviours are only
     a problem in combination and a change to either one should have to
@@ -282,7 +281,7 @@ def test_a_pending_invite_is_invisible_in_the_account_listing(db, as_claims):
 def test_unauthenticated_is_401_and_is_not_confusable_with_denied(db):
     """No dependency override here: the real gate runs and refuses.
 
-    Both live suites keep 401 (who are you), 403 (I know who you are and no)
+    Keep 401 (who are you), 403 (I know who you are and no)
     and 501 (this deployment cannot do that) strictly apart, because
     collapsing them is how a capability gap gets scored as a security boundary
     -- or worse, how a denial gets read as a missing feature and "fixed".

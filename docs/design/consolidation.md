@@ -216,10 +216,9 @@ because it is the file this consolidation had already changed. Upstream
 rewrote `create_workspace` around a three-write order — catalog namespace,
 billing document, then grants — with `_rollback_partial_create` compensating
 the two reversible writes, so a half-finished create can be recognized and
-finished by a retry rather than stranding the name (billing-test-suite's
-`billtestws`). That structure is adopted whole; what stays this service's own
-is the genesis call: it is still `_bootstrap_genesis_policies` in-process, not
-an HTTP POST. The translation is one-for-one — the branches that read
+finished by a retry rather than stranding the name. That structure is adopted
+whole; what stays this service's own is the genesis call: it is still
+`_bootstrap_genesis_policies` in-process, not an HTTP POST. The translation is one-for-one — the branches that read
 `genesis_resp.status_code` now read `exc.status_code` off the `HTTPException`
 `create_genesis_policies` raises:
 

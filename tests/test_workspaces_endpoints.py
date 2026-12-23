@@ -822,10 +822,9 @@ def test_create_leaves_both_local_records_after_a_genesis_5xx(db, as_identity, c
     fails) is the status the caller sees.
 
     And the records now survive it. A 5xx does not say whether the grants
-    landed. A lost response to a *successful* genesis is exactly what stranded
-    `billtestws` permanently (billing-test-suite/STATUS.md), and it stranded it
-    because nothing on this side recorded the attempt. Keeping both records is
-    what lets the retry recognize its own work and finish: genesis answers 409,
+    landed. A lost response to a *successful* genesis can strand a name
+    permanently, and did when nothing on this side recorded the attempt.
+    Keeping both records is what lets the retry recognize its own work and finish: genesis answers 409,
     and the handler reads that as success rather than as someone else's name.
 
     The workspace left behind is not lost - it appears in the account listing
@@ -849,7 +848,7 @@ def test_create_leaves_both_local_records_after_a_genesis_5xx(db, as_identity, c
 
 
 def test_retry_after_an_uncertain_genesis_failure_completes_the_workspace(db, as_identity):
-    """The `billtestws` strand, end to end: genesis commits, the caller is told
+    """A stranded name, end to end: genesis commits, the caller is told
     it failed, and the retry has to finish the job rather than lose the name.
 
     Before the ordering change the retry saw no local record, got genesis's

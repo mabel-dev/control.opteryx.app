@@ -232,10 +232,9 @@ def _rollback_partial_create(
 
     Deliberately NOT called when genesis fails in a way that leaves the outcome
     unknown (a 5xx, a timeout, an unreachable service). A lost response to a
-    *successful* genesis is the exact failure that stranded `billtestws`, and
-    rolling back there would delete the only record able to recognize the retry
-    - reinstating the bug. Uncertainty keeps the record; a definitive refusal
-    releases the name.
+    *successful* genesis can strand a name permanently, and rolling back there
+    would delete the only record able to recognize the retry - reinstating the
+    bug. Uncertainty keeps the record; a definitive refusal releases the name.
 
     Best-effort: a failure here is logged, not raised. The caller is already
     returning an error, and the state left behind is visible in the account
@@ -458,10 +457,9 @@ def create_workspace(
     `scripts/reserve_workspace_names.py` records a hold, and it is durable
     before either of the other writes - so a retry after a crash at any point
     can tell "my own half-finished attempt" from "someone else's name", which
-    is exactly what the code could not do before (see billing-test-suite/
-    STATUS.md: a genesis timeout stranded a workspace name permanently, because
-    nothing durable recorded the claim until after genesis had already
-    committed).
+    is exactly what the code could not do before (a genesis timeout
+    stranded a workspace name permanently, because nothing durable recorded the
+    claim until after genesis had already committed).
 
     Failure modes, all recoverable by re-issuing the same PUT:
       - (1) fails: 504, nothing else written, name still free.
@@ -470,7 +468,7 @@ def create_workspace(
       - (3) fails: the workspace is visible in the account listing and can be
         deleted, and a retry re-attempts genesis - a 409 then means the
         earlier attempt's grants already landed, which is success. This is the
-        trade named in STATUS.md: a workspace briefly without grants, rather
+        trade being made: a workspace briefly without grants, rather
         than a name permanently without recourse. It carries no charge
         (billing is metered off usage events, and an empty workspace produces
         none).
@@ -653,10 +651,9 @@ def create_workspace(
     # once xb500's attribution sweep has agreed with the index for a billing
     # period. Until then the ordering rationale below still holds for it.
     #
-    # Before genesis, not after (billing-test-suite/STATUS.md's fix 1): a
-    # genesis failure then leaves a billing document with no grants, which the
-    # idempotent path above recovers, instead of grants with no billing
-    # document, which nothing could.
+    # Before genesis, not after: a genesis failure then leaves a billing
+    # document with no grants, which the idempotent path above recovers, instead
+    # of grants with no billing document, which nothing could.
     if existing is None:
         doc = new_workspace_doc(
             billing_account=body.billing_account,

@@ -4,8 +4,7 @@ Workspace names are globally unique and claimed first-come through
 `PUT /v1/workspaces/{name}`. A name the platform wants for itself has to be
 held before a customer takes it, and a taken name is not cleanly recoverable:
 the access grants that create writes are the one write that cannot be taken
-back (see `create_workspace`'s ordering, and billing-test-suite/STATUS.md for
-the strand that motivated it).
+back (see `create_workspace`'s ordering).
 
 A workspace IS a top-level collection in the `catalogs` Firestore database,
 holding a `$properties` document — that is what makes the name exist and what

@@ -8,16 +8,15 @@ gate those overrides stand in for had no test of its own: the whole body of
 403-vs-200 bug in one route, it is an authentication bypass on every route at
 once, so it gets its own file where nothing is overridden.
 
-The properties here are the ones billing-test-suite's rows 0a-0c probe live
-(`billing-test-plan.md` §"Authentication boundary"), restated hermetically:
+The properties here:
 
-    0a  no Authorization header              -> 401
-    0b  malformed bearer                     -> 401
-    0c  structurally valid JWT, tampered signature -> 401,
-        "rejected by signature verification, not merely by claim inspection"
+    no Authorization header                    -> 401
+    malformed bearer                           -> 401
+    structurally valid JWT, tampered signature -> 401, rejected by signature
+        verification, not merely by claim inspection
 
-0c is the one that catches a verifier that decodes claims and forgets to check
-the signature -- a bug that passes every claim-shaped test ever written.
+The last is the one that catches a verifier that decodes claims and forgets to
+check the signature -- a bug that passes every claim-shaped test ever written.
 
 Hermetic by construction: an RSA keypair is generated in-process, and the two
 boundaries `require_bearer_token` reaches for -- `load_public_keys` (Secret
@@ -193,8 +192,8 @@ def test_a_token_signed_by_the_wrong_key_is_401(signing, other_keypair):
 
 def test_a_token_with_a_tampered_payload_is_401(signing):
     """Re-encode the payload of a legitimately signed token with an escalated
-    `sub`, keeping the original header and signature -- billing-test-suite row
-    0c's "structurally valid JWT with tampered signature"."""
+    `sub`, keeping the original header and signature: a structurally valid JWT
+    with a tampered signature."""
     import base64
     import json
 
