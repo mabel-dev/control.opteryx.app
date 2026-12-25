@@ -403,6 +403,28 @@ def test_preserve_sql_case_on_an_iceberg_binding_is_400_and_not_stored(db, bindi
     assert binding_lib.bindings == {}
 
 
+@pytest.mark.parametrize("access", ["read", "read_write", None])
+def test_access_in_an_iceberg_binding_is_400_and_not_stored(db, binding_lib, as_identity, access):
+    """Whether Opteryx may write is the workspace's `writes` property, and nowhere else."""
+    _seed_workspace(db)
+    as_identity("olive")
+    body = {**ICEBERG_BODY, "config": {**ICEBERG_BODY["config"], "access": access}}
+    response = client.put(f"/v1/workspaces/{WS}/catalog", json=body)
+    assert response.status_code == 400, response.text
+    assert "ALTER WORKSPACE <workspace> SET writes TO ON|OFF" in response.json()["detail"]
+    assert binding_lib.bindings == {}
+
+
+def test_a_credential_cannot_be_injected_as_access(
+    db, binding_lib, kms_lib, kms_configured, as_identity
+):
+    _seed_workspace(db)
+    as_identity("olive")
+    response = client.put(f"/v1/workspaces/{WS}/catalog", json=_stored_body(inject_as="access"))
+    assert response.status_code == 400, response.text
+    assert binding_lib.bindings == {}
+
+
 def test_a_stored_credential_is_checked_where_it_will_be_injected(
     db, binding_lib, kms_lib, kms_configured, as_identity
 ):
@@ -472,6 +494,37 @@ def test_get_bound_redacts_ciphertext(db, binding_lib, as_identity):
     assert payload["auth"] == {"mode": "stored", "kms_key": KMS_KEY, "inject_as": "token"}
     assert "SENTINEL-CIPHERTEXT" not in response.text
     assert payload["version"] == 3
+
+
+@pytest.mark.parametrize("identity", ["olive", "wren", "adam"])  # owner, writer, reader
+@pytest.mark.parametrize("allowed", [True, False])
+def test_get_tells_everyone_whether_writes_are_allowed(
+    db, binding_lib, as_identity, identity, allowed
+):
+    _seed_workspace(db)
+    record = FakeBindingRecord(kind="iceberg", config={"uri": "https://example"})
+    record.allow_writes = allowed
+    binding_lib.bindings[WS] = record
+    as_identity(identity)
+    assert client.get(f"/v1/workspaces/{WS}/catalog").json()["writes"] is allowed
+
+
+def test_get_says_so_when_it_cannot_tell_whether_writes_are_allowed(db, binding_lib, as_identity):
+    """An opteryx-catalog that predates the property: null, never a guessed `false`."""
+    _seed_workspace(db)
+    binding_lib.bindings[WS] = FakeBindingRecord(kind="iceberg")
+    as_identity("olive")
+    payload = client.get(f"/v1/workspaces/{WS}/catalog").json()
+    assert "writes" in payload and payload["writes"] is None
+
+
+def test_get_reports_no_writes_setting_for_another_kind(db, binding_lib, as_identity):
+    _seed_workspace(db)
+    record = FakeBindingRecord(kind="postgres", config={"host": "db.example"})
+    record.allow_writes = False
+    binding_lib.bindings[WS] = record
+    as_identity("olive")
+    assert client.get(f"/v1/workspaces/{WS}/catalog").json()["writes"] is None
 
 
 @pytest.mark.parametrize("name", ["personal"])

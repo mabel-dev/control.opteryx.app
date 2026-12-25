@@ -247,7 +247,9 @@ def _refuse_unsupported_iceberg_config(body: CatalogBindingRequest) -> None:
     time instead. A stored credential is checked at the key it will be injected
     at, with a stand-in value: a credential delivered as, say, a header the
     allow-list does not name is refused here too. `preserve_sql_case` is refused
-    as well: the engine never applies it to an Iceberg catalog.
+    as well: the engine never applies it to an Iceberg catalog. So is `access`:
+    whether Opteryx may write is the workspace's `writes` property, and a second copy
+    here could disagree with it.
     """
     if body.kind != "iceberg":
         return
@@ -263,6 +265,12 @@ def _refuse_unsupported_iceberg_config(body: CatalogBindingRequest) -> None:
     properties = copy.deepcopy(_normalized_config(body.kind, body.config))
     if body.auth.mode == "stored" and body.auth.inject_as:
         _inject(properties, body.auth.inject_as, "stored-credential")
+    if "access" in properties:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="`access` is not a catalog setting. A workspace owner allows or refuses "
+            "writes with ALTER WORKSPACE <workspace> SET writes TO ON|OFF",
+        )
     # IcebergMetastore's own default for an absent catalog_type.
     catalog_type = properties.pop("catalog_type", "rest")
     try:
@@ -2853,6 +2861,11 @@ def get_catalog_binding(
         if getattr(binding, "server_flavour", None)
         else None,
         "server_version": getattr(binding, "server_version", None),
+        # Whether Opteryx may write to a connected Iceberg catalog, for readers too: it
+        # decides whether their own INSERT is refused. Set with ALTER WORKSPACE, not
+        # here. Null for any other kind, and when this deployment's opteryx-catalog is
+        # too old to report it - which is "cannot say", never "off".
+        "writes": getattr(binding, "allow_writes", None) if binding.kind == "iceberg" else None,
     }
 
     if not is_owner:
