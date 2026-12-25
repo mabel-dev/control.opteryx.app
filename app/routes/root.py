@@ -25,6 +25,8 @@ LINKS = {
     "app": "https://opteryx.app",
     "documentation": "https://docs.opteryx.app",
     "api_reference": "/docs",
+    "openapi": "/openapi.json",
+    "api_documentation": "https://docs.opteryx.app/docs/reference/api/control-api",
     "api_base": "/v1",
     "health": "/health",
 }
