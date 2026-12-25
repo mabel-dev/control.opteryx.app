@@ -50,6 +50,10 @@ h1{font-family:var(--display);font-weight:600;font-size:40px;line-height:1.12;le
 .route h2{font-family:var(--display);font-weight:600;font-size:18px;line-height:1.3;color:var(--ink);margin:0}
 .route p{margin:0;font-size:15px;line-height:1.5}
 .route .go{margin-top:auto;padding-top:10px;font-weight:500;font-size:15px;color:var(--teal)}
+.route .links{margin-top:auto;padding-top:10px;display:flex;flex-wrap:wrap;gap:4px 18px}
+.route .links .go{margin:0;padding:0;text-decoration:none}
+.route .links .go:hover{color:var(--ink);text-decoration:underline}
+div.route:hover{border-color:var(--line)}
 .route.primary{background:var(--btn);border-color:var(--btn)}
 .route.primary h2,.route.primary p,.route.primary .go{color:var(--btn-ink)}
 .route.primary:hover{filter:brightness(1.08)}
@@ -88,7 +92,7 @@ footer a:hover{color:var(--teal);text-decoration:underline}
 <div class="routes">
 <a class="route primary" href="https://opteryx.app"><h2>Manage your workspaces</h2><p>Members, access, billing and domains are all managed in Opteryx.</p><span class="go">Open Opteryx →</span></a>
 <a class="route" href="https://docs.opteryx.app"><h2>Read the docs</h2><p>How workspaces, access and billing fit together.</p><span class="go">Documentation →</span></a>
-<a class="route" href="https://docs.opteryx.app/docs/reference/api/control-api"><h2>Build against the API</h2><p>Every endpoint, with its parameters and responses.</p><span class="go">API reference →</span></a>
+<div class="route"><h2>Build against the API</h2><p>Every endpoint, with its parameters and responses.</p><div class="links"><a class="go" href="https://docs.opteryx.app/docs/reference/api/control-api">API reference →</a><a class="go" href="/openapi.json" download="opteryx-control-openapi.json">OpenAPI spec ↓</a></div></div>
 </div>
 
 <div class="clients">
@@ -107,7 +111,6 @@ footer a:hover{color:var(--teal);text-decoration:underline}
 <a href="https://opteryx.app">opteryx.app</a>
 <a href="https://docs.opteryx.app">Documentation</a>
 <a href="/docs">Try the API</a>
-<a href="/openapi.json" download="opteryx-control-openapi.json">OpenAPI spec</a>
 <a href="https://status.opteryx.app">Status</a>
 <a href="/health">Service health</a>
 </div></footer>
