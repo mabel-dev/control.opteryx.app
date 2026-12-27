@@ -524,3 +524,131 @@ def test_a_grant_on_the_fieldnote_itself_opens_it(db, as_identity):
     response = client.get(f"/v1/workspaces/{WS}/fieldnotes/payroll")
     assert response.status_code == 200
     assert response.json()["can_edit"] is False
+
+
+# --- versions, conflicts and history -----------------------------------------
+
+URL = f"/v1/workspaces/{WS}/fieldnotes/sales"
+
+
+def _titled(title):
+    return {**DOC, "title": title}
+
+
+def _save(title, **extra):
+    return client.put(URL, json={"document": _titled(title), **extra})
+
+
+def test_a_save_from_the_current_version_goes_through(db, as_identity):
+    _seed_workspace(db)
+    _seed_fieldnote(db, WS, "sales")
+    as_identity("wren")
+    version = client.get(URL).json()["version"]
+    saved = _save("Two", base_version=version)
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["previous_version"] == version
+    now = client.get(URL).json()
+    assert now["title"] == "Two"
+    assert now["version"] == saved.json()["version"] != version
+
+
+def test_a_save_from_an_old_version_is_refused_and_writes_nothing(db, as_identity):
+    _seed_workspace(db)
+    _seed_fieldnote(db, WS, "sales")
+    as_identity("wren")
+    old = client.get(URL).json()["version"]
+    current = _save("Theirs").json()["version"]
+    refused = _save("Mine", base_version=old)
+    assert refused.status_code == 409
+    assert refused.json()["detail"]["version"] == current
+    assert refused.json()["detail"]["updated_by"] == "wren"
+    assert client.get(URL).json()["title"] == "Theirs"
+
+
+def test_a_save_from_a_version_since_deleted_does_not_bring_it_back(db, as_identity):
+    _seed_workspace(db)
+    _seed_fieldnote(db, WS, "sales")
+    as_identity("wren")
+    version = client.get(URL).json()["version"]
+    client.delete(URL)
+    assert _save("Mine", base_version=version).status_code == 409
+    assert client.get(URL).status_code == 404
+
+
+def test_a_save_that_lands_mid_flight_is_seen(db, as_identity):
+    _seed_workspace(db)
+    _seed_fieldnote(db, WS, "sales")
+    as_identity("wren")
+    version = client.get(URL).json()["version"]
+    db.interleave(lambda: _seed_fieldnote(db, WS, "sales", _titled("Theirs")))
+    assert _save("Mine", base_version=version).status_code == 409
+    assert client.get(URL).json()["title"] == "Theirs"
+
+
+def test_what_a_save_replaces_can_be_read_and_saved_again(db, as_identity):
+    _seed_workspace(db)
+    as_identity("wren")
+    first = _save("One").json()
+    assert first["previous_version"] is None
+    _save("Two")
+    _save("Three")
+    versions = client.get(f"{URL}/history").json()["versions"]
+    assert [v["title"] for v in versions] == ["Two", "One"]
+    assert versions[1]["version"] == first["version"]
+    assert versions[1]["saved_by"] == "wren"
+    old = client.get(f"{URL}/history/{first['version']}").json()["document"]
+    assert old == _titled("One")
+    assert client.put(URL, json={"document": old}).json()["version"] == first["version"]
+    assert client.get(URL).json()["title"] == "One"
+    assert client.get(f"{URL}/history/nope").status_code == 404
+
+
+def test_saving_the_same_thing_again_adds_no_history(db, as_identity):
+    _seed_workspace(db)
+    as_identity("wren")
+    _save("One")
+    _save("One")
+    assert client.get(f"{URL}/history").json()["versions"] == []
+
+
+def test_history_is_bounded_by_count_and_size(db, as_identity, monkeypatch):
+    _seed_workspace(db)
+    as_identity("wren")
+    monkeypatch.setattr(route_module, "MAX_HISTORY", 3)
+    for i in range(6):
+        _save(f"T{i}")
+    titles = [v["title"] for v in client.get(f"{URL}/history").json()["versions"]]
+    assert titles == ["T4", "T3", "T2"]
+    monkeypatch.setattr(route_module, "MAX_HISTORY_BYTES", 1)
+    _save("T6")
+    assert client.get(f"{URL}/history").json()["versions"] == []
+
+
+@pytest.mark.parametrize("identity, expected", [("adam", 403), ("cole", 403), ("stranger", 404)])
+def test_history_is_for_those_who_may_save(db, as_identity, identity, expected):
+    _seed_workspace(db)
+    as_identity("wren")
+    first = _save("One").json()["version"]
+    _save("Two")
+    as_identity(identity)
+    assert client.get(f"{URL}/history").status_code == expected
+    assert client.get(f"{URL}/history/{first}").status_code == expected
+
+
+def test_deleting_a_fieldnote_deletes_its_history(db, as_identity):
+    _seed_workspace(db)
+    as_identity("wren")
+    _save("One")
+    _save("Two")
+    client.delete(URL)
+    _save("New")
+    assert client.get(f"{URL}/history").json()["versions"] == []
+
+
+def test_a_listing_and_a_read_do_not_carry_history(db, as_identity):
+    _seed_workspace(db)
+    as_identity("wren")
+    _save("One")
+    _save("Two")
+    assert "history" not in client.get(URL).json()
+    assert "history" not in client.get(f"/v1/workspaces/{WS}/fieldnotes").json()["fieldnotes"][0]

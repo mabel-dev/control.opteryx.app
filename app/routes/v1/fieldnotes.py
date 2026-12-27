@@ -74,6 +74,24 @@ ever reads its own workspace, so this discloses nothing across workspaces.
 `js` cell modules can query too, but what they read is code, not data this
 service can see; they are not in `reads`.
 
+── Two people saving at once, and undoing a save ───────────────────────────
+A fieldnote's `version` names its content: a digest of the stored definition,
+so every item has one, whenever it was saved. A save may say which version it
+was made from (`base_version`); if that is no longer the current one the save
+is a 409 and nothing is written. The check and the write are one transaction.
+A save that names none replaces whatever is there, as saves always did.
+
+Either way the definition it replaces is kept, on the item, as `history`:
+newest first, compressed, up to MAX_HISTORY versions and MAX_HISTORY_BYTES.
+It is a field and not a subcollection so that it goes wherever the item goes:
+opteryx_catalog clears `$fieldnotes/items` when a workspace is dropped, and a
+subcollection would be left behind for the next workspace of that name.
+Deleting a fieldnote deletes its history.
+
+`…/{name}/history` lists the kept versions and `…/history/{version}` returns
+one; saving that document again is the undo. Both need the right to save, not
+just to read: an earlier version may hold what an editor took out on purpose.
+
 ── Formerly "notebooks" (mabel-dev/opteryx.app#573) ────────────────────────
 Renamed so nobody expects Jupyter. `/v1/workspaces/{workspace}/notebooks[/…]`
 is still served, marked deprecated (OpenAPI `deprecated`, a `Deprecation`
@@ -82,8 +100,10 @@ listing key `notebooks`. Storage moved from `$notebooks` to `$fieldnotes`;
 scripts/move_notebooks_to_fieldnotes.py copies the old documents across.
 """
 
+import hashlib
 import json
 import re
+import zlib
 from typing import Any
 from typing import Dict
 from typing import Optional
@@ -94,6 +114,7 @@ from fastapi import Header
 from fastapi import HTTPException
 from fastapi import Response
 from fastapi import status
+from google.api_core.exceptions import Aborted
 from google.cloud import firestore  # type: ignore
 from opteryx_shared_services.logging import get_logger
 from pydantic import BaseModel
@@ -129,10 +150,16 @@ DATASET = re.compile(r"^[A-Za-z0-9_-]+/[A-Za-z0-9_-]+$")
 CELL_TYPES = frozenset({"markdown", "input", "query", "transform", "chart", "row", "data", "js", "finding"})
 MAX_DEFINITION_BYTES = 256 * 1024
 MAX_CELLS = 400
+# A Firestore document holds 1 MiB: the definition and this much history fit,
+# and one version of the largest definition always does.
+MAX_HISTORY = 50
+MAX_HISTORY_BYTES = 400 * 1024
 
 
 class FieldnoteBody(BaseModel):
     document: Dict[str, Any]
+    # The `version` this was edited from; the save is refused if it has moved.
+    base_version: Optional[str] = None
 
 
 # ---------------------------------------------------------------------------
@@ -387,6 +414,59 @@ def _millis(value) -> Optional[int]:
         return None
 
 
+def version_of(definition: Optional[str]) -> str:
+    """What a stored definition is called: a digest of its text."""
+    return hashlib.sha256((definition or "").encode("utf-8")).hexdigest()[:16]
+
+
+def _with_previous(data: Dict[str, Any]) -> list:
+    """The item's history with its current definition put at the front."""
+    previous = {
+        "version": version_of(data.get("definition")),
+        "definition": zlib.compress((data.get("definition") or "").encode("utf-8"), 9),
+        "title": data.get("title"),
+        "saved_at": data.get("updated_at"),
+        "saved_by": data.get("updated_by"),
+    }
+    kept, size = [], 0
+    for entry in [previous, *(data.get("history") or [])][:MAX_HISTORY]:
+        size += len(entry["definition"])
+        if size > MAX_HISTORY_BYTES:
+            break
+        kept.append(entry)
+    return kept
+
+
+@firestore.transactional
+def _commit_save(transaction, ref, fields: Dict[str, Any], base_version: Optional[str], who: str):
+    """Write one save, unless the fieldnote is no longer `base_version`.
+
+    Re-run by the decorator if the item moves before it commits, so of two
+    saves made from one version the second is refused, never lost."""
+    snap = ref.get(transaction=transaction)
+    data = (snap.to_dict() or {}) if snap.exists else {}
+    current = version_of(data.get("definition")) if snap.exists else None
+    if base_version is not None and base_version != current:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "error": "conflict",
+                "message": "this fieldnote has changed since it was read; read it again and redo the edit",
+                "version": current,
+                "updated_at": _millis(data.get("updated_at")),
+                "updated_by": data.get("updated_by"),
+            },
+        )
+    fields = dict(fields)
+    if not snap.exists:
+        fields["created_at"] = firestore.SERVER_TIMESTAMP
+        fields["created_by"] = who
+    elif current != version_of(fields["definition"]):
+        fields["history"] = _with_previous(data)
+    transaction.set(ref, fields, merge=True)
+    return current
+
+
 def _summary(name: str, data: Dict[str, Any]) -> Dict[str, Any]:
     return {
         "name": name,
@@ -511,6 +591,7 @@ def get_fieldnote(
     return {
         **_summary(name, data),
         "workspace": workspace,
+        "version": version_of(data.get("definition")),
         "document": document,
         "can_edit": _may_write(db, workspace, identity),
     }
@@ -529,7 +610,10 @@ def put_fieldnote(
     body: FieldnoteBody,
     claims: Dict[str, Any] = Depends(require_bearer_token),
 ) -> Dict[str, Any]:
-    """Create or replace a fieldnote."""
+    """Create or replace a fieldnote.
+
+    With `base_version` (the `version` it was read as), a 409 if it has
+    changed since. What a save replaces is kept: see its history."""
     identity = _identity(claims)
     db = _catalogs_db()
     _require_read(db, workspace, identity)
@@ -551,12 +635,84 @@ def put_fieldnote(
         "updated_at": firestore.SERVER_TIMESTAMP,
         "updated_by": identity,
     }
-    if not ref.get().exists:
-        fields["created_at"] = firestore.SERVER_TIMESTAMP
-        fields["created_by"] = identity
-    ref.set(fields, merge=True)
-    logger.info(f"Fieldnote saved: {workspace}/{name} by {identity}")
-    return {"workspace": workspace, "name": name, "saved": True}
+    try:
+        previous = _commit_save(db.transaction(), ref, fields, body.base_version, identity)
+    except ValueError as exc:
+        # The decorator's way of giving up after repeated aborts.
+        if not isinstance(exc.__cause__, Aborted):
+            raise
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="this fieldnote was being saved by another request at the same time; retry",
+        ) from exc
+    version = version_of(definition)
+    logger.info(f"Fieldnote saved: {workspace}/{name} {previous} -> {version} by {identity}")
+    return {
+        "workspace": workspace,
+        "name": name,
+        "saved": True,
+        "version": version,
+        "previous_version": previous,
+    }
+
+
+def _history(workspace: str, name: str, claims: Dict[str, Any]) -> list:
+    """The kept versions of one fieldnote, for a caller who may save it."""
+    identity = _identity(claims)
+    db = _catalogs_db()
+    _require_read(db, workspace, identity)
+    if not _may_write(db, workspace, identity):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="a fieldnote's history needs write access to the whole workspace",
+        )
+    if not FIELDNOTE_NAME.match(name):
+        raise _not_found()
+    snap = _items(db, workspace).document(name).get()
+    if not snap.exists:
+        raise _not_found()
+    return (snap.to_dict() or {}).get("history") or []
+
+
+def _version_summary(entry: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "version": entry["version"],
+        "title": entry.get("title"),
+        "saved_at": _millis(entry.get("saved_at")),
+        "saved_by": entry.get("saved_by"),
+    }
+
+
+@router.get(FIELDNOTES_PATH + "/{name}/history")
+def list_fieldnote_history(
+    workspace: str,
+    name: str,
+    claims: Dict[str, Any] = Depends(require_bearer_token),
+) -> Dict[str, Any]:
+    """The versions of a fieldnote that later saves replaced, newest first."""
+    versions = [_version_summary(entry) for entry in _history(workspace, name, claims)]
+    return {"workspace": workspace, "name": name, "versions": versions}
+
+
+@router.get(FIELDNOTES_PATH + "/{name}/history/{version}")
+def get_fieldnote_version(
+    workspace: str,
+    name: str,
+    version: str,
+    claims: Dict[str, Any] = Depends(require_bearer_token),
+) -> Dict[str, Any]:
+    """One earlier version's definition. Save it again to go back to it."""
+    for entry in _history(workspace, name, claims):
+        if entry["version"] == version:
+            return {
+                "workspace": workspace,
+                "name": name,
+                **_version_summary(entry),
+                "document": json.loads(zlib.decompress(entry["definition"]).decode("utf-8")),
+            }
+    raise HTTPException(
+        status_code=status.HTTP_404_NOT_FOUND, detail="that version of the fieldnote is not kept"
+    )
 
 
 @router.delete(
