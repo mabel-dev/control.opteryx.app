@@ -92,7 +92,8 @@ router = APIRouter(tags=["Workspaces"])
 VALID_WORKSPACE_ROLES = {"owner", "writer", "reader"}
 
 # Workspace templates, by id, with the versions this service accepts and the
-# prefix every workspace made from one must carry. A template is a shape a
+# prefix every workspace made from one must carry and no other may (KAN-100), so
+# nobody can take an `optyk_` name for something else. A template is a shape a
 # product deploys (Optyk's `assets`/`moves`/`findings` graph): this service
 # does not create the tables, the product does, as the user, once the
 # workspace exists. What the entry buys is `_age_gate_exemption`: a brand-new
@@ -265,9 +266,16 @@ def _rollback_partial_create(
 
 
 def _validate_template(name: str, body: "WorkspaceCreateRequest") -> None:
-    """400 unless `template`/`template_version` are both absent, or name a listed
-    template version and `name` carries that template's prefix."""
+    """400 unless `name` carries a listed template's prefix exactly when
+    `template`/`template_version` name that template."""
     if body.template is None and body.template_version is None:
+        for template, entry in WORKSPACE_TEMPLATES.items():
+            if name.startswith(entry["name_prefix"]):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"names starting {entry['name_prefix']} are kept for workspaces "
+                    f"made from template {template!r}",
+                )
         return
     if body.template is None or body.template_version is None:
         raise HTTPException(

@@ -1493,6 +1493,8 @@ def test_gated_template_create_may_not_bind_an_external_catalog(db, as_gated, ca
         ("optyk", {}, "must be named optyk_"),
         ("optykacme", {}, "must be named optyk_"),
         ("optyk_", {}, "must be named optyk_"),
+        ("optyk_acme", {"template": None, "template_version": None}, "are kept for"),
+        ("optyk_", {"template": None, "template_version": None}, "are kept for"),
     ],
 )
 def test_template_requests_are_validated(db, as_identity, catalog_registry, name, overrides, detail):
@@ -1507,6 +1509,18 @@ def test_template_requests_are_validated(db, as_identity, catalog_registry, name
     assert detail in r.json()["detail"]
     mock_genesis.assert_not_called()
     assert name not in catalog_registry
+
+
+@pytest.mark.parametrize("name", ["optyk", "optykacme", "acme_optyk_"])
+def test_only_the_whole_template_prefix_is_kept(db, as_identity, catalog_registry, name):
+    _seed_account(db)
+    _seed_member(db, "acct1", "admin1")
+    as_identity("admin1")
+
+    with patch(GENESIS):
+        r = _put(name, _template_body(template=None, template_version=None))
+
+    assert r.status_code == 201, r.text
 
 
 def test_template_create_past_the_gate_records_the_template_and_holds_nothing(
@@ -1555,12 +1569,13 @@ def test_only_a_create_without_a_template_needs_sudo_mode(db, catalog_registry, 
     _seed_account(db)
     _seed_member(db, "acct1", "admin1")
     app.dependency_overrides[require_bearer_token] = lambda: {"sub": "admin1"}
+    name = "optyk_acme" if template else "acme"
     body = _template_body()
     if not template:
         del body["template"], body["template_version"]
     try:
         with patch(GENESIS) as mock_genesis:
-            r = _put("optyk_acme", body)
+            r = _put(name, body)
     finally:
         app.dependency_overrides.pop(require_bearer_token, None)
 
@@ -1570,6 +1585,6 @@ def test_only_a_create_without_a_template_needs_sudo_mode(db, catalog_registry, 
     assert r.status_code == 403
     assert r.json()["detail"]["error"] == "sudo_required"
     assert r.json()["detail"]["action"] == "CREATE_WORKSPACE"
-    assert "optyk_acme" not in catalog_registry
-    assert "workspaces/optyk_acme" not in db._store
+    assert name not in catalog_registry
+    assert f"workspaces/{name}" not in db._store
     mock_genesis.assert_not_called()
