@@ -345,3 +345,46 @@ def test_deleting_an_account_needs_sudo_mode(db, without_sudo):
     # A delete that could not go ahead says why, rather than asking for a code.
     _bill_workspace_to(db, "ws1", "a1")
     assert client.delete("/v1/accounts/a1").status_code == 409
+
+
+# --- leaving -----------------------------------------------------------------
+
+
+def _account_with(db, role="billing_admin", **fields):
+    db.seed("billing_accounts/acct1", {"name": "Acme", "status": "active", **fields})
+    db.seed(
+        "billing_accounts/acct1/members/alice",
+        {"identity": "alice", "role": role, "status": "active"},
+    )
+
+
+def test_a_suspended_account_can_start_leaving(db, as_identity):
+    _account_with(db, billing_status="suspended")
+    as_identity("alice")
+
+    resp = client.post("/v1/accounts/acct1/leaving")
+
+    assert resp.status_code == 200
+    stored = db._store["billing_accounts/acct1"]
+    assert stored["leaving_since"] == stored["leaving_last_started"] > 0
+    assert stored["status"] == "active", "nothing is closed"
+
+
+@pytest.mark.parametrize("method", ["post", "delete"])
+def test_only_a_billing_admin_can_start_or_stop_leaving(db, as_identity, method):
+    _account_with(db, role="member")
+    as_identity("alice")
+
+    assert getattr(client, method)("/v1/accounts/acct1/leaving").status_code == 403
+
+
+def test_leaving_can_be_cancelled_but_not_repeated_within_a_year(db, as_identity):
+    _account_with(db)
+    as_identity("alice")
+    client.post("/v1/accounts/acct1/leaving")
+
+    assert client.delete("/v1/accounts/acct1/leaving").json()["leaving_since"] is None
+    assert client.post("/v1/accounts/acct1/leaving").status_code == 409
+
+    db._store["billing_accounts/acct1"]["leaving_last_started"] -= 366 * 24 * 60 * 60 * 1000
+    assert client.post("/v1/accounts/acct1/leaving").status_code == 200

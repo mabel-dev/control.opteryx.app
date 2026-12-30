@@ -236,6 +236,56 @@ def update_account(
     return _account_out(account_id, snap.to_dict() or {})
 
 
+# How long leaving lasts is jobs.opteryx's rule (app/leaving.py); this one is how
+# soon it may be used again without somebody at Opteryx agreeing to it.
+LEAVING_AGAIN_AFTER_MS = 365 * 24 * 60 * 60 * 1000
+
+
+@router.post("/v1/accounts/{account_id}/leaving", status_code=status.HTTP_200_OK)
+def start_leaving(account_id: str, claims: Dict[str, Any] = Depends(require_bearer_token)) -> dict:
+    """Mark the account as leaving. Only billing_admins may call this.
+
+    For 30 days, exporting the account's own tables is free, and no unpaid invoice,
+    spending cap or daily allowance stops it. Storage and other queries are charged
+    as normal. Nothing is deleted or closed. 409 if it was already used in the last year.
+    """
+    identity, _ = extract_identity_and_scopes_from_claims(claims)
+    db = _get_firestore_client(database=get_config("CLIENTS_FIRESTORE_DATABASE", "(default)"))
+    account_ref = _account_ref(db, account_id)
+    snap = account_ref.get()
+    if not snap.exists:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Account not found")
+    _require_billing_admin(db, account_id, identity)
+
+    now_ms = int(time.time() * 1000)
+    last = (snap.to_dict() or {}).get("leaving_last_started")
+    if last and now_ms - last < LEAVING_AGAIN_AFTER_MS:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                "Leaving was already started in the last year. If you need longer, or need it "
+                "again, contact support and we will turn it on for you."
+            ),
+        )
+
+    account_ref.update({"leaving_since": now_ms, "leaving_last_started": now_ms})
+    return _account_out(account_id, account_ref.get().to_dict() or {})
+
+
+@router.delete("/v1/accounts/{account_id}/leaving", status_code=status.HTTP_200_OK)
+def cancel_leaving(account_id: str, claims: Dict[str, Any] = Depends(require_bearer_token)) -> dict:
+    """Stop leaving. Exports are charged and limited as normal again."""
+    identity, _ = extract_identity_and_scopes_from_claims(claims)
+    db = _get_firestore_client(database=get_config("CLIENTS_FIRESTORE_DATABASE", "(default)"))
+    account_ref = _account_ref(db, account_id)
+    if not account_ref.get().exists:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Account not found")
+    _require_billing_admin(db, account_id, identity)
+
+    account_ref.update({"leaving_since": None})
+    return _account_out(account_id, account_ref.get().to_dict() or {})
+
+
 @router.delete("/v1/accounts/{account_id}", status_code=status.HTTP_200_OK)
 def delete_account(account_id: str, claims: Dict[str, Any] = Depends(require_bearer_token)) -> dict:
     """Soft-delete: `status: deactivated`. Only billing_admins may call this.
