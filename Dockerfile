@@ -6,6 +6,7 @@ WORKDIR /home/norris
 
 # Install build deps
 RUN apt-get update \
+    && apt-get upgrade -y \
     && apt-get install -y --no-install-recommends build-essential gcc \
     && rm -rf /var/lib/apt/lists/*
 

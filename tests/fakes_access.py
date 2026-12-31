@@ -2,7 +2,8 @@
 
 Covers exactly the surface app/routes/v1/access.py exercises: `.collection()` /
 `.document()` chains, `.collection_group()`, `.where(filter=FieldFilter(...))`,
-`.limit()`, `.stream()`, `.get()`, `.set()`, `.update()`, `.delete()`, and the
+`.limit()`, `.stream()`, `.get()`, `.set()`, `.update()`, `.delete()`, a
+set-only `.batch()`, and the
 document-snapshot attributes (`.exists`, `.to_dict()`, `.get(field)`, `.id`,
 `.reference.path`, `.reference.parent.parent` for walking a subcollection doc
 back to its owning document). Not a general Firestore emulator -- just enough
@@ -120,6 +121,20 @@ class FakeCollectionRef:
         return iter(self._direct_children())
 
 
+class FakeWriteBatch:
+    """Holds writes until `commit()`, as the real one does."""
+
+    def __init__(self):
+        self._writes = []
+
+    def set(self, reference, data):
+        self._writes.append((reference, data))
+
+    def commit(self):
+        for reference, data in self._writes:
+            reference.set(data)
+
+
 class FakeFirestore:
     """A single in-memory Firestore "database" -- a flat {path: data} store."""
 
@@ -133,6 +148,9 @@ class FakeFirestore:
 
     def collection(self, name):
         return FakeCollectionRef(self._store, name)
+
+    def batch(self):
+        return FakeWriteBatch()
 
     def collection_group(self, name):
         docs = []

@@ -10,6 +10,10 @@ name: Deploy
 on:
   push:
     branches: [main]
+  # Weekly, before the Monday scans: rebuild on the current base image and OS packages, so
+  # security fixes ship within 14 days even when nothing is committed.
+  schedule:
+    - cron: '28 4 * * 1'
   # Re-run a deploy without a commit (e.g. after fixing the deploy identity's access).
   workflow_dispatch:
 

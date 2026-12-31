@@ -50,11 +50,16 @@ from app.models.policy import (
 )
 
 from opteryx_access import RESERVED_WORKSPACES
+from opteryx_access.checks import maintenance_identity
 
 logger = get_logger()
 
 # Principal matching any authenticated user (see authorize.opteryx's evaluate.py).
 WILDCARD_PRINCIPAL = "*"
+
+# The role `ALTER WORKSPACE ... SET maintenance TO ON` grants the compaction identity
+# (opteryx-access `set_workspace_maintenance`). A policy at any other role is not the setting.
+MAINTENANCE_ROLE = "writer"
 
 
 def _audit_policy_change(
@@ -372,11 +377,16 @@ def create_genesis_policies(
     request: GenesisGrantRequest,
     claims: dict,
     age_gate_exempt: bool = False,
+    maintenance: bool = False,
 ) -> GenesisGrantResponse:
     """Bootstrap a brand-new workspace with an explicit set of owner/role grants.
 
     One policy per {identity, role} pair, each over the whole workspace
     (`{workspace}.*`). Refuses with 409 if the workspace already has any policy.
+
+    `maintenance` also turns automatic maintenance on. The setting IS a policy:
+    the platform's compaction identity holding `writer` over the workspace, the
+    one `ALTER WORKSPACE ... SET maintenance TO ON|OFF` writes and removes.
 
     In-process only, and only `_bootstrap_genesis_policies` in workspaces.py may
     call it: that route's billing-admin and reserved-name checks are this
@@ -490,27 +500,37 @@ def create_genesis_policies(
 
     now = datetime.datetime.now(datetime.timezone.utc)
     created_ids: list[str] = []
+    # The platform's identity is added here, past the grantee checks above: it is
+    # not something a caller asked for, and has no user record to look up.
+    policies = [(grant.identity, grant.role) for grant in request.grants]
+    if maintenance:
+        policies.append((maintenance_identity(), MAINTENANCE_ROLE))
     try:
-        for grant in request.grants:
+        # One batch: a retry takes any existing policy to mean genesis finished,
+        # so a part-written set would never be completed.
+        batch = db.batch()
+        for principal, role in policies:
             doc_id = uuid.uuid4().hex
             policy_data = {
-                "principal": grant.identity,
-                "role": grant.role,
+                "principal": principal,
+                "role": role,
                 "pattern": pattern,
                 "created_at": now,
                 "updated_at": now,
                 "updated_by": identity,
             }
-            access_coll.document(doc_id).set(policy_data)
+            batch.set(access_coll.document(doc_id), policy_data)
             created_ids.append(doc_id)
+        batch.commit()
 
+        for doc_id, (principal, role) in zip(created_ids, policies):
             _audit_policy_change(
                 "policy.created",
                 actor=identity,
                 workspace=workspace,
                 policy_id=doc_id,
-                principal=grant.identity,
-                role=grant.role,
+                principal=principal,
+                role=role,
                 pattern=pattern,
             )
     except Exception as exc:

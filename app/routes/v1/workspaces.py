@@ -71,6 +71,7 @@ from app.workspaces import BillingIndexUnavailable
 from app.workspaces import CatalogProvisioningFailed
 from app.workspaces import _workspace_ref
 from app.workspaces import workspaces_billed_to_account
+from app.routes.v1.workspace_catalog import NATIVE_BINDING_KIND
 from app.routes.v1.workspace_catalog import CatalogBindingRequest
 from app.routes.v1.workspace_catalog import clear_catalog_binding_for
 from app.routes.v1.workspace_catalog import read_binding_kind
@@ -370,6 +371,7 @@ def _bootstrap_genesis_policies(
     members: List[WorkspaceMemberGrant],
     claims: Dict[str, Any],
     age_gate_exempt: bool = False,
+    maintenance: bool = False,
 ) -> None:
     """Create the workspace's initial access policies.
 
@@ -397,6 +399,7 @@ def _bootstrap_genesis_policies(
         ),
         claims=claims,
         age_gate_exempt=age_gate_exempt,
+        maintenance=maintenance,
     )
 
 
@@ -712,7 +715,13 @@ def create_workspace(
     # ----- Write 3 of 3: the grants (irreversible) --------------------------
     try:
         _bootstrap_genesis_policies(
-            name, body.members, claims, age_gate_exempt=age_gate_exempt
+            name,
+            body.members,
+            claims,
+            age_gate_exempt=age_gate_exempt,
+            # On by default, for Opteryx storage only: tables in an external
+            # catalog are never rewritten, so there is nothing to maintain.
+            maintenance=body.catalog is None or body.catalog.kind == NATIVE_BINDING_KIND,
         )
     except HTTPException as exc:
         if exc.status_code == status.HTTP_409_CONFLICT:

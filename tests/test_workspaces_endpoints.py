@@ -475,6 +475,31 @@ def test_create_success_writes_doc_and_calls_genesis(db, as_identity):
     assert db._store["workspaces/ws1"]["billing_account"] == "acct1"
 
 
+@pytest.mark.parametrize(
+    "catalog, maintained",
+    [(None, True), ({"kind": "native"}, True), ({"kind": "iceberg", "config": {}}, False)],
+)
+def test_create_turns_maintenance_on_for_opteryx_storage_only(
+    db, as_identity, monkeypatch, catalog, maintained
+):
+    """On by default, as documented. An external catalog's tables are never
+    rewritten, so the platform is given no write access there."""
+    _seed_account(db)
+    _seed_member(db, "acct1", "admin1")
+    as_identity("admin1")
+    monkeypatch.setattr("app.routes.v1.workspaces.read_binding_kind", lambda name: None)
+    monkeypatch.setattr("app.routes.v1.workspaces.validate_and_write_binding", lambda *a: 1)
+    body = {"billing_account": "acct1", "members": [{"identity": "admin1", "role": "owner"}]}
+    if catalog is not None:
+        body["catalog"] = catalog
+
+    with patch(GENESIS) as mock_genesis:
+        r = client.put("/v1/workspaces/ws1", json=body, headers={"Authorization": "Bearer t"})
+
+    assert r.status_code == 201
+    assert mock_genesis.call_args.kwargs["maintenance"] is maintained
+
+
 # ---------------------------------------------------------------------------
 # The third store: the catalog namespace
 # ---------------------------------------------------------------------------
