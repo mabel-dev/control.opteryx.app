@@ -19,7 +19,7 @@ dependencies = [
     # here through requests; pinned because the lock imports it directly, and
     # the stdlib's `encodings.idna` is IDNA2003.
     "idna==3.22",
-    "opteryx-iceberg==0.2.15",
+    "opteryx-iceberg==0.2.16",
     "opteryx-core==27.1.4129",
     "opteryx-catalog[kms]==0.4.235",
     "opteryx-shared-services[web,storage,secrets]==0.3.14",
