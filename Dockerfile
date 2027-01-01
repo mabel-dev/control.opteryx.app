@@ -16,8 +16,14 @@ RUN apt-get update \
 #   docker build -f Dockerfile -t opteryx-control .
 COPY pyproject.toml ./pyproject.toml
 # install uv, create .venv, and `uv pip install` the dependencies from pyproject.toml
-RUN pip install --no-cache-dir uv && \
+# The Opteryx packages come from Artifact Registry ([tool.uv.index]), which needs a Google
+# token: pass one as a BuildKit secret, so it is never in a layer or the image's history -
+#   GAR_TOKEN="$(gcloud auth print-access-token)" docker build --secret id=gar_token,env=GAR_TOKEN .
+RUN --mount=type=secret,id=gar_token,required=true \
+    pip install --no-cache-dir uv && \
     uv venv && \
+    UV_INDEX_OPTERYX_WHEELS_USERNAME=oauth2accesstoken \
+    UV_INDEX_OPTERYX_WHEELS_PASSWORD="$(cat /run/secrets/gar_token)" \
     uv pip install --no-cache -r pyproject.toml || \
     (echo "uv pip install failed; ensure pyproject.toml is present and valid in the build context" && exit 1)
 

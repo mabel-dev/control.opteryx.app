@@ -19,8 +19,8 @@ dependencies = [
     # here through requests; pinned because the lock imports it directly, and
     # the stdlib's `encodings.idna` is IDNA2003.
     "idna==3.22",
-    "opteryx-iceberg==0.2.14",
-    "opteryx-core==27.1.4128",
+    "opteryx-iceberg==0.2.15",
+    "opteryx-core==27.1.4129",
     "opteryx-catalog[kms]==0.4.235",
     "opteryx-shared-services[web,storage,secrets]==0.3.12",
     "opteryx-access==0.2.28",
@@ -53,6 +53,26 @@ dev = [
     "pytest>=8",
     "httpx2",
 ]
+
+# PyPI is for customers. Our services take opteryx-core, opteryx-catalog and opteryx-iceberg
+# from Artifact Registry, where the `gar-*` tags of those repos publish; a version may never be
+# on PyPI. `explicit`: this index serves the packages named below and nothing else, and they are
+# never looked for on PyPI.
+#
+# The index needs credentials: uv reads them from UV_INDEX_OPTERYX_WHEELS_USERNAME
+# (`oauth2accesstoken`) and UV_INDEX_OPTERYX_WHEELS_PASSWORD (`gcloud auth print-access-token`).
+# Install with uv: pip ignores [tool.uv.*] and would look for the pins on PyPI. opteryx-core has
+# no macOS wheels here.
+[[tool.uv.index]]
+name = "opteryx-wheels"
+url = "https://us-east1-python.pkg.dev/mabeldev/opteryx-wheels/simple/"
+explicit = true
+authenticate = "always"
+
+[tool.uv.sources]
+opteryx-core = { index = "opteryx-wheels" }
+opteryx-catalog = { index = "opteryx-wheels" }
+opteryx-iceberg = { index = "opteryx-wheels" }
 
 [tool.setuptools.packages.find]
 # Only `app` is the package; setuptools' flat-layout autodiscovery must not
