@@ -2224,6 +2224,11 @@ def _dataset_detail(metastore, identifier: str) -> dict:
         detail["sort_orders"] = facts["sort_orders"]
     if facts["partitions"]:
         detail["partition_columns"] = facts["partitions"]
+    # Absent from an opteryx-iceberg that does not read it, whose opteryx-catalog may not
+    # accept it either.
+    description = getattr(getattr(dataset, "metadata", None), "description", None)
+    if description:
+        detail["description"] = description
 
     statistics: dict = {}
     for key, field in (

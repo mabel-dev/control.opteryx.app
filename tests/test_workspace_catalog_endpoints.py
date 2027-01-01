@@ -1713,6 +1713,24 @@ def test_partition_columns_are_projected(db, binding_lib, stub_lib, metastore, a
     assert detail["partition_columns"] == ["country"]
 
 
+def test_a_tables_comment_is_projected(
+    db, binding_lib, stub_lib, metastore, as_identity, monkeypatch
+):
+    _seed_workspace(db)
+    _bind(binding_lib)
+    as_identity("olive")
+    client.post(f"/v1/workspaces/{WS}/catalog/sync")
+    assert "description" not in _detail(stub_lib.calls[0][1], "interop", "people")
+
+    plain = FakeDataset.metadata.fget
+    described = property(
+        lambda dataset: types.SimpleNamespace(**vars(plain(dataset)), description="People")
+    )
+    monkeypatch.setattr(FakeDataset, "metadata", described)
+    client.post(f"/v1/workspaces/{WS}/catalog/sync")
+    assert _detail(stub_lib.calls[1][1], "interop", "people")["description"] == "People"
+
+
 
 
 def test_statistics_come_from_the_snapshot_summary(
