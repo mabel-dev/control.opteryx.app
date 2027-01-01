@@ -20,7 +20,7 @@ dependencies = [
     # the stdlib's `encodings.idna` is IDNA2003.
     "idna==3.22",
     "opteryx-iceberg==0.2.16",
-    "opteryx-core==27.1.4129",
+    "opteryx-core==27.1.4131",
     "opteryx-catalog[kms]==0.4.235",
     "opteryx-shared-services[web,storage,secrets]==0.3.14",
     "opteryx-access==0.2.28",
