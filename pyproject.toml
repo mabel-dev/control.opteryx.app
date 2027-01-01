@@ -22,7 +22,7 @@ dependencies = [
     "opteryx-iceberg==0.2.15",
     "opteryx-core==27.1.4129",
     "opteryx-catalog[kms]==0.4.235",
-    "opteryx-shared-services[web,storage,secrets]==0.3.12",
+    "opteryx-shared-services[web,storage,secrets]==0.3.14",
     "opteryx-access==0.2.28",
     "pyjwt[crypto]==2.15.1",
     "python-multipart==0.0.37",
@@ -54,7 +54,7 @@ dev = [
     "httpx2",
 ]
 
-# PyPI is for customers. Our services take opteryx-core, opteryx-catalog and opteryx-iceberg
+# PyPI is for customers. Our services take every Opteryx package
 # from Artifact Registry, where the `gar-*` tags of those repos publish; a version may never be
 # on PyPI. `explicit`: this index serves the packages named below and nothing else, and they are
 # never looked for on PyPI.
@@ -73,6 +73,8 @@ authenticate = "always"
 opteryx-core = { index = "opteryx-wheels" }
 opteryx-catalog = { index = "opteryx-wheels" }
 opteryx-iceberg = { index = "opteryx-wheels" }
+opteryx-shared-services = { index = "opteryx-wheels" }
+opteryx-access = { index = "opteryx-wheels" }
 
 [tool.setuptools.packages.find]
 # Only `app` is the package; setuptools' flat-layout autodiscovery must not
