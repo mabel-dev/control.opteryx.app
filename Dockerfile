@@ -19,17 +19,19 @@ COPY pyproject.toml ./pyproject.toml
 # The Opteryx packages come from Artifact Registry ([tool.uv.index]), which needs a Google
 # token: pass one as a BuildKit secret, so it is never in a layer or the image's history -
 #   GAR_TOKEN="$(gcloud auth print-access-token)" docker build --secret id=gar_token,env=GAR_TOKEN .
+# --compile-bytecode, and compileall for ./app below: without them every new instance
+# compiles the Python it imports before it can serve.
 RUN --mount=type=secret,id=gar_token,required=true \
     pip install --no-cache-dir uv && \
     uv venv && \
     UV_INDEX_OPTERYX_WHEELS_USERNAME=oauth2accesstoken \
     UV_INDEX_OPTERYX_WHEELS_PASSWORD="$(cat /run/secrets/gar_token)" \
-    uv pip install --no-cache -r pyproject.toml || \
+    uv pip install --no-cache --compile-bytecode -r pyproject.toml || \
     (echo "uv pip install failed; ensure pyproject.toml is present and valid in the build context" && exit 1)
 
 # Copy service code
 COPY app ./app
-RUN chown -R norris:norris /home/norris
+RUN .venv/bin/python -m compileall -q app && chown -R norris:norris /home/norris
 USER norris
 
 ENV PATH=/home/norris/.venv/bin:$PATH
