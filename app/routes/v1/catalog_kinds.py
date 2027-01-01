@@ -63,7 +63,14 @@ RESERVED_CONFIG_KEYS = ["workspace", "connector", "prefix"]
 # Advisory, and deliberately so: the authority on what is secret is the auth
 # block, not a name match. This exists so a raw-JSON editor can mask what it
 # renders rather than having to know pyiceberg's vocabulary.
-SENSITIVE_CONFIG_KEYS = ["token", "credential", "password", "secret", "api_key"]
+SENSITIVE_CONFIG_KEYS = [
+    "token",
+    "credential",
+    "password",
+    "secret",
+    "api_key",
+    "aws.secret-access-key",
+]
 
 
 # ---------------------------------------------------------------------------
@@ -72,6 +79,117 @@ SENSITIVE_CONFIG_KEYS = ["token", "credential", "password", "secret", "api_key"]
 # nothing but review, which is the trade the resolution design accepted when
 # it refused to put an import path in the registry.
 # ---------------------------------------------------------------------------
+
+_ICEBERG_CATALOG_TYPE = {
+    "path": "catalog_type",
+    "label": "Catalog type",
+    "type": "enum",
+    "options": ["rest"],
+    "default": "rest",
+    "required": True,
+}
+
+
+def _aws_provider(service: str, label: str, fields: list, setup: list) -> dict:
+    """An AWS catalog, read with an access key the customer makes for Opteryx."""
+    return {
+        "provider": service,
+        "label": label,
+        "note": "AWS charges you for data that leaves AWS.",
+        "setup": setup,
+        # `{path}` is that setting's value: the address is never typed.
+        "derives": {"uri": f"https://{service}.{{aws.region}}.amazonaws.com/iceberg"},
+        "fields": [
+            _ICEBERG_CATALOG_TYPE,
+            *fields,
+            {
+                "path": "aws.access-key-id",
+                "label": "Access key ID",
+                "type": "string",
+                "required": True,
+                "pattern": "[A-Za-z0-9]+",
+                "placeholder": "AKIAIOSFODNN7EXAMPLE",
+            },
+        ],
+        "auth_modes": [
+            {
+                "mode": "stored",
+                "label": "Store an access key",
+                "inject_as_options": [
+                    {
+                        "path": "aws.secret-access-key",
+                        "label": "Secret access key",
+                        "after": "aws.access-key-id",
+                    }
+                ],
+                "inject_as_default": "aws.secret-access-key",
+                "inject_as_custom": False,
+            },
+        ],
+    }
+
+
+# opteryx-core's COMMERCIAL_REGION, which is what refuses any other when a table is read.
+_AWS_REGION = r"(?!cn-)[a-z]{2}-[a-z]+-[0-9]{1,2}"
+
+# Which Iceberg catalog, asked first. The one with no `derives` is the kind's own form, and
+# what a binding is when no other matches it. `pattern` must match the whole value, and
+# `fills` names the settings its groups are copied to.
+ICEBERG_PROVIDERS = [
+    _aws_provider(
+        "glue",
+        "AWS Glue",
+        [
+            {
+                "path": "aws.region",
+                "label": "AWS region",
+                "type": "string",
+                "required": True,
+                "pattern": _AWS_REGION,
+                "placeholder": "us-east-1",
+                "help": "The tables' files must be in this region too.",
+            },
+            {
+                "path": "warehouse",
+                "label": "AWS account ID",
+                "type": "string",
+                "required": True,
+                # AWS names a catalog inside the account `<account>:<catalog>`.
+                "pattern": "[0-9]{12}(?::.+)?",
+                "placeholder": "111122223333",
+            },
+        ],
+        [
+            "Create an access key in AWS for Opteryx to read with.",
+            "Allow it glue:GetCatalog, glue:GetDatabase, glue:GetDatabases, glue:GetTable and "
+            "glue:GetTables, and s3:GetObject on the tables' files. Opteryx only reads, so it "
+            "needs nothing that can change them.",
+        ],
+    ),
+    _aws_provider(
+        "s3tables",
+        "Amazon S3 Tables",
+        [
+            {
+                "path": "warehouse",
+                "label": "Table bucket ARN",
+                "type": "string",
+                "required": True,
+                "pattern": f"arn:aws:s3tables:({_AWS_REGION}):[0-9]{{12}}:bucket/[a-z0-9-]+",
+                "fills": ["aws.region"],
+                "placeholder": "arn:aws:s3tables:us-east-1:111122223333:bucket/my-bucket",
+            },
+        ],
+        [
+            "Create an access key in AWS for Opteryx to read with.",
+            "Allow it s3tables:GetTableBucket, s3tables:GetNamespace, s3tables:ListNamespaces, "
+            "s3tables:ListTables, s3tables:GetTable, s3tables:GetTableMetadataLocation and "
+            "s3tables:GetTableData. Opteryx only reads, so it needs nothing that can change "
+            "the tables.",
+        ],
+    ),
+    {"provider": "rest", "label": "Another REST catalog"},
+]
 
 CATALOG_KINDS = [
     {
@@ -84,15 +202,9 @@ CATALOG_KINDS = [
             "charge of the tables."
         ),
         "docs_url": "https://opteryx.dev/",
+        "providers": ICEBERG_PROVIDERS,
         "fields": [
-            {
-                "path": "catalog_type",
-                "label": "Catalog type",
-                "type": "enum",
-                "options": ["rest"],
-                "default": "rest",
-                "required": True,
-            },
+            _ICEBERG_CATALOG_TYPE,
             {
                 "path": "uri",
                 "label": "Catalog address",
@@ -356,6 +468,15 @@ def _has_iceberg() -> bool:
     return True
 
 
+def _has_aws() -> bool:
+    """True when the installed opteryx-iceberg can sign for a workspace's own AWS key."""
+    try:
+        from opteryx_iceberg.aws import signing_service  # noqa: F401
+    except Exception:
+        return False
+    return True
+
+
 def _has_postgres() -> bool:
     """True when this deployment can open a PostgreSQL connection itself.
 
@@ -446,12 +567,19 @@ def build_capabilities() -> dict:
     }
 
 
+def _offered_kinds() -> list:
+    """The kinds, without the choice of an AWS catalog where this deployment cannot open one."""
+    if _has_aws():
+        return CATALOG_KINDS
+    return [{k: v for k, v in entry.items() if k != "providers"} for entry in CATALOG_KINDS]
+
+
 def build_descriptor() -> dict:
     document = {
         "capabilities": build_capabilities(),
         "reserved_config_keys": list(RESERVED_CONFIG_KEYS),
         "sensitive_config_keys": list(SENSITIVE_CONFIG_KEYS),
-        "kinds": CATALOG_KINDS,
+        "kinds": _offered_kinds(),
         # Forms for bindings that already exist; never a creation choice.
         "house_kinds": HOUSE_CATALOG_KINDS,
     }

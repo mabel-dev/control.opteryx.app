@@ -5,6 +5,8 @@ missing pieces, so the one thing it must never do is fail the way the routes
 it describes fail.
 """
 
+import re
+
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -12,6 +14,7 @@ from fastapi.testclient import TestClient
 from app.auth.deps import require_bearer_token
 from app.routes.v1.catalog_kinds import router
 import app.routes.v1.catalog_kinds as route_module
+from app.routes.v1 import workspace_catalog
 
 app = FastAPI()
 app.include_router(router)
@@ -30,7 +33,14 @@ def deployment(monkeypatch):
     """Pin every capability probe, so these test the REPORT, not this venv."""
 
     def _set(
-        binding=True, kms=True, kms_key=True, stub=True, iceberg=True, postgres=True, identity=None
+        binding=True,
+        kms=True,
+        kms_key=True,
+        stub=True,
+        iceberg=True,
+        postgres=True,
+        aws=True,
+        identity=None,
     ):
         monkeypatch.setattr(route_module, "_has_binding_lib", lambda: binding)
         monkeypatch.setattr(route_module, "_has_kms_lib", lambda: kms)
@@ -38,6 +48,7 @@ def deployment(monkeypatch):
         monkeypatch.setattr(route_module, "_has_stub_lib", lambda: stub)
         monkeypatch.setattr(route_module, "_has_iceberg", lambda: iceberg)
         monkeypatch.setattr(route_module, "_has_postgres", lambda: postgres)
+        monkeypatch.setattr(route_module, "_has_aws", lambda: aws)
         monkeypatch.setattr(
             route_module, "get_config", lambda key, default=None: identity or default
         )
@@ -243,3 +254,48 @@ def test_house_kinds_stay_out_of_known_catalog_kinds():
 
     assert "firestore" not in KNOWN_CATALOG_KINDS
     assert route_module.AUTH_MODES_BY_KIND["firestore"] == ("ambient", "stored")
+
+
+@pytest.mark.parametrize(
+    "provider, filled",
+    [
+        ("glue", {"aws.region": "eu-west-2", "warehouse": "111122223333"}),
+        ("s3tables", {"warehouse": "arn:aws:s3tables:eu-west-2:111122223333:bucket/lake"}),
+    ],
+)
+def test_an_aws_form_makes_settings_the_engine_accepts(deployment, provider, filled):
+    """Filled in as the website fills it, the binding passes opteryx-iceberg's own check."""
+    from opteryx_iceberg import check_tenant_properties
+    from opteryx_iceberg.aws import signing_service
+
+    iceberg = next(
+        e for e in client.get("/v1/catalog-kinds").json()["kinds"] if e["kind"] == "iceberg"
+    )
+    entry = next(p for p in iceberg["providers"] if p["provider"] == provider)
+    values = {**filled, "aws.access-key-id": "AKIDEXAMPLE"}
+    for field in entry["fields"]:
+        if "pattern" in field:
+            match = re.fullmatch(field["pattern"], values[field["path"]])
+            assert match, field["path"]
+            values.update(zip(field.get("fills", []), match.groups()))
+    values["uri"] = entry["derives"]["uri"].replace("{aws.region}", values["aws.region"])
+    (mode,) = entry["auth_modes"]
+    values[mode["inject_as_default"]] = "stored-credential"
+
+    properties = {}
+    for path, value in values.items():
+        workspace_catalog._inject(properties, path, value)
+    check_tenant_properties("rest", properties)
+    assert signing_service(properties) == provider
+
+
+def test_the_region_pattern_is_the_engines():
+    from opteryx.connectors.io_systems.workspace_s3_filesystem import COMMERCIAL_REGION
+
+    assert route_module._AWS_REGION == COMMERCIAL_REGION.pattern
+
+
+def test_aws_catalogs_are_not_offered_where_they_cannot_be_opened(deployment):
+    deployment(aws=False)
+    kinds = client.get("/v1/catalog-kinds").json()["kinds"]
+    assert not any("providers" in entry for entry in kinds)

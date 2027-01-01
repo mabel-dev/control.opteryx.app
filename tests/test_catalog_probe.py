@@ -150,6 +150,7 @@ class _WithStatus(Exception):
         (Exception("Connection refused"), "unreachable"),
         (Exception("read timed out"), "timeout"),
         (NotImplementedError("no such catalog type"), "unsupported"),
+        (ValueError("supplied an S3 credential but not its region"), "unsupported"),
         (Exception("something else entirely"), "internal"),
     ],
 )

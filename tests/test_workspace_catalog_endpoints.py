@@ -21,6 +21,7 @@ than 403 -- a 403 would confirm the workspace exists to anyone holding a token.
 A non-owner member and a total stranger must therefore be indistinguishable.
 """
 
+import copy
 import logging
 import sys
 import types
@@ -507,6 +508,25 @@ def test_get_tells_everyone_whether_writes_are_allowed(
     binding_lib.bindings[WS] = record
     as_identity(identity)
     assert client.get(f"/v1/workspaces/{WS}/catalog").json()["writes"] is allowed
+
+
+@pytest.mark.parametrize("identity", ["olive", "adam"])  # owner, reader
+@pytest.mark.parametrize(
+    "kind, config, supported",
+    [
+        ("iceberg", {"uri": "https://example"}, True),
+        ("iceberg", {"aws": {"region": "us-east-1"}}, False),
+        ("postgres", {"host": "db.example"}, None),
+    ],
+)
+def test_get_tells_everyone_whether_writes_are_supported(
+    db, binding_lib, as_identity, identity, kind, config, supported
+):
+    _seed_workspace(db)
+    binding_lib.bindings[WS] = FakeBindingRecord(kind=kind, config=config)
+    as_identity(identity)
+    payload = client.get(f"/v1/workspaces/{WS}/catalog").json()
+    assert payload["writes_supported"] is supported
 
 
 def test_get_says_so_when_it_cannot_tell_whether_writes_are_allowed(db, binding_lib, as_identity):
@@ -1293,6 +1313,137 @@ def test_a_stored_test_is_conclusive_and_injects_the_secret(db, probe_result, as
     assert body.json()["conclusive"] is True
     # the secret reached the probe config and nothing else
     assert probe_result.seen[-1]["config"]["auth"] == {"credential": SECRET}
+
+
+_GLUE = {
+    "catalog_type": "rest",
+    "uri": "https://glue.us-east-1.amazonaws.com/iceberg",
+    "warehouse": "111122223333",
+    "aws": {"region": "us-east-1", "access-key-id": "AKIDEXAMPLE"},
+}
+_SERVER = {"host": "db.example.com", "dbname": "app", "user": "reader"}
+
+
+def _edit_test(binding_lib, kind, saved, edited, inject_as, **body):
+    _bind(
+        binding_lib,
+        kind=kind,
+        config=saved,
+        auth_mode="stored",
+        ciphertext="saved",
+        kms_key=KMS_KEY,
+        inject_as=inject_as,
+    )
+    auth = {"mode": "stored", "inject_as": inject_as}
+    return client.post(
+        "/v1/catalog-connections/test",
+        json={"kind": kind, "config": edited, "auth": auth, "workspace": WS, **body},
+    )
+
+
+@pytest.mark.parametrize(
+    "kind, saved, change, inject_as",
+    [
+        ("iceberg", _GLUE, {"warehouse": "444455556666"}, "aws.secret-access-key"),
+        ("postgres", _SERVER, {"port": 5432, "dbname": "other"}, "password"),
+    ],
+)
+def test_an_owners_edit_is_tested_with_the_saved_secret(
+    db, binding_lib, kms_lib, probe_result, as_identity, caplog, kind, saved, change, inject_as
+):
+    _seed_workspace(db)
+    _seed_account_member(db)
+    as_identity("olive")
+    response = _edit_test(binding_lib, kind, saved, {**saved, **change}, inject_as)
+    assert response.status_code == 200, response.text
+    assert kms_lib.decrypted == [("saved", KMS_KEY)]
+    expected = copy.deepcopy({**saved, **change})
+    route_module._inject(expected, inject_as, DECRYPTED.decode())
+    assert probe_result.seen[-1]["config"] == expected
+    assert DECRYPTED.decode() not in response.text + caplog.text
+
+    # and saved with it, still encrypted as it was
+    body = {
+        "kind": kind,
+        "config": {**saved, **change},
+        "auth": {"mode": "stored", "inject_as": inject_as},
+    }
+    response = client.put(f"/v1/workspaces/{WS}/catalog", json=body)
+    assert response.status_code == 200, response.text
+    assert binding_lib.bindings[WS].ciphertext == "saved"
+    assert binding_lib.bindings[WS].config == {**saved, **change}
+
+
+@pytest.mark.parametrize(
+    "kind, saved, change, inject_as",
+    [
+        ("iceberg", _GLUE, {"uri": "https://evil.example/"}, "aws.secret-access-key"),
+        (
+            "iceberg",
+            _GLUE,
+            {"aws": {"region": "us-east-1", "access-key-id": "OTHER"}},
+            "aws.secret-access-key",
+        ),
+        (
+            "iceberg",
+            {"uri": "https://catalog.example/"},
+            {"oauth2-server-uri": "https://evil.example/token"},
+            "credential",
+        ),
+        ("postgres", _SERVER, {"host": "evil.example"}, "password"),
+        ("postgres", _SERVER, {"port": 6543}, "password"),
+        ("postgres", _SERVER, {"dsn": "postgres://evil.example/app", "host": None}, "password"),
+    ],
+)
+def test_a_saved_secret_is_never_sent_to_another_address_or_account(
+    db, binding_lib, kms_lib, probe_result, as_identity, kind, saved, change, inject_as
+):
+    _seed_workspace(db)
+    _seed_account_member(db)
+    as_identity("olive")
+    response = _edit_test(binding_lib, kind, saved, {**saved, **change}, inject_as)
+    assert response.status_code == 400
+    assert "again" in response.json()["detail"]
+    assert kms_lib.decrypted == [] and probe_result.seen == []
+
+    body = {
+        "kind": kind,
+        "config": {**saved, **change},
+        "auth": {"mode": "stored", "inject_as": inject_as},
+    }
+    response = client.put(f"/v1/workspaces/{WS}/catalog", json=body)
+    assert response.status_code == 400
+    assert "again" in response.json()["detail"]
+    assert binding_lib.bindings[WS].config == saved
+
+
+@pytest.mark.parametrize("identity", ["adam", "wren", "stranger"])
+def test_only_an_owner_can_test_with_the_saved_secret(
+    db, binding_lib, kms_lib, probe_result, as_identity, identity
+):
+    _seed_workspace(db)
+    _seed_account_member(db, identity=identity)
+    as_identity(identity)
+    assert _edit_test(binding_lib, "postgres", _SERVER, _SERVER, "password").status_code == 404
+    assert kms_lib.decrypted == [] and probe_result.seen == []
+
+
+def test_a_saved_secret_is_not_delivered_to_another_setting(
+    db, binding_lib, kms_lib, probe_result, as_identity
+):
+    _seed_workspace(db)
+    _seed_account_member(db)
+    as_identity("olive")
+    response = _edit_test(
+        binding_lib,
+        "iceberg",
+        {"uri": "https://catalog.example/"},
+        {"uri": "https://catalog.example/"},
+        "token",
+        auth={"mode": "stored", "inject_as": "header.x-key"},
+    )
+    assert response.status_code == 400
+    assert kms_lib.decrypted == [] and probe_result.seen == []
 
 
 def test_a_failing_test_is_a_200_not_a_4xx(db, probe_result, as_identity):
@@ -3379,3 +3530,198 @@ def test_a_key_that_is_not_a_key_fails_without_connecting(fake_connector):
 def test_the_firestore_probe_reports_unsupported_without_the_connector(monkeypatch):
     monkeypatch.setattr(route_module, "_firestore_connector_class", lambda: None)
     assert route_module._probe_firestore({"project": "p"}, "ambient")["error_code"] == "unsupported"
+
+
+# --- AWS Glue and Amazon S3 Tables --------------------------------------------
+
+AWS_CONFIG = {
+    "uri": "https://glue.eu-west-2.amazonaws.com/iceberg",
+    "warehouse": "111122223333",
+    "aws": {"region": "eu-west-2", "access-key-id": "AKIDEXAMPLE"},
+}
+AWS_AUTH = {"mode": "stored", "secret": SECRET, "inject_as": "aws.secret-access-key"}
+AWS_BODY = {"kind": "iceberg", "config": AWS_CONFIG, "auth": AWS_AUTH}
+
+
+def test_an_aws_binding_is_stored_with_its_secret_encrypted(
+    db, binding_lib, kms_lib, kms_configured, as_identity
+):
+    _seed_workspace(db)
+    as_identity("olive")
+    response = client.put(f"/v1/workspaces/{WS}/catalog", json=AWS_BODY)
+    assert response.status_code == 200, response.text
+    (written,) = binding_lib.write_calls
+    assert written["config"] == AWS_CONFIG
+    assert SECRET not in str(written)
+    assert SECRET not in client.get(f"/v1/workspaces/{WS}/catalog").text
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"uri": "https://glue.us-east-1.amazonaws.com/iceberg"},
+        {"uri": "https://attacker.example/iceberg"},
+        {"aws": {"region": "eu-west-2"}},
+        {"aws": {**AWS_CONFIG["aws"], "role-arn": "arn:aws:iam::1:role/r"}},
+    ],
+)
+def test_an_aws_binding_the_engine_would_refuse_is_400_and_not_stored(
+    db, binding_lib, kms_lib, kms_configured, as_identity, change
+):
+    _seed_workspace(db)
+    as_identity("olive")
+    body = {**AWS_BODY, "config": {**AWS_CONFIG, **change}}
+    response = client.put(f"/v1/workspaces/{WS}/catalog", json=body)
+    assert response.status_code == 400, response.text
+    assert binding_lib.bindings == {}
+
+
+@pytest.mark.parametrize("auth", [AWS_AUTH, {"mode": "ambient"}])
+def test_an_aws_secret_among_the_settings_is_refused(
+    db, binding_lib, kms_lib, kms_configured, probe_result, as_identity, auth
+):
+    """Settings are stored unencrypted and shown to owners."""
+    _seed_workspace(db)
+    _seed_account_member(db)
+    as_identity("olive")
+    aws = {**AWS_CONFIG["aws"], "secret-access-key": SECRET}
+    body = {"kind": "iceberg", "config": {**AWS_CONFIG, "aws": aws}, "auth": auth}
+    for response in (
+        client.put(f"/v1/workspaces/{WS}/catalog", json=body),
+        client.post("/v1/catalog-connections/test", json=body),
+    ):
+        assert response.status_code == 400, response.text
+        assert "auth.secret" in response.json()["detail"]
+        assert SECRET not in response.text
+    assert binding_lib.bindings == {}
+    assert probe_result.seen == []
+
+
+def test_opening_a_saved_aws_catalog_leaves_the_binding_without_its_secret(
+    db, binding_lib, kms_lib, stub_lib, metastore, probe_result, as_identity
+):
+    opened = []
+
+    class Recording(FakeListingMetastore):
+        def __init__(self, workspace, **config):
+            super().__init__(workspace, **config)
+            opened.append(config)
+
+    metastore(Recording)
+    _seed_workspace(db)
+    as_identity("olive")
+    config = {**AWS_CONFIG, "aws": dict(AWS_CONFIG["aws"])}
+    _bind(
+        binding_lib,
+        config=config,
+        auth_mode="stored",
+        ciphertext="envelope",
+        kms_key=KMS_KEY,
+        inject_as="aws.secret-access-key",
+    )
+    assert client.post(f"/v1/workspaces/{WS}/catalog/sync").status_code == 200
+    assert client.post(f"/v1/workspaces/{WS}/catalog/test").status_code == 200
+    for given in (opened[0], probe_result.seen[-1]["config"]):
+        assert given["aws"]["secret-access-key"] == DECRYPTED.decode()
+    assert config == AWS_CONFIG
+
+
+class _Status(RuntimeError):
+    def __init__(self, status):
+        super().__init__("no")
+        self.status = status
+
+
+def _probe_files(monkeypatch, tables, auth_mode="stored"):
+    """`_probe_binding` over a catalog whose `tables` say what check_files() does, or what
+    loading the table raises."""
+
+    class Table:
+        def __init__(self, outcome):
+            self.outcome = outcome
+
+        def check_files(self):
+            if isinstance(self.outcome, Exception):
+                raise self.outcome
+            return self.outcome
+
+    class Metastore:
+        def __init__(self, workspace, **config):
+            pass
+
+        def list_collections(self):
+            return ["empty", "db"]
+
+        def list_datasets(self, namespace):
+            return list(tables) if namespace == "db" else []
+
+        def load_dataset(self, identifier):
+            found = tables[identifier.removeprefix("db.")]
+            if isinstance(found, _Unloadable):
+                raise found
+            return Table(found)
+
+    monkeypatch.setattr(route_module, "_iceberg_metastore_class", lambda: Metastore)
+    monkeypatch.setattr("app.catalog_probe.assert_safe_uri", lambda uri: None)
+    return route_module._probe_binding("iceberg", {"uri": "https://c.example"}, auth_mode, "draft")
+
+
+class _Unloadable(Exception):
+    status_code = 403
+
+
+def _unread(status=None):
+    from opteryx.exceptions import DatasetReadError
+
+    error = DatasetReadError("Unable to read s3://lake/SENTINEL")
+    error.__cause__ = _Status(status)
+    return error
+
+
+@pytest.mark.parametrize(
+    "tables, checked",
+    [
+        ({}, False),
+        ({"no_data": False}, False),
+        ({"no_data": False, "t": True}, True),
+        ({"not_iceberg": _Unloadable("no"), "t": True}, True),
+        ({"not_iceberg": _Unloadable("no"), "no_data": False}, False),
+    ],
+)
+def test_a_stored_credential_is_tested_on_a_tables_file(monkeypatch, tables, checked):
+    result = _probe_files(monkeypatch, tables)
+    assert result["ok"] is True
+    assert result["files_checked"] is checked
+
+
+@pytest.mark.parametrize(
+    "outcome, code, upstream",
+    [
+        (_unread(403), "files_refused", 403),
+        (_unread(301), "wrong_region", 301),
+        (_unread(500), "internal", 500),
+        (_Unloadable("no"), "auth_failed", 403),
+    ],
+)
+def test_files_that_cannot_be_read_fail_the_test(monkeypatch, outcome, code, upstream):
+    result = _probe_files(monkeypatch, {"t": outcome})
+    assert (result["ok"], result["error_code"], result["upstream_status"]) == (
+        False,
+        code,
+        upstream,
+    )
+    assert "SENTINEL" not in str(result)
+
+
+def test_an_s3_table_with_no_credential_is_its_own_failure(monkeypatch):
+    from opteryx_iceberg import NoFileCredential
+
+    result = _probe_files(monkeypatch, {"t": NoFileCredential("SENTINEL")})
+    assert result["error_code"] == "no_file_credential"
+
+
+def test_an_ambient_test_reads_no_files(monkeypatch):
+    """Control's identity is not the engine's."""
+    result = _probe_files(monkeypatch, {"t": _unread(403)}, auth_mode="ambient")
+    assert result["ok"] is True
+    assert "files_checked" not in result

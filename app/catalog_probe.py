@@ -50,6 +50,10 @@ ERROR_CODES = (
     "unsupported",
     "timeout",
     "blocked_host",
+    # The catalog answered, and a table's files could not be read (`FilesUnreadable`).
+    "files_refused",
+    "wrong_region",
+    "no_file_credential",
     "internal",
 )
 
@@ -68,6 +72,15 @@ class BlockedHost(Exception):
 
 class UnsafeScheme(BlockedHost):
     """Not https."""
+
+
+class FilesUnreadable(Exception):
+    """A table's files could not be read: which of ERROR_CODES, and storage's HTTP status."""
+
+    def __init__(self, code: str, status: int | None = None):
+        super().__init__(code)
+        self.code = code
+        self.status = status
 
 
 def _addresses(host: str):
@@ -163,6 +176,8 @@ def classify(exc: BaseException) -> tuple:
     """
     if isinstance(exc, (UnsafeScheme, BlockedHost)):
         return "blocked_host", None
+    if isinstance(exc, FilesUnreadable):
+        return exc.code, exc.status
     if isinstance(exc, LookupError) and not isinstance(exc, (KeyError, IndexError)):
         return "dns_failure", None
     if isinstance(exc, TimeoutError):
@@ -175,6 +190,12 @@ def classify(exc: BaseException) -> tuple:
         if isinstance(code, int):
             status = code
             break
+
+    # opteryx-iceberg's own refusal of what the catalog is or served. Before the text: it may
+    # say "credential" about one that was never sent. Not its subclasses: a certificate
+    # error is one.
+    if type(exc) is ValueError:
+        return "unsupported", status
 
     text = f"{type(exc).__name__} {exc}".lower()
     if status in (401, 403) or "unauthor" in text or "forbidden" in text or "credential" in text:
@@ -194,13 +215,16 @@ def classify(exc: BaseException) -> tuple:
     return "internal", status
 
 
-def probe(metastore_factory, uri: str | None, *, conclusive: bool) -> dict:
+def probe(metastore_factory, uri: str | None, *, conclusive: bool, check_files=None) -> dict:
     """Run one connection test and report it as the 2.4 result object.
 
     `metastore_factory` is a zero-argument callable returning something with
     `list_namespaces()`-shaped discovery; taking a factory rather than a built
     handle matters because CONSTRUCTING the catalog is itself a network
     operation for some kinds, and its failures have to be classified here too.
+
+    `check_files`, if given, is called with the namespaces and says whether a table's file
+    was read (`files_checked`): listing a catalog does not show that its files can be.
 
     Never raises for a catalog-side failure: `ok: false` is a 200 to the HTTP
     caller, because the request succeeded and the CATALOG is what failed.
@@ -219,6 +243,7 @@ def probe(metastore_factory, uri: str | None, *, conclusive: bool) -> dict:
             ".".join(entry) if isinstance(entry, tuple) else str(entry)
             for entry in metastore_factory()
         ]
+        files = {} if check_files is None else {"files_checked": check_files(namespaces)}
     except BaseException as exc:  # noqa: BLE001 - every failure becomes a code
         code, upstream = classify(exc)
         return {
@@ -234,6 +259,7 @@ def probe(metastore_factory, uri: str | None, *, conclusive: bool) -> dict:
         "checked": "namespaces_listed",
         "namespace_count": len(namespaces),
         "sample": sorted(namespaces)[:SAMPLE_SIZE],
+        **files,
         "latency_ms": elapsed_ms(),
         "conclusive": conclusive,
     }

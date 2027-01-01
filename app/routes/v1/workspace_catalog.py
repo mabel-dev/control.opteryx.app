@@ -32,6 +32,11 @@ user-supplied address; every network rule for that lives in
 never as upstream text - a REST catalog can echo a bearer token into an error
 body.
 
+With a stored credential, an Iceberg test also opens one table and reads the start of one
+of its files, when they are read with a credential of the customer's: listing a catalog
+does not show that its files can be read. `files_checked` says whether it did. Reading a
+file needs `OPTERYX_ICEBERG_RESERVED_BUCKETS` set here, as it is for the engine.
+
 An ambient test is reported `conclusive: false`, and that flag is the whole
 honesty of the feature: control and the worker run as DIFFERENT service
 accounts, so a green tick here proves the address and reachability but says
@@ -73,6 +78,7 @@ local to the module.
 
 import copy
 import datetime
+import itertools
 import json
 import threading
 import time
@@ -92,6 +98,7 @@ from app.auth.deps import extract_identity_and_scopes_from_claims
 from app.auth.deps import require_bearer_token
 from app.billing_accounts import member_is_person
 from app.catalog_probe import PROBE_TIMEOUT_SECONDS
+from app.catalog_probe import FilesUnreadable
 from app.catalog_probe import assert_safe_host
 from app.catalog_probe import probe
 from app.postgres_flavour import COCKROACHDB
@@ -173,6 +180,8 @@ class CatalogTestRequest(BaseModel):
     kind: str
     config: Dict[str, Any] = {}
     auth: CatalogAuthRequest = CatalogAuthRequest()
+    # The workspace being edited: with no secret typed, the one it has saved is used.
+    workspace: Optional[str] = None
 
 
 # ---------------------------------------------------------------------------
@@ -238,6 +247,18 @@ def _iceberg_metastore_class():
     return IcebergMetastore
 
 
+def _refuse_aws_secret_in_config(config: dict) -> None:
+    """400 for an AWS secret sent as a setting. Settings are stored as they are and shown
+    to the workspace's owners; only `auth.secret` is encrypted."""
+    aws = config.get("aws")
+    if isinstance(aws, dict) and "secret-access-key" in aws:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="send the AWS secret access key as `auth.secret`, with `auth.inject_as` "
+            "set to `aws.secret-access-key`, not in `config`",
+        )
+
+
 def _refuse_unsupported_iceberg_config(body: CatalogBindingRequest) -> None:
     """400 for an Iceberg binding that IcebergMetastore would refuse to open.
 
@@ -260,6 +281,7 @@ def _refuse_unsupported_iceberg_config(body: CatalogBindingRequest) -> None:
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="preserve_sql_case is not supported for an Iceberg catalog",
         )
+    _refuse_aws_secret_in_config(body.config)
     from opteryx_iceberg import check_tenant_properties
 
     properties = copy.deepcopy(_normalized_config(body.kind, body.config))
@@ -419,6 +441,72 @@ def _inject(config: dict, dotted_path: str, value: str) -> None:
     node[parts[-1]] = value
 
 
+def _keeps_saved_secret(existing, body) -> bool:
+    """Whether `body` types no secret and `existing` has one for the same kind and setting."""
+    return (
+        body.auth.mode == "stored"
+        and not body.auth.secret
+        and existing is not None
+        and existing.kind == body.kind
+        and existing.auth_mode == "stored"
+        and bool(existing.ciphertext)
+        and bool(body.auth.inject_as)
+        and existing.inject_as == body.auth.inject_as
+    )
+
+
+# What a saved secret was entered for: where it is sent, and whose it is.
+_SECRET_BELONGS_TO = {
+    "iceberg": ("uri", "oauth2-server-uri", "auth", "aws"),
+    "postgres": ("host", "port", "user"),
+}
+
+
+def _refuse_secret_elsewhere(existing, body) -> None:
+    """400 when `body` would send the saved secret to another address, or as another account."""
+
+    def _belongs_to(config):
+        config = _normalized_config(body.kind, config)
+        if body.kind == "postgres":
+            config = {"port": 5432, **config}
+        # A Firestore key is only ever sent to Google.
+        return [config.get(key) for key in _SECRET_BELONGS_TO.get(body.kind, ())]
+
+    if _belongs_to(existing.config) != _belongs_to(body.config):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Enter the credential again: the saved one is only used with the address "
+            "and account it was saved for.",
+        )
+
+
+def _saved_secret_for_test(body, identity: str) -> str:
+    """The secret saved for the workspace being edited, to test its unsaved settings with.
+
+    Owner-only, as saving them is.
+    """
+    ws = _get_workspace_or_404(_get_firestore_client(), body.workspace)
+    _require_workspace_owner(ws, identity, body.workspace)
+    existing = _binding_lib().read_catalog_binding(_catalogs_db(), body.workspace)
+    if not _keeps_saved_secret(existing, body):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Enter the credential: this workspace has none saved for these settings.",
+        )
+
+    _refuse_secret_elsewhere(existing, body)
+    try:
+        return _kms_lib().decrypt_secret(existing.ciphertext, existing.kms_key).decode("utf-8")
+    except HTTPException:
+        raise
+    except Exception as exc:
+        # decrypt_secret's own message is material-free; keep this one the same way.
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="The saved credential could not be decrypted. Enter it again.",
+        ) from exc
+
+
 def _normalized_config(kind: str, config: Dict[str, Any]) -> Dict[str, Any]:
     """`config` as the rest of the system expects it, whatever form it arrived in.
 
@@ -475,7 +563,8 @@ def _binding_config(binding) -> dict:
     opens the customer's catalog from a SAVED binding. The plaintext exists in
     the returned dict and nowhere else; nothing here logs or returns it.
     """
-    config = dict(binding.config)
+    # All the way down: a secret injected into a nested mapping must not reach the binding.
+    config = copy.deepcopy(dict(binding.config))
     if binding.auth_mode == "stored":
         try:
             plaintext = _kms_lib().decrypt_secret(binding.ciphertext, binding.kms_key)
@@ -2588,6 +2677,49 @@ def _probe_firestore(config: dict, auth_mode: str) -> dict:
     return result
 
 
+# How far a test looks for a table to open. Each namespace and each table is a round trip.
+_TEST_NAMESPACES = 10
+_TEST_TABLES = 5
+
+
+def _check_iceberg_files(metastore, namespaces: list) -> bool:
+    """Whether the customer's credential read the start of a table's file.
+
+    False when there was none to read with it: no table, none with data, or files that are
+    read as Opteryx, whose access control cannot test. A table that will not load is passed
+    over, since a catalog may list ones of other formats, unless none of them loads.
+    """
+    from opteryx.exceptions import DatasetReadError
+    from opteryx_iceberg import NoFileCredential
+
+    tables = (
+        f"{namespace}.{table}"
+        for namespace in namespaces[:_TEST_NAMESPACES]
+        for table in metastore.list_datasets(namespace)
+    )
+    failure = None
+    loaded = False
+    for identifier in itertools.islice(tables, _TEST_TABLES):
+        try:
+            dataset = metastore.load_dataset(identifier)
+        except Exception as exc:
+            failure = exc
+            continue
+        loaded = True
+        try:
+            if dataset.check_files():
+                return True
+        except NoFileCredential as exc:
+            raise FilesUnreadable("no_file_credential") from exc
+        except DatasetReadError as exc:
+            upstream = getattr(exc.__cause__, "status", None)
+            code = {301: "wrong_region", 403: "files_refused"}.get(upstream, "internal")
+            raise FilesUnreadable(code, upstream) from exc
+    if failure is not None and not loaded:
+        raise failure
+    return False
+
+
 def _probe_binding(kind: str, config: dict, auth_mode: str, workspace: str) -> dict:
     """Run one test against `config`, as the 2.4 result object.
 
@@ -2608,11 +2740,22 @@ def _probe_binding(kind: str, config: dict, auth_mode: str, workspace: str) -> d
     if kind == "firestore":
         return _probe_firestore(config, auth_mode)
     metastore_class = _iceberg_metastore_class()
+    opened = []
 
     def _list():
-        return _namespaces(metastore_class(workspace=workspace, **config))
+        opened.append(metastore_class(workspace=workspace, **config))
+        return _namespaces(opened[0])
 
-    return probe(_list, config.get("uri"), conclusive=(auth_mode != "ambient"))
+    def _check_files(namespaces):
+        return _check_iceberg_files(opened[0], namespaces)
+
+    return probe(
+        _list,
+        config.get("uri"),
+        conclusive=(auth_mode != "ambient"),
+        # only the customer's own credential says anything about what the engine can read
+        check_files=_check_files if auth_mode == "stored" else None,
+    )
 
 
 def _record_server_identity(workspace: str, flavour: str | None, version: str | None) -> None:
@@ -2871,6 +3014,9 @@ def get_catalog_binding(
         # here. Null for any other kind, and when this deployment's opteryx-catalog is
         # too old to report it - which is "cannot say", never "off".
         "writes": getattr(binding, "allow_writes", None) if binding.kind == "iceberg" else None,
+        # The engine only reads catalogs on AWS, whatever `writes` says. For readers too,
+        # who are not shown the `config` that would tell them.
+        "writes_supported": not binding.config.get("aws") if binding.kind == "iceberg" else None,
     }
 
     if not is_owner:
@@ -2941,19 +3087,10 @@ def put_catalog_binding(
     kms_key = None
     # An edit that leaves the credential alone sends no secret - the UI cannot
     # send one back, because it never had it. The saved ciphertext carries over
-    # unread, but only to the same kind and the same destination: a key that
+    # unread, but only to the same kind, setting, address and account: a key that
     # was delivered as `token` is not silently re-delivered somewhere else.
-    keeps_saved_secret = (
-        body.auth.mode == "stored"
-        and not body.auth.secret
-        and existing is not None
-        and existing.kind == body.kind
-        and existing.auth_mode == "stored"
-        and bool(existing.ciphertext)
-        and bool(body.auth.inject_as)
-        and existing.inject_as == body.auth.inject_as
-    )
-    if keeps_saved_secret:
+    if _keeps_saved_secret(existing, body):
+        _refuse_secret_elsewhere(existing, body)
         ciphertext = existing.ciphertext
         kms_key = existing.kms_key
     elif body.auth.mode == "stored":
@@ -3184,11 +3321,14 @@ def test_draft_catalog_connection(
     body: CatalogTestRequest,
     claims: Dict[str, Any] = Depends(require_bearer_token),
 ) -> dict:
-    """Test a catalog that no workspace uses yet.
+    """Test settings that are not saved.
 
     The primary test, because the catalog choice is permanent: a wrong address
     or an unusable credential has to surface while it can still be corrected,
     not at the first query against a workspace that can only be thrown away.
+
+    An owner editing a workspace may leave the secret out and name the `workspace`, whose
+    saved one is then used (`_saved_secret_for_test`).
 
     `ok: false` is a 200. The request succeeded; the CATALOG failed, and
     squeezing that into an HTTP status makes the caller guess whether a 401
@@ -3236,16 +3376,22 @@ def test_draft_catalog_connection(
             f"{body.auth.mode!r}; it offers {sorted(offered_modes)}",
         )
 
-    config = dict(body.config)
+    _refuse_aws_secret_in_config(body.config)
+    config = copy.deepcopy(body.config)
+    target = "draft"
     if body.auth.mode == "stored":
-        if not body.auth.secret or not body.auth.inject_as:
+        secret = body.auth.secret
+        if not secret and body.workspace:
+            secret = _saved_secret_for_test(body, identity)
+            target = body.workspace
+        if not secret or not body.auth.inject_as:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="auth mode 'stored' requires both `secret` and `inject_as`",
             )
         # The one and only use of the raw secret: into the config that is
         # handed to the probe, and nowhere else. Nothing below reads it back.
-        _inject(config, body.auth.inject_as, body.auth.secret)
+        _inject(config, body.auth.inject_as, secret)
     elif body.auth.secret is not None:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -3253,9 +3399,9 @@ def test_draft_catalog_connection(
             "engine's own identity",
         )
 
-    # No workspace exists yet; the name is only a label pyiceberg keeps.
+    # Not the saved binding, so not its name: here it is only a label.
     result = _probe_binding(body.kind, config, body.auth.mode, "draft")
-    _audit_test(identity, "draft", body.kind, result)
+    _audit_test(identity, target, body.kind, result)
     return result
 
 
@@ -3283,7 +3429,8 @@ def test_saved_catalog_connection(
             "catalog to test",
         )
 
-    config = dict(binding.config)
+    # All the way down: a secret injected into a nested mapping must not reach the binding.
+    config = copy.deepcopy(dict(binding.config))
     if binding.auth_mode == "stored":
         try:
             plaintext = _kms_lib().decrypt_secret(binding.ciphertext, binding.kms_key)

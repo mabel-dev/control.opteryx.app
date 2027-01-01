@@ -5,8 +5,16 @@
 # `opteryx_catalog`. Both bind their settings into module-level constants at
 # import and never re-read them, so a promotion one import too late is a
 # promotion that changes nothing.
+import os
+
 from opteryx_shared_services import config  # noqa: F401
 from opteryx_shared_services.logging import set_log_name
+
+# Control connects to the PostgreSQL servers customers name: the engine's client must not
+# reach addresses on this machine or its network (opteryx.config.ALLOW_LOCAL_READS). It
+# checks as it connects, so a name that changes after `assert_safe_host` is caught too.
+# Set before `opteryx` reads it at import.
+os.environ["ALLOW_LOCAL_READS"] = "0"
 
 # Every record this service emits is named `opteryx.control`. Set before anything
 # has called `get_logger()` -- the name is bound when the logger is first
