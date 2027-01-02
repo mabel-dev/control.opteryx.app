@@ -4,6 +4,10 @@ Stripe calls this; nobody else can. The signature on every request is checked
 against `STRIPE_WEBHOOK_SECRET` before anything is read, and that check is the
 whole of the authentication - there is no bearer token to require.
 
+Stripe signs test-mode events with a secret of their own. Those verified by
+`STRIPE_TEST_WEBHOOK_SECRET` (optional) apply only to accounts on `stripe_mode`
+"test", and live ones only to the rest: a test payment never settles a real bill.
+
 Each event updates one invoice document (found through the `account_id` and
 `period` metadata `issue_invoices` stamps on every invoice it creates), then
 the account's `billing_status` is recomputed from all of its invoices rather
@@ -20,6 +24,7 @@ import os
 from typing import Any
 from typing import Dict
 from typing import Optional
+from typing import Tuple
 
 import stripe
 from fastapi import APIRouter
@@ -34,8 +39,10 @@ from app.billing_accounts import INVOICE_PAST_DUE
 from app.billing_accounts import INVOICE_UNCOLLECTIBLE
 from app.billing_accounts import INVOICE_VOID
 from app.billing_accounts import BILLING_STATUS_SUSPENDED
+from app.billing_accounts import _account_ref
 from app.billing_accounts import _invoice_ref
 from app.billing_accounts import billing_admin_identities
+from app.billing_accounts import is_stripe_test_account
 from app.billing_accounts import refresh_billing_status
 from app.core import _get_firestore_client
 from app.routes.v1.payment_methods import as_dict
@@ -148,13 +155,23 @@ def _notify_payment_failed(db, account_id: str, period: str, update: Dict[str, A
             logger.warning(f"payment-failed notification to {identity} not written: {exc}")
 
 
-def apply_invoice_event(db, event_type: str, inv: dict) -> Optional[str]:
+def apply_invoice_event(
+    db, event_type: str, inv: dict, test_mode: bool = False
+) -> Optional[str]:
     """Apply one invoice event. Returns the account's resulting billing status, or None if ignored."""
     handler = HANDLERS.get(event_type)
     metadata = inv.get("metadata") or {}
     account_id = metadata.get("account_id")
     period = metadata.get("period")
     if handler is None or not account_id or not period:
+        return None
+
+    account = _account_ref(db, account_id).get()
+    if is_stripe_test_account(account.to_dict() if account.exists else None) != test_mode:
+        logger.warning(
+            f"stripe {'test' if test_mode else 'live'} event {event_type} for account "
+            f"{account_id} ignored: the account is in the other mode"
+        )
         return None
 
     ref = _invoice_ref(db, account_id, period)
@@ -181,6 +198,19 @@ def apply_invoice_event(db, event_type: str, inv: dict) -> Optional[str]:
     return status_now
 
 
+def _verified_event(payload: bytes, signature: str, live_secret: str) -> Tuple[dict, bool]:
+    """`(event, test_mode)`, by which secret signed it. 400 if neither did."""
+    test_secret = os.environ.get("STRIPE_TEST_WEBHOOK_SECRET")
+    for secret, test_mode in ((live_secret, False), (test_secret, True)):
+        if not secret:
+            continue
+        try:
+            return as_dict(stripe.Webhook.construct_event(payload, signature, secret)), test_mode
+        except (ValueError, stripe.error.SignatureVerificationError):
+            continue
+    raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid signature")
+
+
 @router.post("/v1/stripe/webhook", status_code=status.HTTP_200_OK, include_in_schema=False)
 async def stripe_webhook(request: Request) -> dict:
     secret = os.environ.get("STRIPE_WEBHOOK_SECRET")
@@ -192,19 +222,14 @@ async def stripe_webhook(request: Request) -> dict:
 
     payload = await request.body()
     signature = request.headers.get("stripe-signature", "")
-    try:
-        event = stripe.Webhook.construct_event(payload, signature, secret)
-    except (ValueError, stripe.error.SignatureVerificationError) as exc:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid signature") from exc
-
-    event = as_dict(event)
+    event, test_mode = _verified_event(payload, signature, secret)
     event_type = event.get("type", "")
     if event_type not in HANDLERS:
         return {"received": True, "handled": False}
 
     db = _get_firestore_client(database=get_config("CLIENTS_FIRESTORE_DATABASE", "(default)"))
     inv = (event.get("data") or {}).get("object") or {}
-    result = apply_invoice_event(db, event_type, inv)
+    result = apply_invoice_event(db, event_type, inv, test_mode=test_mode)
     if result == BILLING_STATUS_SUSPENDED:
         logger.warning(f"account {(inv.get('metadata') or {}).get('account_id')} suspended for non-payment")
     return {"received": True, "handled": result is not None}

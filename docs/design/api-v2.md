@@ -31,6 +31,7 @@ not something this service owns outright — see [Open items](#open-items)).
                                             # what's *enforced* is derived
   member_min_age_ms: 86400000,             # current default gate (24h); see below
   stripe_customer_id: string | null,
+  stripe_mode: "test" | absent,        // absent is live; set by hand, never by a route
   created_at: timestamp,
   deactivated_at: timestamp | null,
 }

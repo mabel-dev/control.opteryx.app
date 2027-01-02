@@ -130,6 +130,39 @@ def test_unhandled_event_types_are_acknowledged(db):
     assert resp.json()["handled"] is False
 
 
+# --- test mode -----------------------------------------------------------
+
+TEST_SECRET = "whsec_test_mode"
+
+
+@pytest.mark.parametrize(
+    "stripe_mode, secret, handled",
+    [
+        ("test", TEST_SECRET, True),
+        ("test", SECRET, False),
+        (None, TEST_SECRET, False),
+        (None, SECRET, True),
+    ],
+)
+def test_an_event_only_reaches_accounts_in_its_own_mode(
+    db, monkeypatch, stripe_mode, secret, handled
+):
+    monkeypatch.setenv("STRIPE_TEST_WEBHOOK_SECRET", TEST_SECRET)
+    db.collection("billing_accounts").document(ACCOUNT_ID).update({"stripe_mode": stripe_mode})
+
+    resp = _signed_post(_event("invoice.paid", _invoice()), secret=secret)
+
+    assert resp.status_code == 200
+    assert resp.json()["handled"] is handled
+    assert _invoice_doc(db)["status"] == ("paid" if handled else "draft")
+
+
+def test_test_events_are_refused_when_no_test_secret_is_set(db, monkeypatch):
+    monkeypatch.delenv("STRIPE_TEST_WEBHOOK_SECRET", raising=False)
+
+    assert _signed_post(_event("invoice.paid", _invoice()), secret=TEST_SECRET).status_code == 400
+
+
 # --- the state machine ---------------------------------------------------
 
 

@@ -343,6 +343,64 @@ def test_ad_hoc_payments_route_is_gone(db, as_identity):
     assert resp.status_code in (404, 405)
 
 
+# --- test-mode accounts -----------------------------------------------------
+
+
+def test_a_test_account_uses_the_test_key_on_every_call(db, as_identity, mock_stripe, monkeypatch):
+    monkeypatch.setenv("STRIPE_SECRET_KEY", "sk_live_fake")
+    monkeypatch.setenv("STRIPE_TEST_SECRET_KEY", "sk_test_fake")
+    as_identity("alice")
+    _account(
+        db,
+        stripe_mode="test",
+        payment_method={"stripe_payment_method_id": "pm_old", "brand": "visa", "last4": "1111"},
+    )
+    _member(db, "alice")
+    db.seed(
+        f"billing_accounts/{ACCOUNT_ID}/invoices/202610",
+        {"status": "past_due", "stripe_invoice_id": "in_1"},
+    )
+    mock_stripe.Customer.create.return_value = {"id": CUSTOMER_ID}
+    mock_stripe.SetupIntent.create.return_value = {"client_secret": "seti_secret"}
+    mock_stripe.PaymentMethod.retrieve.return_value = _pm()
+    mock_stripe.Invoice.pay.return_value = {"status": "paid"}
+
+    base = f"/v1/accounts/{ACCOUNT_ID}"
+    assert client.post(f"{base}/setup-intents").status_code == 201
+    attach = client.post(f"{base}/payment-methods", json={"stripe_payment_method_id": "pm_new"})
+    assert attach.status_code == 200
+    assert client.delete(f"{base}/payment-methods").status_code == 204
+
+    calls = [c for c in mock_stripe.mock_calls if c[0].split(".")[0] != "error"]
+    assert {c[0] for c in calls} == {
+        "Customer.create",
+        "Customer.modify",
+        "SetupIntent.create",
+        "PaymentMethod.retrieve",
+        "PaymentMethod.detach",
+        "Invoice.pay",
+    }
+    assert {c.kwargs.get("api_key") for c in calls} == {"sk_test_fake"}
+    # Shared by every request in the process, so a test account must not touch it.
+    assert mock_stripe.api_key == "sk_live_fake"
+
+
+@pytest.mark.parametrize("key", [None, "sk_live_wrong"])
+def test_a_test_account_never_falls_back_to_a_live_key(
+    db, as_identity, mock_stripe, monkeypatch, key
+):
+    if key:
+        monkeypatch.setenv("STRIPE_TEST_SECRET_KEY", key)
+    else:
+        monkeypatch.delenv("STRIPE_TEST_SECRET_KEY", raising=False)
+    as_identity("alice")
+    _account(db, stripe_mode="test", stripe_customer_id=CUSTOMER_ID)
+    _member(db, "alice")
+
+    assert client.post(f"/v1/accounts/{ACCOUNT_ID}/setup-intents").status_code == 500
+    mock_stripe.SetupIntent.create.assert_not_called()
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
 

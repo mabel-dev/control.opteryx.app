@@ -54,6 +54,16 @@ INVOICE_VOID = "void"
 INVOICE_UNCOLLECTIBLE = "uncollectible"
 INVOICE_NOTHING_DUE = "nothing_due"
 
+# `stripe_mode` on an account: absent is live. "test" puts the account on Stripe's
+# test keys in control, xb500 and the billing page, so its usage is never paid for
+# with real money. Set by hand in Firestore; no route accepts it, and none may.
+STRIPE_MODE_TEST = "test"
+
+
+def is_stripe_test_account(account: Optional[dict]) -> bool:
+    return (account or {}).get("stripe_mode") == STRIPE_MODE_TEST
+
+
 #: Percentages of the spending cap that notify the account's billing admins,
 #: each once per period. Reaching 100 also stops new queries until the period
 #: rolls over or the cap is raised.

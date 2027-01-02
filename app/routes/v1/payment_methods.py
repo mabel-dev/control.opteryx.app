@@ -49,6 +49,7 @@ from app.billing_accounts import _account_ref
 from app.billing_accounts import _invoices_collection
 from app.billing_accounts import _member_ref
 from app.billing_accounts import identity_email
+from app.billing_accounts import is_stripe_test_account
 from app.billing_accounts import member_is_person
 from app.billing_accounts import new_payment_method
 from app.billing_accounts import refresh_billing_status
@@ -88,6 +89,25 @@ def _configure_stripe():
         )
     stripe.api_key = api_key
     return stripe
+
+
+def _stripe_for(account: dict):
+    """`(sdk, opts)` for this account: pass `**opts` to every Stripe call.
+
+    `opts` is empty for a live account. For a test account it carries the test
+    key on the call itself: `stripe.api_key` is shared by every request in the
+    process, so it only ever holds the live key.
+    """
+    sdk = _configure_stripe()
+    if not is_stripe_test_account(account):
+        return sdk, {}
+    test_key = os.environ.get("STRIPE_TEST_SECRET_KEY") or ""
+    if not test_key.startswith(("sk_test_", "rk_test_")):
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Stripe test mode is not configured (STRIPE_TEST_SECRET_KEY)",
+        )
+    return sdk, {"api_key": test_key}
 
 
 def as_dict(obj) -> dict:
@@ -132,7 +152,7 @@ def _require_billing_admin(db, account_id: str, identity: str) -> None:
         )
 
 
-def _ensure_customer(sdk, db, account_id: str, account: dict, identity: str) -> str:
+def _ensure_customer(sdk, opts: dict, db, account_id: str, account: dict, identity: str) -> str:
     """The account's Stripe Customer id, creating the Customer on first use.
 
     The idempotency key makes two concurrent first calls produce one Customer
@@ -148,6 +168,7 @@ def _ensure_customer(sdk, db, account_id: str, account: dict, identity: str) -> 
         email=email,
         metadata={"account_id": account_id},
         idempotency_key=f"opteryx-customer-{account_id}",
+        **opts,
     )
     _account_ref(db, account_id).update(
         {"stripe_customer_id": customer["id"], "billing_email": email}
@@ -167,9 +188,9 @@ def create_setup_intent(
     _require_billing_admin(db, account_id, identity)
     require_sudo_mode(claims, "CHANGE_CARD")
 
-    sdk = _configure_stripe()
+    sdk, opts = _stripe_for(account)
     try:
-        customer_id = _ensure_customer(sdk, db, account_id, account, identity)
+        customer_id = _ensure_customer(sdk, opts, db, account_id, account, identity)
         intent = sdk.SetupIntent.create(
             customer=customer_id,
             usage="off_session",
@@ -177,6 +198,7 @@ def create_setup_intent(
             # 2026-11-18.endive (stripe 17) removed `payment_method_types`.
             allowed_payment_method_types=["card"],
             metadata={"account_id": account_id},
+            **opts,
         )
     except sdk.error.StripeError as exc:
         logger.warning(f"create_setup_intent: Stripe refused for account {account_id}: {exc}")
@@ -188,7 +210,7 @@ def create_setup_intent(
     return {"client_secret": intent["client_secret"], "customer_id": customer_id}
 
 
-def _retry_unpaid_invoices(sdk, db, account_id: str, payment_method_id: str) -> int:
+def _retry_unpaid_invoices(sdk, opts: dict, db, account_id: str, payment_method_id: str) -> int:
     """Charge every unpaid invoice to the card just saved. Returns how many were paid.
 
     Best-effort: a card that is declined again leaves the invoice where it was.
@@ -205,7 +227,9 @@ def _retry_unpaid_invoices(sdk, db, account_id: str, payment_method_id: str) -> 
             continue
         try:
             result = as_dict(
-                sdk.Invoice.pay(stripe_id, payment_method=payment_method_id, off_session=True)
+                sdk.Invoice.pay(
+                    stripe_id, payment_method=payment_method_id, off_session=True, **opts
+                )
             )
         except sdk.error.StripeError as exc:
             logger.warning(f"retry of invoice {stripe_id} for account {account_id} failed: {exc}")
@@ -246,9 +270,9 @@ def attach_payment_method(
             detail="Start with POST /v1/accounts/{id}/setup-intents",
         )
 
-    sdk = _configure_stripe()
+    sdk, opts = _stripe_for(account)
     try:
-        pm = as_dict(sdk.PaymentMethod.retrieve(body.stripe_payment_method_id))
+        pm = as_dict(sdk.PaymentMethod.retrieve(body.stripe_payment_method_id, **opts))
     except sdk.error.StripeError as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -263,7 +287,9 @@ def attach_payment_method(
 
     try:
         sdk.Customer.modify(
-            customer_id, invoice_settings={"default_payment_method": body.stripe_payment_method_id}
+            customer_id,
+            invoice_settings={"default_payment_method": body.stripe_payment_method_id},
+            **opts,
         )
     except sdk.error.StripeError as exc:
         raise HTTPException(
@@ -274,7 +300,7 @@ def attach_payment_method(
     existing_id = (account.get("payment_method") or {}).get("stripe_payment_method_id")
     if existing_id and existing_id != body.stripe_payment_method_id:
         try:
-            sdk.PaymentMethod.detach(existing_id)
+            sdk.PaymentMethod.detach(existing_id, **opts)
         except sdk.error.StripeError as exc:
             logger.warning(
                 f"attach_payment_method: failed to detach previous Stripe payment "
@@ -292,7 +318,7 @@ def attach_payment_method(
         updates["plan"] = PLAN_PAYG
     _account_ref(db, account_id).update(updates)
 
-    _retry_unpaid_invoices(sdk, db, account_id, body.stripe_payment_method_id)
+    _retry_unpaid_invoices(sdk, opts, db, account_id, body.stripe_payment_method_id)
     return saved
 
 
@@ -328,9 +354,9 @@ def detach_payment_method(
 
     existing_id = (account.get("payment_method") or {}).get("stripe_payment_method_id")
     if existing_id:
-        sdk = _configure_stripe()
+        sdk, opts = _stripe_for(account)
         try:
-            sdk.PaymentMethod.detach(existing_id)
+            sdk.PaymentMethod.detach(existing_id, **opts)
         except sdk.error.StripeError as exc:
             logger.warning(
                 f"detach_payment_method: failed to detach Stripe payment method "
