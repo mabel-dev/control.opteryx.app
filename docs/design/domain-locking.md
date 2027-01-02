@@ -282,7 +282,7 @@ rather than a collection-group query with a composite index behind it.
 ### 3.4 Audit events
 
 Via `logger.audit(...)`, matching the field contract in
-`app/routes/v1/access.py:_audit_policy_change` and `app/idp_policy.py:audit_decision`
+`app/routes/v1/access.py:_audit_policy_change` and authenticate.opteryx's `app/idp_policy.py:_audit`
 (these names are consumed by xb500.opteryx's log transforms — they are an
 interface, not log decoration).
 

@@ -594,7 +594,7 @@ def remove_member(
 
     # Clear the flag on the way out. Leaving it set on someone who is no
     # longer a member points them at a policy they are not subject to, and
-    # since `resolve()` denies when the flag is set but the policy cannot be
+    # since authenticate.opteryx denies when the flag is set but the policy cannot be
     # resolved, a stale flag is a denial waiting to happen.
     if target.get("status") == "active":
         set_idp_bound(db, identity, account_id=None, bound=False)

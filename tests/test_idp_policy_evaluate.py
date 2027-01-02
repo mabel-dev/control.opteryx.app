@@ -157,6 +157,41 @@ def test_machine_credentials_allowed_skip_assertion_checks():
     assert evaluate(policy, AuthContext(method=METHOD_MACHINE)).allowed
 
 
+def test_provider_rules_are_for_people_not_machines():
+    """A PAT has no identity provider, so requiring one must not refuse it: that
+    is what `machine_credentials` is for."""
+    assert evaluate(aad_policy(), AuthContext(method=METHOD_MACHINE)).allowed
+
+
+@pytest.mark.parametrize(
+    "rules, context, reason",
+    [
+        ({"billing_admin_only": True}, {"role": "billing_admin"}, None),
+        ({"billing_admin_only": True}, {"role": "member"}, DenialReason.MACHINE_ADMIN_ONLY),
+        ({"billing_admin_only": True}, {}, DenialReason.MACHINE_ADMIN_ONLY),
+        ({"max_ttl_days": 90}, {"credential_ttl_days": 90.0}, None),
+        ({"max_ttl_days": 90}, {"credential_ttl_days": 91.0}, DenialReason.MACHINE_TTL_TOO_LONG),
+        ({"max_ttl_days": 90}, {"credential_ttl_days": float("inf")}, DenialReason.MACHINE_TTL_TOO_LONG),
+        ({"max_ttl_days": 90}, {}, None),  # a federated workload stores no secret
+    ],
+)
+def test_machine_credential_limits(rules, context, reason):
+    policy = aad_policy(machine_credentials=rules)
+    assert evaluate(policy, AuthContext(method=METHOD_MACHINE, **context)).reason == reason
+
+
+def test_max_session_hours():
+    policy = aad_policy(max_session_hours=8)
+    now = int(time.time())
+
+    def refresh(start):
+        return evaluate(policy, ms_context(method=METHOD_REFRESH, session_start=start), now=now)
+
+    assert refresh(now - 7 * 3600).allowed
+    assert refresh(now - 9 * 3600).reason == DenialReason.SESSION_TOO_LONG
+    assert refresh(None).reason == DenialReason.SESSION_TOO_LONG
+
+
 def test_unknown_context_denied():
     """A mint path that has not been taught about AuthContext must fail safe."""
     decision = evaluate(aad_policy(), AuthContext.unknown())
@@ -273,6 +308,16 @@ def test_email_domain_restriction():
     decision = evaluate(policy, ms_context(email="guest@gmail.com"))
     assert decision.denied
     assert decision.reason == DenialReason.DOMAIN_NOT_ALLOWED
+    assert evaluate(policy, ms_context(email=None)).reason == DenialReason.DOMAIN_NOT_ALLOWED
+
+
+def test_a_microsoft_address_proves_nothing_without_a_named_tenant():
+    """Any directory's administrator can set a user's address to anything."""
+    policy = {"version": 1, "enforced": True, "email_domains": ["customer.com"]}
+    decision = evaluate(policy, ms_context(tenant=OTHER_TENANT, email="boss@customer.com"))
+    assert decision.reason == DenialReason.DOMAIN_NOT_ALLOWED
+    google = AuthContext(method=METHOD_OAUTH, provider="google", email="a@customer.com")
+    assert evaluate(policy, google).allowed
 
 
 # ---------------------------------------------------------------------------
@@ -350,6 +395,12 @@ def test_preview_reports_why_each_member_would_be_denied():
     assert preview(aad_policy(), members)["denied"][0]["reason"] == (
         DenialReason.PROVIDER_NOT_ALLOWED
     )
+
+
+def test_preview_does_not_hold_an_old_sign_in_against_anyone():
+    last = {"provider": "microsoft", "tenant": TENANT, "auth_time": 1}
+    members = [{"identity": "alice", "role": "billing_admin", "last_auth": last}]
+    assert len(preview(aad_policy(max_auth_age_hours=12), members)["allowed"]) == 1
 
 
 def test_preview_ignores_enforced_flag():

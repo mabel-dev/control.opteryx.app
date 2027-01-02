@@ -463,27 +463,27 @@ def test_migrate_moves_the_idp_binding_with_them(db, caller):
         "idp_policy": {"allowed_providers": ["google"]},
     }
     db.seed(
-        "auth_clients/ginny", {"status": "active", "idp_bound": True, "idp_bound_account": "beta"}
+        "clients/ginny", {"status": "active", "idp_bound": True, "idp_bound_account": "beta"}
     )
     _member(db, "beta", "ginny")
     _person(db, "ginny", "ginny@acme.com")
     caller("boss")
 
     _act("ginny", "migrate")
-    assert db._store["auth_clients/ginny"]["idp_bound_account"] == "acme"
+    assert db._store["clients/ginny"]["idp_bound_account"] == "acme"
 
 
 def test_migrate_into_an_account_without_a_policy_clears_the_old_binding(db, caller):
     _world(db)
     db.seed(
-        "auth_clients/ginny", {"status": "active", "idp_bound": True, "idp_bound_account": "beta"}
+        "clients/ginny", {"status": "active", "idp_bound": True, "idp_bound_account": "beta"}
     )
     _member(db, "beta", "ginny")
     _person(db, "ginny", "ginny@acme.com")
     caller("boss")
 
     _act("ginny", "migrate")
-    assert db._store["auth_clients/ginny"]["idp_bound"] is False
+    assert db._store["clients/ginny"]["idp_bound"] is False
 
 
 def test_an_unknown_action_is_422(db, caller):

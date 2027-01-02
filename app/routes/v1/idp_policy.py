@@ -55,6 +55,11 @@ router = APIRouter(tags=["IDP Policy"])
 # governs sign-in should be a deliberate, freshly-authenticated act.
 MAX_ADMIN_AUTH_AGE_SECONDS = 3600
 
+# The highest `version` this account's policy has had, kept when the policy is
+# deleted. Starting again from 1 would let sessions begun under the old version 1
+# pass for sessions begun under the new one.
+LAST_VERSION_FIELD = "idp_policy_last_version"
+
 
 # ---------------------------------------------------------------------------
 # Request models
@@ -125,7 +130,7 @@ def _require_billing_admin(db, account_id: str, identity: str) -> dict:
     return member
 
 
-def _context_from_claims(claims: Dict[str, Any]) -> AuthContext:
+def _context_from_claims(claims: Dict[str, Any], members: list[dict]) -> AuthContext:
     """Reconstruct how *this* caller authenticated, from their access token.
 
     authenticate.opteryx stamps these claims at mint. A token minted before
@@ -133,10 +138,15 @@ def _context_from_claims(claims: Dict[str, Any]) -> AuthContext:
     `AuthContext.unknown()` - and therefore as a refusal to change the policy,
     which is the safe direction: the alternative is letting an unattributable
     session rewrite the sign-in rules.
+
+    Tokens carry no email, so it comes from the caller's own entry in `members`.
     """
     method = claims.get("auth_method")
     if not method:
         return AuthContext.unknown()
+    last_auth = next(
+        (m.get("last_auth") for m in members if m.get("identity") == claims.get("sub")), None
+    )
     amr = claims.get("amr") or ()
     if isinstance(amr, str):
         amr = (amr,)
@@ -145,7 +155,7 @@ def _context_from_claims(claims: Dict[str, Any]) -> AuthContext:
         provider=claims.get("idp") or claims.get("provider"),
         tenant=claims.get("idp_tenant"),
         subject=claims.get("idp_subject"),
-        email=claims.get("email"),
+        email=claims.get("email") or (last_auth or {}).get("email"),
         amr=tuple(amr),
         auth_time=claims.get("auth_time"),
         policy_version=claims.get("idp_policy_version"),
@@ -153,10 +163,20 @@ def _context_from_claims(claims: Dict[str, Any]) -> AuthContext:
 
 
 def _list_members(db, account_id: str) -> list[dict]:
+    """The account's active members, each with how they last signed in.
+
+    `last_auth` is authenticate.opteryx's, on the person's `clients` record.
+    Pending invites are left out: someone who has not joined cannot be the
+    billing admin who survives a policy.
+    """
     members: list[dict] = []
     for snap in _members_collection(db, account_id).stream():
         data = snap.to_dict() or {}
+        if data.get("status") != "active":
+            continue
         data.setdefault("identity", snap.id)
+        record = db.collection("clients").document(data["identity"]).get()
+        data["last_auth"] = (record.to_dict() or {}).get("last_auth") if record.exists else None
         members.append(data)
     return members
 
@@ -247,6 +267,17 @@ def _check_write_safety(
             "email_domains are only enforced at sign-up for domains that have been "
             "verified; unverified domains are recorded but inert"
         )
+    if candidate.get("enforced"):
+        warnings.append(
+            "everyone on this account, including you, will have to sign in again within "
+            "a few minutes"
+        )
+    if candidate.get("providers") and candidate["machine_credentials"]["allowed"]:
+        warnings.append(
+            "access tokens and client secrets still work whichever provider you require, "
+            "including as a Studio username and password; set "
+            "machine_credentials.allowed to false to refuse them"
+        )
     result["warnings"] = warnings
     return result
 
@@ -325,17 +356,23 @@ def put_idp_policy(
         )
 
     existing = account.get(IDP_POLICY_FIELD) or {}
-    candidate["version"] = int(existing.get("version") or 0) + 1
+    last_version = max(
+        int(existing.get("version") or 0), int(account.get(LAST_VERSION_FIELD) or 0)
+    )
+    candidate["version"] = last_version + 1
 
+    members = _list_members(db, account_id)
     result = _check_write_safety(
         candidate=candidate,
         caller_identity=identity,
-        caller_ctx=_context_from_claims(claims),
-        members=_list_members(db, account_id),
+        caller_ctx=_context_from_claims(claims, members),
+        members=members,
         force=force,
     )
 
-    _account_ref(db, account_id).update({IDP_POLICY_FIELD: candidate})
+    _account_ref(db, account_id).update(
+        {IDP_POLICY_FIELD: candidate, LAST_VERSION_FIELD: candidate["version"]}
+    )
     propagate_idp_bound(db, account_id, bound=True)
     _audit_policy_write(
         "idp_policy.updated" if existing else "idp_policy.created",
@@ -365,7 +402,7 @@ def delete_idp_policy(
     account = _get_account_or_404(db, account_id)
     _require_billing_admin(db, account_id, identity)
 
-    ctx = _context_from_claims(claims)
+    ctx = _context_from_claims(claims, [])
     if ctx.method != METHOD_OAUTH or ctx.auth_time is None or (
         int(time.time()) - ctx.auth_time > MAX_ADMIN_AUTH_AGE_SECONDS
     ):
@@ -413,7 +450,9 @@ def preview_idp_policy(
     members = _list_members(db, account_id)
     result = preview_policy(candidate, members)
 
-    caller_decision = evaluate({**candidate, "enforced": True}, _context_from_claims(claims))
+    caller_decision = evaluate(
+        {**candidate, "enforced": True}, _context_from_claims(claims, members)
+    )
     result["would_lock_out_caller"] = caller_decision.denied
     if caller_decision.denied:
         result["caller_reason"] = caller_decision.reason
@@ -434,9 +473,9 @@ def list_denials(
     logs. It is the endpoint most likely to be dropped for time and the one
     that most determines whether the feature is operable.
 
-    Denials are emitted to the audit stream by authenticate.opteryx at mint
-    (`app/idp_policy.py::audit_decision`); this reads them back from the
-    account's `idp_denials` subcollection, which the log pipeline populates.
+    authenticate.opteryx writes them to the account's `idp_denials`
+    subcollection as it refuses a token, one per cause per hour. A sign-in
+    refused because the policy could not be read is not among them.
     Returns an empty list rather than 404 when nothing has been recorded - "no
     denials" is the normal, healthy state and must not read as an error.
     """

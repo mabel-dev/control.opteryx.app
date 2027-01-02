@@ -182,14 +182,13 @@ pipeline.
 
 The first slice of authenticate.opteryx's `docs/design/idp-policy.md` §8 now
 exists here: `app/idp_policy.py` (schema, `AuthContext`, `evaluate()`, the
-`idp_bound` fail-closed resolution) plus `app/routes/v1/idp_policy.py` and
+`idp_bound` flag) plus `app/routes/v1/idp_policy.py` and
 `app/routes/v1/domains.py`.
 
-Enforcement still lives in authenticate.opteryx and is **not written yet** —
-this service owns the policy document and who may change it. Phase 0 of the
-design (verify the Microsoft `id_token`, add a nonce, capture
-`tid`/`oid`/`amr`/`auth_time`) remains the prerequisite for anything here
-having an effect.
+Enforcement is authenticate.opteryx's `app/idp_policy.py`, which refuses the
+token at mint — this service owns the policy document and who may change it. The
+rule (`evaluate()`) exists in both, because this service runs it to preview a
+policy: change them together.
 
 ## Re-sync with the source repos (2026-08-20)
 

@@ -302,13 +302,13 @@ def test_unreadable_claims_are_504(db, caller, monkeypatch):
 def test_a_policy_bound_account_stamps_idp_bound(db, caller, props):
     _acme(db)
     db._store[HOLDER] = {**db._store[HOLDER], "idp_policy": {"allowed_providers": ["google"]}}
-    db.seed("auth_clients/ginny", {"status": "active"})
+    db.seed("clients/ginny", {"status": "active"})
     _person(db)
     caller("ginny")
 
     assert _self_join().status_code == 200
-    assert db._store["auth_clients/ginny"]["idp_bound"] is True
-    assert db._store["auth_clients/ginny"]["idp_bound_account"] == "acme"
+    assert db._store["clients/ginny"]["idp_bound"] is True
+    assert db._store["clients/ginny"]["idp_bound_account"] == "acme"
 
 
 # ---------------------------------------------------------------------------

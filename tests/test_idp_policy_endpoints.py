@@ -75,9 +75,9 @@ def _seed_account(db, account_id="acct1", policy=None):
 
 def _seed_member(db, account_id, identity, role="billing_admin", status_="active", last_auth=None):
     doc = {"identity": identity, "role": role, "status": status_}
-    if last_auth is not None:
-        doc["last_auth"] = last_auth
     db.seed(f"billing_accounts/{account_id}/members/{identity}", doc)
+    if last_auth is not None:
+        db.seed(f"clients/{identity}", {"status": "active", "last_auth": last_auth})
 
 
 def _policy_body(**overrides):
@@ -282,31 +282,29 @@ def test_write_stamps_idp_bound_on_active_members(db, as_caller):
     _seed_member(db, "acct1", "alice", last_auth=_ms_auth())
     _seed_member(db, "acct1", "bob", role="member", last_auth=_ms_auth())
     _seed_member(db, "acct1", "pending", role="member", status_="pending")
-    db.seed("auth_clients/alice", {"status": "active"})
-    db.seed("auth_clients/bob", {"status": "active"})
-    db.seed("auth_clients/pending", {"status": "active"})
+    db.seed("clients/pending", {"status": "active"})
     as_caller("alice")
 
     client.put("/v1/accounts/acct1/idp-policy", json=_policy_body())
 
-    assert db._store["auth_clients/alice"]["idp_bound"] is True
-    assert db._store["auth_clients/alice"]["idp_bound_account"] == "acct1"
-    assert db._store["auth_clients/bob"]["idp_bound"] is True
+    assert db._store["clients/alice"]["idp_bound"] is True
+    assert db._store["clients/alice"]["idp_bound_account"] == "acct1"
+    assert db._store["clients/bob"]["idp_bound"] is True
     # A pending invite is not a member yet.
-    assert "idp_bound" not in db._store["auth_clients/pending"]
+    assert "idp_bound" not in db._store["clients/pending"]
 
 
 def test_delete_clears_idp_bound(db, as_caller):
     _seed_account(db, policy={"version": 1, "enforced": True})
     _seed_member(db, "acct1", "alice", last_auth=_ms_auth())
-    db.seed("auth_clients/alice", {"status": "active", "idp_bound": True})
+    db.seed("clients/alice", {"status": "active", "idp_bound": True})
     as_caller("alice")
 
     r = client.delete("/v1/accounts/acct1/idp-policy")
     assert r.status_code == 200
     assert r.json()["configured"] is False
-    assert db._store["auth_clients/alice"]["idp_bound"] is False
-    assert db._store["auth_clients/alice"]["idp_bound_account"] is None
+    assert db._store["clients/alice"]["idp_bound"] is False
+    assert db._store["clients/alice"]["idp_bound_account"] is None
 
 
 def test_propagation_failure_does_not_fail_the_policy_write(db, as_caller, monkeypatch):
@@ -323,14 +321,13 @@ def test_propagation_failure_does_not_fail_the_policy_write(db, as_caller, monke
     """
     _seed_account(db)
     _seed_member(db, "acct1", "alice", last_auth=_ms_auth())
-    db.seed("auth_clients/alice", {"status": "active"})
     as_caller("alice")
 
     real_collection = db.collection
 
     def _failing_collection(name):
         ref = real_collection(name)
-        if name == "auth_clients":
+        if name == "clients":
             real_document = ref.document
 
             def _failing_document(doc_id=None):
@@ -353,7 +350,7 @@ def test_propagation_failure_does_not_fail_the_policy_write(db, as_caller, monke
     assert r.status_code == 200
     assert db._store["billing_accounts/acct1"]["idp_policy"]["version"] == 1
     # The flag genuinely did not land - that is the trade being asserted.
-    assert "idp_bound" not in db._store["auth_clients/alice"]
+    assert "idp_bound" not in db._store["clients/alice"]
 
 
 def test_delete_is_idempotent(db, as_caller):
@@ -455,3 +452,63 @@ def test_denials_require_billing_admin(db, as_caller):
     _seed_member(db, "acct1", "bob", role="member")
     as_caller("bob")
     assert client.get("/v1/accounts/acct1/idp-policy/denials").status_code == 403
+
+
+# ---------------------------------------------------------------------------
+# Agreement with authenticate.opteryx
+# ---------------------------------------------------------------------------
+
+
+def test_a_connected_app_cannot_change_the_policy(db, as_caller):
+    """authenticate.opteryx marks a token a connected app holds `oauth_app`."""
+    _seed_account(db)
+    _seed_member(db, "acct1", "alice", last_auth=_ms_auth())
+    as_caller("alice", auth_method="oauth_app")
+    assert client.put("/v1/accounts/acct1/idp-policy", json=_policy_body()).status_code == 403
+    assert client.delete("/v1/accounts/acct1/idp-policy").status_code == 403
+
+
+def test_a_pending_admin_is_not_a_surviving_admin(db, as_caller):
+    """Someone who has not accepted their invite cannot undo a lockout."""
+    _seed_account(db)
+    _seed_member(db, "acct1", "alice", last_auth=_ms_auth(OTHER_TENANT))
+    _seed_member(db, "acct1", "invited", status_="pending", last_auth=_ms_auth())
+    as_caller("alice")
+    r = client.put("/v1/accounts/acct1/idp-policy?force=true", json=_policy_body())
+    assert r.status_code == 409
+    assert r.json()["detail"]["error"] == "no_surviving_billing_admin"
+
+
+def test_email_domains_use_the_address_last_signed_in_with(db, as_caller):
+    """Tokens carry no email, so the caller's comes from their own record."""
+    _seed_account(db)
+    _seed_member(db, "acct1", "alice", last_auth={**_ms_auth(), "email": "alice@customer.com"})
+    as_caller("alice", email=None)
+    url = "/v1/accounts/acct1/idp-policy"
+    assert client.put(url, json=_policy_body(email_domains=["customer.com"])).status_code == 200
+    assert client.put(url, json=_policy_body(email_domains=["other.com"])).status_code == 409
+
+
+def test_versions_are_not_reused_after_a_delete(db, as_caller):
+    """Or a session begun under the old version 1 would pass for the new one."""
+    _seed_account(db)
+    _seed_member(db, "acct1", "alice", last_auth=_ms_auth())
+    as_caller("alice")
+    url = "/v1/accounts/acct1/idp-policy"
+    assert client.put(url, json=_policy_body()).json()["idp_policy"]["version"] == 1
+    assert client.delete(url).status_code == 200
+    assert client.put(url, json=_policy_body()).json()["idp_policy"]["version"] == 2
+
+
+def test_warns_that_machine_credentials_are_a_separate_switch(db, as_caller):
+    _seed_account(db)
+    _seed_member(db, "acct1", "alice", last_auth=_ms_auth())
+    as_caller("alice")
+    url = "/v1/accounts/acct1/idp-policy"
+    warnings = client.put(url, json=_policy_body()).json()["preview"]["warnings"]
+    assert any("machine_credentials" in w for w in warnings)
+    closed = _policy_body(machine_credentials={"allowed": False})
+    assert not any(
+        "machine_credentials" in w
+        for w in client.put(url, json=closed).json()["preview"]["warnings"]
+    )

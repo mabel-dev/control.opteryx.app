@@ -4,7 +4,9 @@ An account can require that its members authenticate through a specific
 identity provider - in practice a named Entra ID (AAD) tenant - and refuse
 anything else. See authenticate.opteryx's `docs/design/idp-policy.md` for the
 full design; this module owns the schema, the evaluation rule, and the
-document access. The HTTP surface is `app/routes/v1/idp_policy.py`.
+document access. Enforcement is authenticate.opteryx's `app/idp_policy.py`, which
+carries a copy of the rule (everything from `MICROSOFT_CONSUMER_TENANT` to
+`evaluate()`): change both together. The HTTP surface is `app/routes/v1/idp_policy.py`.
 
 Two things about this module are load-bearing and easy to undo by accident:
 
@@ -20,10 +22,9 @@ means "no membership", "no policies", and authentication continues. That is
 right for entitlements and wrong here, because it silently switches a
 customer's tenant lock off. But failing closed globally would take
 authentication down fleet-wide on any Firestore hiccup, which is worse. The
-`idp_bound` flag denormalized onto the caller's `auth_clients` record - a
+`idp_bound` flag denormalized onto the caller's `clients` record - a
 document already on the token-mint critical path - is what separates the two:
-only accounts that opted in are denied when the policy cannot be read. See
-`resolve()`.
+only accounts that opted in are denied when the policy cannot be read.
 """
 
 from __future__ import annotations
@@ -77,6 +78,9 @@ class DenialReason:
     MFA_REQUIRED = "mfa_required"
     AUTH_TOO_OLD = "auth_too_old"
     POLICY_VERSION_STALE = "policy_version_stale"
+    SESSION_TOO_LONG = "session_too_long"
+    MACHINE_ADMIN_ONLY = "machine_credentials_admin_only"
+    MACHINE_TTL_TOO_LONG = "machine_credential_ttl_too_long"
     CONTEXT_UNKNOWN = "context_unknown"
     POLICY_UNAVAILABLE = "policy_unavailable"
 
@@ -107,6 +111,13 @@ class AuthContext:
     amr: tuple[str, ...] = ()
     auth_time: Optional[int] = None
     policy_version: Optional[int] = None
+    # When the session being refreshed began. Refresh only.
+    session_start: Optional[int] = None
+    # The caller's role on the billing account. Machine credentials only.
+    role: Optional[str] = None
+    # Lifetime the stored secret was issued with: `inf` if it never expires,
+    # None if there is no stored secret (a federated workload).
+    credential_ttl_days: Optional[float] = None
 
     @classmethod
     def unknown(cls) -> "AuthContext":
@@ -266,6 +277,20 @@ def evaluate(policy: Optional[dict], ctx: AuthContext, *, now: Optional[int] = N
     if ctx.method == "unknown":
         return deny(DenialReason.CONTEXT_UNKNOWN)
 
+    # Before the provider rules: a machine credential has no identity provider,
+    # so `providers` (which says how PEOPLE sign in) would refuse every one of
+    # them and make `machine_credentials` meaningless.
+    if ctx.method == METHOD_MACHINE:
+        machine = normalized["machine_credentials"]
+        if not machine["allowed"]:
+            return deny(DenialReason.MACHINE_CREDENTIALS_DISABLED)
+        if machine["billing_admin_only"] and ctx.role != "billing_admin":
+            return deny(DenialReason.MACHINE_ADMIN_ONLY)
+        limit = machine["max_ttl_days"]
+        if limit and ctx.credential_ttl_days is not None and ctx.credential_ttl_days > limit:
+            return deny(DenialReason.MACHINE_TTL_TOO_LONG)
+        return PolicyDecision(allowed=True, policy_version=version)
+
     providers = normalized["providers"]
     if providers:
         if not ctx.provider:
@@ -294,20 +319,15 @@ def evaluate(policy: Optional[dict], ctx: AuthContext, *, now: Optional[int] = N
                 return deny(DenialReason.DOMAIN_NOT_ALLOWED, domain=ctx.tenant)
 
     domains = normalized["email_domains"]
-    if domains and ctx.email:
-        if _email_domain(ctx.email) not in domains:
+    if domains:
+        # A Microsoft address is whatever the directory's own administrator set
+        # it to, so it counts only when the policy says whose directory.
+        unproven = ctx.provider == "microsoft" and not normalized["microsoft"]["tenants"]
+        if unproven or _email_domain(ctx.email) not in domains:
             return deny(DenialReason.DOMAIN_NOT_ALLOWED, domain=_email_domain(ctx.email))
 
     if ctx.method == METHOD_PASSWORD and not normalized["allow_password_auth"]:
         return deny(DenialReason.PASSWORD_AUTH_DISABLED)
-
-    if ctx.method == METHOD_MACHINE:
-        if not normalized["machine_credentials"]["allowed"]:
-            return deny(DenialReason.MACHINE_CREDENTIALS_DISABLED)
-        # Machine credentials carry no IdP assertion by construction, so the
-        # MFA and auth-age checks below cannot apply to them. Whether they may
-        # exist at all is the only question a policy gets to ask.
-        return PolicyDecision(allowed=True, policy_version=version)
 
     if normalized["require_mfa"] and "mfa" not in {a.lower() for a in ctx.amr}:
         return deny(DenialReason.MFA_REQUIRED, amr=list(ctx.amr))
@@ -323,6 +343,12 @@ def evaluate(policy: Optional[dict], ctx: AuthContext, *, now: Optional[int] = N
                 auth_time=ctx.auth_time,
                 age_hours=round((current - ctx.auth_time) / 3600, 1),
             )
+
+    max_session = normalized["max_session_hours"]
+    if max_session and ctx.method == METHOD_REFRESH:
+        current = now if now is not None else int(time.time())
+        if ctx.session_start is None or current - ctx.session_start > max_session * 3600:
+            return deny(DenialReason.SESSION_TOO_LONG)
 
     # A session established under an older policy must not outlive it. The
     # refresh path records the version it was issued under; anything lower
@@ -344,79 +370,12 @@ def read_policy(db, account_id: str) -> Optional[dict]:
 
     Raises on a Firestore failure rather than swallowing it - the caller has
     to be able to tell "no policy" from "could not read the policy", because
-    those two lead to opposite decisions. See `resolve()`.
+    those two lead to opposite decisions.
     """
     snap = _account_ref(db, account_id).get()
     if not snap.exists:
         return None
     return (snap.to_dict() or {}).get(IDP_POLICY_FIELD)
-
-
-def resolve(db, account_id: Optional[str], *, idp_bound: bool) -> tuple[Optional[dict], Optional[str]]:
-    """Fetch the policy to evaluate, returning `(policy, failure_reason)`.
-
-    `idp_bound` comes from the caller's own `auth_clients` record, written by
-    the membership routes whenever an account gains or loses a policy. It is
-    what makes failing closed survivable:
-
-    | `idp_bound` | policy read | outcome                                |
-    |-------------|-------------|----------------------------------------|
-    | false       | not tried   | proceed - no policy, no cost           |
-    | true        | succeeds    | evaluate normally                      |
-    | true        | fails       | **deny** (`policy_unavailable`)        |
-
-    So a Firestore failure denies exactly the accounts that asked to be denied
-    when uncertain, and nobody else. Propagation lag is bounded by the client
-    record's cache TTL, and a stale flag cannot leave a session running under
-    a superseded policy because the version check in `evaluate()` catches that
-    independently.
-    """
-    if not idp_bound:
-        return None, None
-    if not account_id:
-        # Marked as bound but with no account to look up - the flag and the
-        # membership have diverged. Refuse rather than guess.
-        logger.warning("idp_policy.resolve: idp_bound set with no billing account")
-        return None, DenialReason.POLICY_UNAVAILABLE
-    try:
-        return read_policy(db, account_id), None
-    except Exception as exc:
-        logger.error(f"idp_policy.resolve: policy read failed for account={account_id}: {exc}")
-        return None, DenialReason.POLICY_UNAVAILABLE
-
-
-def audit_decision(
-    decision: PolicyDecision,
-    *,
-    account_id: str,
-    identity: str,
-    ctx: AuthContext,
-) -> None:
-    """Emit a denial (or would-be denial) to the audit stream.
-
-    This is the source for the `/denials` feed, which is what lets a customer's
-    admin answer "why can't Bob sign in" without anyone reading raw logs.
-    Field names are a contract with that endpoint and with xb500.opteryx's log
-    transforms - the same arrangement `_audit_policy_change` has in
-    `app/routes/v1/access.py`.
-    """
-    if decision.allowed and not decision.would_deny:
-        return
-
-    logger.audit(
-        {
-            "event": "idp_policy.would_deny" if decision.would_deny else "idp_policy.denied",
-            "account_id": account_id,
-            "identity": identity,
-            "reason": decision.reason,
-            "method": ctx.method,
-            "provider": ctx.provider,
-            "tenant": ctx.tenant,
-            "policy_version": decision.policy_version,
-            "timestamp": int(time.time()),
-            **decision.detail,
-        }
-    )
 
 
 def preview(policy: Optional[dict], members: Iterable[dict]) -> dict:
@@ -430,6 +389,8 @@ def preview(policy: Optional[dict], members: Iterable[dict]) -> dict:
 
     Evaluation here deliberately ignores `enforced` - the operator is asking
     what the rules say, not what the current rollout mode would do with them.
+    Nor does it hold an old `auth_time` against anyone: the question is whether
+    they could sign in the same way again, not whether they did so lately.
     """
     forced = dict(policy or {})
     if forced:
@@ -453,7 +414,7 @@ def preview(policy: Optional[dict], members: Iterable[dict]) -> dict:
             tenant=last_auth.get("tenant"),
             email=last_auth.get("email"),
             amr=tuple(last_auth.get("amr") or ()),
-            auth_time=last_auth.get("auth_time"),
+            auth_time=int(time.time()),
             policy_version=forced.get("version"),
         )
         decision = evaluate(forced, ctx)
@@ -477,12 +438,12 @@ def preview(policy: Optional[dict], members: Iterable[dict]) -> dict:
 
 
 def set_idp_bound(db, identity: str, *, account_id: Optional[str], bound: bool) -> None:
-    """Stamp `idp_bound` on one identity's `auth_clients` record.
+    """Stamp `idp_bound` on one identity's `clients` record, which is the one
+    authenticate.opteryx reads (`auth_clients` is the pre-migration name).
 
     This is the denormalization that lets enforcement fail closed without a
-    Firestore blip taking authentication down for accounts that never opted in
-    - see `resolve()`. It has to be re-derived on every membership change as
-    well as on every policy write, because a member who joins a policy-bound
+    Firestore blip taking authentication down for accounts that never opted in.
+    It has to be re-derived on every membership change as well as on every policy write, because a member who joins a policy-bound
     account after the policy was written would otherwise never get the flag,
     and their restriction would silently not apply.
 
@@ -494,10 +455,10 @@ def set_idp_bound(db, identity: str, *, account_id: Optional[str], bound: bool) 
     """
     updates = {"idp_bound": bound, "idp_bound_account": account_id if bound else None}
     try:
-        db.collection("auth_clients").document(identity).update(updates)
+        db.collection("clients").document(identity).update(updates)
     except Exception as exc:
         logger.error(
-            f"set_idp_bound: failed to set idp_bound={bound} on auth_clients/{identity} "
+            f"set_idp_bound: failed to set idp_bound={bound} on clients/{identity} "
             f"for account={account_id}: {exc}"
         )
 
@@ -549,13 +510,11 @@ __all__ = [
     "METHOD_REFRESH",
     "METHOD_PASSWORD",
     "METHOD_MACHINE",
-    "audit_decision",
     "evaluate",
     "normalize_policy",
     "preview",
     "propagate_idp_bound",
     "read_policy",
-    "resolve",
     "set_idp_bound",
     "validate_policy",
 ]
