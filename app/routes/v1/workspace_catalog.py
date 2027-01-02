@@ -2148,6 +2148,13 @@ def _table_facts(dataset) -> dict:
     if metadata is None:
         return facts
 
+    # The dataset's own snapshot carries only the counters opteryx names, and those leave
+    # out the delete files'; the metadata's has every one.
+    try:
+        facts["summary"] = metadata.current_snapshot().summary
+    except Exception:
+        pass
+
     # `last-updated-ms` covers metadata-only commits (a schema change, a
     # property edit) that write no snapshot, so it is the better answer where
     # both exist.
@@ -2331,6 +2338,10 @@ def _dataset_detail(metastore, identifier: str) -> dict:
         value = _summary_int(facts["summary"], key)
         if value is not None:
             statistics[field] = value
+    if "row-count" in statistics:
+        # `total-records` still counts the rows that delete files have removed.
+        # opteryx-catalog's `table_detail` lists a written table the same way.
+        statistics["row-count"] -= statistics.get("position-delete-count", 0)
     if statistics:
         detail["statistics"] = statistics
 

@@ -823,6 +823,7 @@ class FakeDataset:
     @property
     def metadata(self):
         return types.SimpleNamespace(
+            current_snapshot=lambda: types.SimpleNamespace(summary=dict(self.SUMMARY)),
             last_updated_ms=self.LAST_UPDATED_MS,
             default_sort_order_id=1,
             sort_orders=[types.SimpleNamespace(order_id=1, fields=list(self.SORT_FIELDS))],
@@ -836,7 +837,9 @@ class FakeDataset:
         return types.SimpleNamespace(columns=list(self.COLUMNS))
 
     def snapshot(self):
-        return types.SimpleNamespace(summary=dict(self.SUMMARY), timestamp_ms=self.LAST_UPDATED_MS)
+        # opteryx-iceberg's has no counter for delete files; only the metadata's does.
+        summary = {k: v for k, v in self.SUMMARY.items() if "deletes" not in k}
+        return types.SimpleNamespace(summary=summary, timestamp_ms=self.LAST_UPDATED_MS)
 
     def scan(self):
         # Reading manifests is what the projection deliberately does NOT do:
@@ -1687,7 +1690,7 @@ def test_a_table_with_no_projectable_schema_still_lists(
 
     detail = _detail(stub_lib.calls[0][1], "interop", "people")
     assert "schema" not in detail
-    assert detail["statistics"]["row-count"] == 1200
+    assert detail["statistics"]["row-count"] == 1193  # 1200 less 7 deleted
 
 
 def test_every_table_unreadable_is_an_unreachable_catalog(
@@ -1788,7 +1791,7 @@ def test_counts_come_from_the_snapshot_summary_not_the_manifests(
     assert client.post(f"/v1/workspaces/{WS}/catalog/sync").status_code == 200
 
     stats = _detail(stub_lib.calls[0][1], "interop", "people")["statistics"]
-    assert stats["row-count"] == 1200
+    assert stats["row-count"] == 1193  # 1200 less 7 deleted
     assert stats["data-file-count"] == 2
     assert stats["total-file-size-bytes"] == 1900
 
@@ -1893,7 +1896,7 @@ def test_statistics_come_from_the_snapshot_summary(
     client.post(f"/v1/workspaces/{WS}/catalog/sync")
 
     stats = _detail(stub_lib.calls[0][1], "interop", "people")["statistics"]
-    assert stats["row-count"] == 1200
+    assert stats["row-count"] == 1193  # 1200 less 7 deleted
     assert stats["data-file-count"] == 2
     assert stats["total-file-size-bytes"] == 1900
     # no per-column bounds: they live in the manifests, which the base fake's
