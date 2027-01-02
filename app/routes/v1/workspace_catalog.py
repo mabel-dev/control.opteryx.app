@@ -37,12 +37,15 @@ of its files, when they are read with a credential of the customer's: listing a 
 does not show that its files can be read. `files_checked` says whether it did. Reading a
 file needs `OPTERYX_ICEBERG_RESERVED_BUCKETS` set here, as it is for the engine.
 
-An ambient test is reported `conclusive: false`, and that flag is the whole
-honesty of the feature: control and the worker run as DIFFERENT service
-accounts, so a green tick here proves the address and reachability but says
-nothing about whether the engine's identity may read the catalog. The design's
-end state is to run the test in the worker (2.4.3 option (c)); until then the
-flag is what keeps the tick from claiming more than it knows.
+An Iceberg workspace has a Google service account of its own, made when its catalog is
+bound (`app.workspace_google_accounts`). The engine opens a Google catalog and `gs://`
+files as that account, and so do these tests, so what they say holds for queries too. The
+customer can only grant the account access once it exists, so the workspace comes first:
+it is `pending` until a test of its saved settings passes. That is reported, not enforced.
+
+An ambient Firestore test is reported `conclusive: false`: control and the worker run as
+DIFFERENT service accounts, so a green tick here proves the address and reachability but
+says nothing about whether the engine's identity may read the database.
 
 Tiering follows one rule: the tier is set by whether the request carries a
 secret. PUT and the draft test carry a plaintext credential, so they are
@@ -114,9 +117,12 @@ from app.routes.v1.access import can_read_workspace
 from app.routes.v1.catalog_kinds import AUTH_MODES_BY_KIND
 from app.routes.v1.catalog_kinds import HOUSE_KINDS
 from app.routes.v1.catalog_kinds import KNOWN_CATALOG_KINDS
+from app import workspace_google_accounts
 from app.workspaces import CATALOG_RESERVED_MARKER
+from app.workspaces import CONNECTION_PENDING_PROPERTY
 from app.workspaces import _catalog_database
 from app.workspaces import read_catalog_properties
+from app.workspaces import set_connection_pending
 
 logger = get_logger()
 
@@ -180,7 +186,8 @@ class CatalogTestRequest(BaseModel):
     kind: str
     config: Dict[str, Any] = {}
     auth: CatalogAuthRequest = CatalogAuthRequest()
-    # The workspace being edited: with no secret typed, the one it has saved is used.
+    # The workspace being edited: its Google account is used, and with no secret typed, the
+    # one it has saved.
     workspace: Optional[str] = None
 
 
@@ -300,6 +307,46 @@ def _refuse_unsupported_iceberg_config(body: CatalogBindingRequest) -> None:
     except ValueError as exc:
         # Its messages name keys and the allowed shapes, never a config value.
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+
+def _may_use_google_account(kind: str, config: dict) -> bool:
+    """Whether the engine may open this catalog, or its files, as the workspace's Google
+    account. One on AWS is opened with the customer's key alone."""
+    return kind == "iceberg" and not config.get("aws")
+
+
+def _google_account(name: str) -> Optional[str]:
+    """The Google service account recorded for the workspace `name`."""
+    properties = read_catalog_properties(name) or {}
+    return properties.get(_binding_lib().GOOGLE_SERVICE_ACCOUNT_PROPERTY)
+
+
+def _ensure_google_account(name: str, kind: str, config: dict) -> None:
+    """Make the workspace's account, if its catalog may use one and it has none.
+
+    Called before the binding is written, so none is saved that could not be opened.
+    """
+    if not _may_use_google_account(kind, config) or _google_account(name):
+        return
+    try:
+        email = workspace_google_accounts.create(name)
+    except workspace_google_accounts.AccountsNotConfigured as exc:
+        raise HTTPException(
+            status_code=status.HTTP_501_NOT_IMPLEMENTED,
+            detail=f"Iceberg catalogs are not enabled on this deployment ({exc})",
+        ) from exc
+    except Exception as exc:
+        logger.exception(f"could not make a Google service account for workspace {name}")
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Google did not make a service account for this workspace. Nothing was "
+            "saved; try again.",
+        ) from exc
+    set_connection_pending(name, True)
+    _binding_lib().set_google_service_account(_catalogs_db(), name, email)
+    logger.audit(
+        {"event": "workspace.google_account_created", "workspace": name, "account": email}
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -553,7 +600,11 @@ def _metastore_for(binding, workspace: str):
             "list is projected from the server's information_schema",
         )
 
-    return _iceberg_metastore_class()(workspace=workspace, **_binding_config(binding))
+    return _iceberg_metastore_class()(
+        workspace=workspace,
+        google_service_account=binding.google_service_account,
+        **_binding_config(binding),
+    )
 
 
 def _binding_config(binding) -> dict:
@@ -2696,12 +2747,12 @@ _TEST_TABLES = 5
 def _check_iceberg_files(metastore, namespaces: list) -> bool:
     """Whether the customer's credential read the start of a table's file.
 
-    False when there was none to read with it: no table, none with data, or files that are
-    read as Opteryx, whose access control cannot test. A table that will not load is passed
+    False when there was none to read with it: no table, or none with data. A table that will not load is passed
     over, since a catalog may list ones of other formats, unless none of them loads.
     """
     from opteryx.exceptions import DatasetReadError
     from opteryx_iceberg import NoFileCredential
+    from opteryx_iceberg import NoGoogleAccount
 
     tables = (
         f"{namespace}.{table}"
@@ -2720,6 +2771,8 @@ def _check_iceberg_files(metastore, namespaces: list) -> bool:
         try:
             if dataset.check_files():
                 return True
+        except NoGoogleAccount as exc:
+            raise FilesUnreadable("no_google_account") from exc
         except NoFileCredential as exc:
             raise FilesUnreadable("no_file_credential") from exc
         except DatasetReadError as exc:
@@ -2731,12 +2784,15 @@ def _check_iceberg_files(metastore, namespaces: list) -> bool:
     return False
 
 
-def _probe_binding(kind: str, config: dict, auth_mode: str, workspace: str) -> dict:
+def _probe_binding(
+    kind: str, config: dict, auth_mode: str, workspace: str, google_account: Optional[str]
+) -> dict:
     """Run one test against `config`, as the 2.4 result object.
 
-    `conclusive` is False for ambient, because control's identity is not the
-    engine's - see the module docstring. The uri is handed to the probe so its
-    SSRF pre-flight runs BEFORE pyiceberg is allowed to open anything.
+    An Iceberg catalog is opened as the engine opens it, as `google_account` where Google
+    is concerned. Before the workspace exists there is no account, and a Google catalog
+    cannot be tested: `no_google_account`, with nothing sent. The uri is handed to the probe
+    so its SSRF pre-flight runs BEFORE pyiceberg is allowed to open anything.
     """
     if kind not in KNOWN_CATALOG_KINDS and kind not in HOUSE_KINDS:
         return {
@@ -2750,11 +2806,21 @@ def _probe_binding(kind: str, config: dict, auth_mode: str, workspace: str) -> d
         return _probe_postgres(_normalized_config(kind, config))
     if kind == "firestore":
         return _probe_firestore(config, auth_mode)
+    if auth_mode == "ambient" and google_account is None:
+        return {
+            "ok": False,
+            "error_code": "no_google_account",
+            "upstream_status": None,
+            "latency_ms": 0,
+            "conclusive": True,
+        }
     metastore_class = _iceberg_metastore_class()
     opened = []
 
     def _list():
-        opened.append(metastore_class(workspace=workspace, **config))
+        opened.append(
+            metastore_class(workspace=workspace, google_service_account=google_account, **config)
+        )
         return _namespaces(opened[0])
 
     def _check_files(namespaces):
@@ -2763,9 +2829,8 @@ def _probe_binding(kind: str, config: dict, auth_mode: str, workspace: str) -> d
     return probe(
         _list,
         config.get("uri"),
-        conclusive=(auth_mode != "ambient"),
-        # only the customer's own credential says anything about what the engine can read
-        check_files=_check_files if auth_mode == "stored" else None,
+        conclusive=True,
+        check_files=_check_files,
     )
 
 
@@ -2918,6 +2983,7 @@ def validate_and_write_binding(
         )
 
     _refuse_unsupported_iceberg_config(body)
+    _ensure_google_account(name, body.kind, body.config)
 
     try:
         return _binding_lib().write_catalog_binding(
@@ -3028,6 +3094,14 @@ def get_catalog_binding(
         # The engine only reads catalogs on AWS, whatever `writes` says. For readers too,
         # who are not shown the `config` that would tell them.
         "writes_supported": not binding.config.get("aws") if binding.kind == "iceberg" else None,
+        # The account to grant access to, in the customer's own Google project. Null where
+        # the engine would not use it.
+        "google_service_account": binding.google_service_account
+        if _may_use_google_account(binding.kind, binding.config)
+        else None,
+        # The saved settings have yet to pass a test. For readers too: it is why their
+        # queries fail.
+        "pending": bool(ws.get(CONNECTION_PENDING_PROPERTY)),
     }
 
     if not is_owner:
@@ -3040,6 +3114,7 @@ def get_catalog_binding(
         payload["auth"] = {"mode": payload["auth"]["mode"], "kms_key": None, "inject_as": None}
         payload["updated_by"] = None
         payload["server_version"] = None
+        payload["google_service_account"] = None
 
     return payload
 
@@ -3128,6 +3203,7 @@ def put_catalog_binding(
         )
 
     _refuse_unsupported_iceberg_config(body)
+    _ensure_google_account(name, body.kind, body.config)
 
     try:
         version = _binding_lib().write_catalog_binding(
@@ -3338,8 +3414,8 @@ def test_draft_catalog_connection(
     or an unusable credential has to surface while it can still be corrected,
     not at the first query against a workspace that can only be thrown away.
 
-    An owner editing a workspace may leave the secret out and name the `workspace`, whose
-    saved one is then used (`_saved_secret_for_test`).
+    An owner editing a workspace names the `workspace`, whose Google account is then used,
+    and whose saved secret is if none is sent (`_saved_secret_for_test`).
 
     `ok: false` is a 200. The request succeeded; the CATALOG failed, and
     squeezing that into an HTTP status makes the caller guess whether a 401
@@ -3410,8 +3486,16 @@ def test_draft_catalog_connection(
             "engine's own identity",
         )
 
+    google_account = None
+    if body.workspace and _may_use_google_account(body.kind, config):
+        # The account opens whatever the workspace was granted, so only for who owns it.
+        ws = _get_workspace_or_404(_get_firestore_client(), body.workspace)
+        _require_workspace_owner(ws, identity, body.workspace)
+        google_account = _google_account(body.workspace)
+        target = body.workspace
+
     # Not the saved binding, so not its name: here it is only a label.
-    result = _probe_binding(body.kind, config, body.auth.mode, "draft")
+    result = _probe_binding(body.kind, config, body.auth.mode, "draft", google_account)
     _audit_test(identity, target, body.kind, result)
     return result
 
@@ -3461,7 +3545,11 @@ def test_saved_catalog_connection(
             return result
         _inject(config, binding.inject_as, plaintext.decode("utf-8"))
 
-    result = _probe_binding(binding.kind, config, binding.auth_mode, name)
+    result = _probe_binding(
+        binding.kind, config, binding.auth_mode, name, binding.google_service_account
+    )
+    if result["ok"] and ws.get(CONNECTION_PENDING_PROPERTY):
+        set_connection_pending(name, False)
     if result.get("server_flavour"):
         # The test just connected to the workspace's own server, so this is the
         # cheapest true answer anyone will get. The draft test cannot do this:

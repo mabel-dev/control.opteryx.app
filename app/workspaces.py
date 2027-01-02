@@ -89,6 +89,10 @@ CATALOG_RESERVED_MARKER = "reserved"
 TEMPLATE_PROPERTY = "template"
 TEMPLATE_VERSION_PROPERTY = "template-version"
 
+# A workspace whose Google account is newly made: nobody can have granted it access yet, so
+# its connection is unproven until a test of the saved settings passes.
+CONNECTION_PENDING_PROPERTY = "connection-pending"
+
 # No grant hold is stamped on a template workspace: one made inside the
 # billing-account age gate is the caller signing up for another service, and
 # the gate's holds don't apply to it (opteryx-access still honours
@@ -261,6 +265,17 @@ def stamp_template_properties(name: str, template: str, version: int) -> None:
     fields: Dict[str, Any] = {TEMPLATE_PROPERTY: template, TEMPLATE_VERSION_PROPERTY: version}
     db = _get_firestore_client(_catalog_database())
     db.collection(name).document(PROPERTIES_DOC).set(fields, merge=True)
+
+
+def set_connection_pending(name: str, pending: bool) -> None:
+    """Record whether the workspace's own catalog has yet to be shown to work.
+
+    Merged, so it adds to what provisioning wrote and never replaces it.
+    """
+    db = _get_firestore_client(_catalog_database())
+    db.collection(name).document(PROPERTIES_DOC).set(
+        {CONNECTION_PENDING_PROPERTY: pending}, merge=True
+    )
 
 
 def release_catalog_namespace(name: str) -> None:

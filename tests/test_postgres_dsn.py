@@ -169,6 +169,7 @@ def test_the_probe_receives_the_expanded_config(monkeypatch):
         {"dsn": "postgres://r@db.example.com:5432/app", "password": "secret"},
         "stored",
         "draft",
+        None,
     )
     assert seen["host"] == "db.example.com"
     assert seen["dbname"] == "app"

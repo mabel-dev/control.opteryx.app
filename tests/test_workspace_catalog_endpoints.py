@@ -67,10 +67,13 @@ class FakeBindingRecord:
         self.updated_by = fields.get("updated_by", "someone")
         self.listing_synced_at_ms = fields.get("listing_synced_at_ms")
         self.listing_count = fields.get("listing_count")
+        self.google_service_account = fields.get("google_service_account")
 
 
 class FakeBindingLib:
-    """In-memory double of opteryx_catalog.binding's three functions."""
+    """In-memory double of opteryx_catalog.binding's functions."""
+
+    GOOGLE_SERVICE_ACCOUNT_PROPERTY = "google-service-account"
 
     def __init__(self):
         self.bindings = {}
@@ -90,6 +93,11 @@ class FakeBindingLib:
         version = (previous.version + 1) if previous else 1
         self.bindings[workspace] = FakeBindingRecord(version=version, **kwargs)
         return version
+
+    def set_google_service_account(self, db, workspace, email):
+        db.collection(workspace).document("$properties").update(
+            {self.GOOGLE_SERVICE_ACCOUNT_PROPERTY: email}
+        )
 
     def clear_catalog_binding(self, db, workspace):
         return self.bindings.pop(workspace, None) is not None
@@ -125,6 +133,12 @@ def db(monkeypatch):
         return (snap.to_dict() or {}) if snap.exists else None
 
     monkeypatch.setattr(route_module, "read_catalog_properties", _read_catalog_properties)
+    monkeypatch.setattr("app.workspaces._get_firestore_client", lambda database=None: fake)
+    monkeypatch.setattr(
+        route_module.workspace_google_accounts,
+        "create",
+        lambda workspace: f"ws-made-for-{workspace}@accounts.iam.gserviceaccount.com",
+    )
     return fake
 
 
@@ -1228,11 +1242,16 @@ def probe_result(monkeypatch):
             "conclusive": True,
         }
 
-        def _probe(kind, config, auth_mode, workspace):
-            seen.append({"kind": kind, "config": config, "workspace": workspace})
-            answer = dict(outcome)
-            answer["conclusive"] = auth_mode != "ambient"
-            return answer
+        def _probe(kind, config, auth_mode, workspace, google_account):
+            seen.append(
+                {
+                    "kind": kind,
+                    "config": config,
+                    "workspace": workspace,
+                    "google_account": google_account,
+                }
+            )
+            return dict(outcome)
 
         monkeypatch.setattr(route_module, "_probe_binding", _probe)
         return seen
@@ -1289,16 +1308,6 @@ def test_draft_test_refuses_a_service_account(db, probe_result, as_identity):
 
 
 # --- the draft test: shape and secrets --------------------------------------
-
-
-def test_ambient_is_reported_inconclusive(db, probe_result, as_identity):
-    """Control and the worker are different service accounts, so a green tick
-    on ambient proves the address and nothing about the engine's access."""
-    _seed_account_member(db)
-    as_identity("olive")
-    body = client.post("/v1/catalog-connections/test", json=DRAFT_BODY).json()
-    assert body["ok"] is True
-    assert body["conclusive"] is False
 
 
 def test_a_stored_test_is_conclusive_and_injects_the_secret(db, probe_result, as_identity):
@@ -2027,13 +2036,13 @@ def test_probe_binding_routes_postgres_away_from_iceberg(monkeypatch):
     )
 
     result = route_module._probe_binding(
-        "postgres", {"host": "db.example.com"}, "stored", "ws"
+        "postgres", {"host": "db.example.com"}, "stored", "ws", None
     )
     assert result["marker"] == "pg"
 
 
 def test_probe_binding_still_rejects_a_kind_that_is_not_offered():
-    result = route_module._probe_binding("mysql", {}, "stored", "ws")
+    result = route_module._probe_binding("mysql", {}, "stored", "ws", None)
     assert result == {
         "ok": False,
         "error_code": "unsupported",
@@ -3635,7 +3644,7 @@ class _Status(RuntimeError):
         self.status = status
 
 
-def _probe_files(monkeypatch, tables, auth_mode="stored"):
+def _probe_files(monkeypatch, tables, auth_mode="stored", google_account=None):
     """`_probe_binding` over a catalog whose `tables` say what check_files() does, or what
     loading the table raises."""
 
@@ -3666,7 +3675,9 @@ def _probe_files(monkeypatch, tables, auth_mode="stored"):
 
     monkeypatch.setattr(route_module, "_iceberg_metastore_class", lambda: Metastore)
     monkeypatch.setattr("app.catalog_probe.assert_safe_uri", lambda uri: None)
-    return route_module._probe_binding("iceberg", {"uri": "https://c.example"}, auth_mode, "draft")
+    return route_module._probe_binding(
+        "iceberg", {"uri": "https://c.example"}, auth_mode, "draft", google_account
+    )
 
 
 class _Unloadable(Exception):
@@ -3723,8 +3734,10 @@ def test_an_s3_table_with_no_credential_is_its_own_failure(monkeypatch):
     assert result["error_code"] == "no_file_credential"
 
 
-def test_an_ambient_test_reads_no_files(monkeypatch):
-    """Control's identity is not the engine's."""
-    result = _probe_files(monkeypatch, {"t": _unread(403)}, auth_mode="ambient")
-    assert result["ok"] is True
-    assert "files_checked" not in result
+def test_a_google_catalogs_files_are_tested_as_the_workspaces_account(monkeypatch):
+    account = "ws-1@accounts.iam.gserviceaccount.com"
+    result = _probe_files(monkeypatch, {"t": _unread(403)}, "ambient", account)
+    assert (result["error_code"], result["conclusive"]) == ("files_refused", True)
+    assert _probe_files(monkeypatch, {"t": True}, "ambient", account)["files_checked"] is True
+
+

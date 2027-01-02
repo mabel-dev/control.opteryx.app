@@ -27,7 +27,7 @@ stale (WORKSPACE-CATALOG-DESIGN.md 2.3):
 capability probe below is written to answer False rather than to raise.
 
 `ambient_identity` is not a secret - it is the identity a customer has to
-allowlist inside their own catalog, and without it ambient mode is
+allowlist for their own Firestore database, and without it ambient mode is
 undocumentable in-product.
 
 Tier: any bearer token. It is per-deployment static, carries nothing about any
@@ -50,7 +50,8 @@ from opteryx_shared_services.config import get_config
 
 router = APIRouter()
 
-# The identity the ENGINE presents when a binding uses auth mode "ambient".
+# The identity the ENGINE presents when a Firestore binding uses auth mode "ambient". An
+# Iceberg one uses the workspace's own Google account (app/workspace_google_accounts.py).
 # Unset simply omits the field; the UI then says "Opteryx's identity" without
 # naming it, which is worse but not broken.
 AMBIENT_IDENTITY_CONFIG = "CATALOG_AMBIENT_IDENTITY"
@@ -236,9 +237,10 @@ CATALOG_KINDS = [
         "auth_modes": [
             {
                 "mode": "ambient",
-                "label": "Use Opteryx's own identity",
+                "label": "Use a Google account made for this workspace",
                 "help": (
-                    "Grant the identity above read access in your catalog. No secret is stored."
+                    "Opteryx makes the account when the workspace is created. Grant it "
+                    "access in your catalog. No secret is stored."
                 ),
             },
             {

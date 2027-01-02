@@ -342,6 +342,7 @@ section; the operator runbook is [../runbooks/domain-locking.md](../runbooks/dom
 | GET | `/v1/domains/me` | Caller's state, for the account-less screen. Never names the holder. |
 | GET | `/v1/domains/lookup?email=` | Booleans only; rate-limited. |
 | POST | `/v1/internal/domains/reverify` | Daily re-check. Scheduler only (OIDC, `DOMAIN_REVERIFY_CALLER_SUBS`); not in the public reference. |
+| POST | `/v1/internal/workspace-accounts/delete-unused` | Daily. Deletes dropped workspaces' Google accounts from `WORKSPACE_ACCOUNTS_PROJECT`. Scheduler only (OIDC, `WORKSPACE_ACCOUNTS_CALLER_SUBS`); not in the public reference. |
 
 The lock is also checked by `POST /v1/accounts` (which may *join* the caller to
 the holder instead, answering 200), invite, accept, and the genesis grantees of

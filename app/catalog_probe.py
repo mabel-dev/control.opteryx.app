@@ -54,6 +54,7 @@ ERROR_CODES = (
     "files_refused",
     "wrong_region",
     "no_file_credential",
+    "no_google_account",
     "internal",
 )
 

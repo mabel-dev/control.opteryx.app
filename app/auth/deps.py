@@ -436,17 +436,19 @@ REVERIFY_OIDC_AUDIENCE_KEY = "DOMAIN_REVERIFY_OIDC_AUDIENCE"
 DEFAULT_REVERIFY_OIDC_AUDIENCE = "https://control.opteryx.app/v1/internal/domains/reverify"
 
 
-def require_reverification_caller(authorization: Optional[str] = Header(None)) -> str:
-    """The allow-listed scheduler's `sub`, or HTTPException.
+def _require_scheduler(
+    authorization: Optional[str], subs_key: str, audience: str, event: str, job: str
+) -> str:
+    """The `sub` of a scheduler allow-listed in `subs_key`, or HTTPException.
 
     With no caller configured the route is closed to everyone, refused before
     the token is even looked at - a misdeployed service fails closed.
     """
-    allowed = _allowed_subs(REVERIFY_CALLER_SUBS_KEY, "domains.reverify_caller")
+    allowed = _allowed_subs(subs_key, f"{event}_caller")
     if not allowed:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="no re-verification caller is configured",
+            detail=f"no {job} caller is configured",
         )
     token = _bearer(authorization)
     if not token:
@@ -455,14 +457,10 @@ def require_reverification_caller(authorization: Optional[str] = Header(None)) -
             detail="a Google OIDC identity token is required",
             headers={"WWW-Authenticate": "Bearer"},
         )
-    audience = (
-        get_config(REVERIFY_OIDC_AUDIENCE_KEY, DEFAULT_REVERIFY_OIDC_AUDIENCE)
-        or DEFAULT_REVERIFY_OIDC_AUDIENCE
-    )
     try:
         claims = verify_google_identity(token, audience)
     except Exception as exc:  # any verification failure is a 401, whatever its type
-        logger.info(f"domains.reverify_token_rejected - {type(exc).__name__}: {exc}")
+        logger.info(f"{event}_token_rejected - {type(exc).__name__}: {exc}")
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="invalid or expired identity token",
@@ -471,11 +469,41 @@ def require_reverification_caller(authorization: Optional[str] = Header(None)) -
     sub = str(claims.get("sub") or "")
     if sub not in allowed:
         logger.warning(
-            f"domains.reverify_not_allowed - sub={sub or '(absent)'} "
+            f"{event}_not_allowed - sub={sub or '(absent)'} "
             f"email={claims.get('email') or '(absent)'}"
         )
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="this identity may not run re-verification",
+            detail=f"this identity may not run {job}",
         )
     return sub
+
+
+def require_reverification_caller(authorization: Optional[str] = Header(None)) -> str:
+    audience = (
+        get_config(REVERIFY_OIDC_AUDIENCE_KEY, DEFAULT_REVERIFY_OIDC_AUDIENCE)
+        or DEFAULT_REVERIFY_OIDC_AUDIENCE
+    )
+    return _require_scheduler(
+        authorization,
+        REVERIFY_CALLER_SUBS_KEY,
+        audience,
+        "domains.reverify",
+        "re-verification",
+    )
+
+
+ACCOUNT_CLEANUP_CALLER_SUBS_KEY = "WORKSPACE_ACCOUNTS_CALLER_SUBS"
+ACCOUNT_CLEANUP_OIDC_AUDIENCE = (
+    "https://control.opteryx.app/v1/internal/workspace-accounts/delete-unused"
+)
+
+
+def require_account_cleanup_caller(authorization: Optional[str] = Header(None)) -> str:
+    return _require_scheduler(
+        authorization,
+        ACCOUNT_CLEANUP_CALLER_SUBS_KEY,
+        ACCOUNT_CLEANUP_OIDC_AUDIENCE,
+        "workspace_accounts.cleanup",
+        "account cleanup",
+    )

@@ -5,6 +5,7 @@ from .catalog_kinds import router as catalog_kinds_router
 from .domain_affected import router as domain_affected_router
 from .domain_join import router as domain_join_router
 from .domain_reverification import router as domain_reverification_router
+from .workspace_google_accounts import router as workspace_google_accounts_router
 from .domains import router as domains_router
 from .favourites import router as favourites_router
 from .health import router as health_router
@@ -35,6 +36,7 @@ router.include_router(workspaces_router)
 # a static trailing segment, so it composes with the `/v1/workspaces/{name}`
 # routes above without shadowing them.
 router.include_router(workspace_catalog_router)
+router.include_router(workspace_google_accounts_router)
 # Starring a workspace (`/v1/workspaces/{name}/favourite`) - another static
 # trailing segment, so it composes with `/v1/workspaces/{name}` the same way
 # the catalog routes do. The only write path for a favourite; the read is the
